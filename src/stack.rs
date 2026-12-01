@@ -71,7 +71,7 @@ pub fn analyse(c_file: &std::path::Path, cc: &str, extra: &[String], callbacks: 
     let dir = c_file.parent().unwrap_or(std::path::Path::new("."));
     let obj = dir.join("fascon_stack.o");
     let mut cmd = std::process::Command::new(cc);
-    cmd.args(["-O2", "-std=c11", "-fno-stack-protector", "-fcallgraph-info=su,da", "-c"]).args(extra).arg(format!("-I{}", dir.display())).arg(c_file).arg("-o").arg(&obj);
+    cmd.args(["-O2", "-std=c11", "-fno-stack-protector", "-fcallgraph-info=su,da", "-c"]).args(crate::qemu::C_SAFETY_FLAGS).args(extra).arg(format!("-I{}", dir.display())).arg(c_file).arg("-o").arg(&obj);
     let out = cmd.output().map_err(|e| format!("{}: {}", cc, e))?;
     if !out.status.success() {
         return Err(format!("{} failed:\n{}", cc, String::from_utf8_lossy(&out.stderr)));

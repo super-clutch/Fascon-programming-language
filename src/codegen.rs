@@ -667,8 +667,47 @@ impl<'a, 'p> Cg<'a, 'p> {
     /// an array, a pointer to the first element)
     fn own_cty(&mut self, x: &Ty) -> String {
         match x {
-            Ty::Array(e, _) => format!("{} *", self.cty(e)),
+            Ty::Array(e, _) => format!("{} *", self.elem_cty(e)),
             other => format!("{} *", self.cty(other)),
+        }
+    }
+
+    /// 配列の先頭要素へのポインタが指す型: ふつうは要素の C の型。要素が配列（入れ子の配列）なら行の typedef
+    /// （`uint8_t (*)[4]` を `fsc_arr4_u8 *` と書けるように）
+    /// the type a pointer to an array's first element points at: normally the element's C type; for a nested array (the
+    /// elements are arrays) the row typedef (so that `uint8_t (*)[4]` can be written `fsc_arr4_u8 *`)
+    fn elem_cty(&mut self, e: &Ty) -> String {
+        if let Ty::Array(..) = e {
+            self.row_typedef(e)
+        } else {
+            self.cty(e)
+        }
+    }
+
+    /// 入れ子の配列の 1 行の typedef（初めて使われたときに型の節へ出す） / the typedef of one row of a nested array (emitted
+    /// into the types section on first use)
+    fn row_typedef(&mut self, row: &Ty) -> String {
+        let mut name = format!("fsc_{}", self.mangle(row));
+        while self.s.t.structs.iter().any(|s| format!("fsc_{}", s.name) == name) {
+            name.push_str("_row");
+        }
+        if !self.opt_done.contains(&name) {
+            self.opt_done.insert(name.clone());
+            self.ensure_value_type(row);
+            let decl = self.cdecl(row, &name);
+            let disp = self.s.t.display(row);
+            let note = self.c("入れ子の配列の 1 行。配列への参照・own・引数は行へのポインタで持つ", "one row of a nested array; references, owns and parameters hold a pointer to a row");
+            let _ = writeln!(self.types_out, "/* {} — {} */\ntypedef {};\n", disp, note, decl);
+        }
+        name
+    }
+
+    /// 入れ子の配列（要素が配列）なら、行の型と行の数 / for a nested array (its elements are arrays), the row type and the
+    /// number of rows
+    fn nested_rows(t: &Ty) -> Option<(Ty, u64)> {
+        match t {
+            Ty::Array(e, n) if matches!(**e, Ty::Array(..)) => Some(((**e).clone(), *n)),
+            _ => None,
         }
     }
 
@@ -780,11 +819,11 @@ impl<'a, 'p> Cg<'a, 'p> {
                 Ty::Fn(..) => self.fn_typedef(i),
                 other => self.opt_name(&other.clone()),
             },
-            Ty::Array(e, _) => format!("{} *", self.cty(e)),
+            Ty::Array(e, _) => format!("{} *", self.elem_cty(e)),
             Ty::Ref(m, i) => match &**i {
                 Ty::Own(x) | Ty::DmaOwn(x) => {
                     let base = match &**x {
-                        Ty::Array(e, _) => self.cty(e),
+                        Ty::Array(e, _) => self.elem_cty(e),
                         other => self.cty(other),
                     };
                     if base.ends_with('*') {
@@ -798,7 +837,7 @@ impl<'a, 'p> Cg<'a, 'p> {
                     }
                 }
                 Ty::Array(e, _) => {
-                    let ec = self.cty(e);
+                    let ec = self.elem_cty(e);
                     if !*m && ec.ends_with('*') {
                         // ポインタ（own など）の配列への共有参照は「要素のポインタ自体が const」（`T **` から暗黙に変換できる形）
                         // a shared ref to an array of pointers (own, ...) makes the element pointers const (the form `T **`
@@ -3032,6 +3071,57 @@ impl<'a, 'p> Cg<'a, 'p> {
         }
     }
 
+    /// 繰り返しの要素がゼロか: is_zero_like に、入れ子の配列 `[[0; N]; M]` の行（行がゼロなら全体もゼロ）を足したもの。
+    /// 配列リテラルと 0.0 は足さない（スカラーの要素の配列の C が変わる）。static の初期化子（const_init）は今までどおり
+    /// is_zero_like で、行ごとの `{ { 0 }, { 0 } }` のまま
+    /// whether a repeated element is zero: is_zero_like plus the rows of a nested `[[0; N]; M]` (zero rows make a zero array).
+    /// Array literals and 0.0 are not added (that would change the C of arrays of scalars). Static initializers
+    /// (const_init) keep is_zero_like and their per-row `{ { 0 }, { 0 } }`
+    fn is_zero_value(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::ArrayRepeat(x, _) => self.is_zero_value(x),
+            _ => self.is_zero_like(e),
+        }
+    }
+
+    /// ゼロの初期化子をどの段にも中括弧を付けて書く（構造体のフィールドなど、初期化子の途中では GCC の -Wmissing-braces が
+    /// `{ 0 }` だけを許さない）。`[[u8; 4]; 2]` → `{ { 0 } }`
+    /// a zero initializer with braces at every level (in the middle of an initializer, a struct field say, GCC
+    /// -Wmissing-braces accepts no bare `{ 0 }`): `[[u8; 4]; 2]` → `{ { 0 } }`
+    fn zero_braces(t: &Ty) -> String {
+        match t {
+            Ty::Array(e, _) => format!("{{ {} }}", Self::zero_braces(e)),
+            Ty::Option(i) if !Self::opt_niche(i) => "{ 0 }".to_string(),
+            Ty::Struct(_) | Ty::Result(..) => "{ 0 }".to_string(),
+            _ => "0".to_string(),
+        }
+    }
+
+    /// 入れ子の配列リテラルの葉がすべてリテラルの定数か（入れ子の初期化子 `{ { 1u, 2u }, { 3u, 4u } }` にできる）
+    /// whether every leaf of a nested array literal is a literal constant (it can become a nested initializer)
+    fn nested_lit_const(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::ArrayLit(xs) => xs.iter().all(|x| self.nested_lit_const(x)),
+            ExprKind::ArrayRepeat(x, _) => self.is_zero_value(x),
+            ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) => true,
+            ExprKind::Unary(UnOp::Neg, x) => matches!(x.kind, ExprKind::Int(..) | ExprKind::Float(..)),
+            _ => false,
+        }
+    }
+
+    /// 定数だけの入れ子の配列リテラルの初期化子（nested_lit_const のときだけ呼ぶ） / the initializer of a nested array literal
+    /// made of constants only (call only when nested_lit_const holds)
+    fn nested_lit_init(&mut self, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::ArrayLit(xs) => {
+                let parts: Vec<String> = xs.iter().map(|x| self.nested_lit_init(x)).collect();
+                format!("{{ {} }}", parts.join(", "))
+            }
+            ExprKind::ArrayRepeat(..) => Self::zero_braces(&self.ty(e)),
+            _ => self.val(e),
+        }
+    }
+
     fn int_lit_c(&self, v: i128, it: IntTy, sp: Option<Span>) -> String {
         let hex = sp.map(|s| self.src.snippet(s).starts_with("0x") || self.src.snippet(s).starts_with("0X")).unwrap_or(false);
         let body = if hex && v >= 0 { format!("{:#x}", v) } else { format!("{}", v) };
@@ -3940,6 +4030,34 @@ impl<'a, 'p> Cg<'a, 'p> {
 
     fn let_array(&mut self, l: &LetStmt, init: &Expr, t: &Ty) {
         match &init.kind {
+            // 入れ子の配列（要素が配列）: C では配列で配列の要素を初期化できない。定数だけなら入れ子の初期化子、ほかは行を
+            // 順に評価してから行ごとに写す / a nested array (its elements are arrays): C cannot initialize an array element
+            // with an array. Constants only become a nested initializer; otherwise the rows are evaluated in order, then
+            // copied row by row
+            ExprKind::ArrayLit(elems) if Self::nested_rows(t).is_some() => {
+                let (row_ty, _) = Self::nested_rows(t).unwrap_or((Ty::Err, 0));
+                if self.nested_lit_const(init) {
+                    let v = self.nested_lit_init(init);
+                    let n = self.declare_local(l.bind);
+                    let d = self.cdecl(t, &n);
+                    self.emit(format!("{} = {};", d, v));
+                } else {
+                    let rows = self.nested_row_vals(elems, &row_ty, false);
+                    let n = self.declare_local(l.bind);
+                    let d = self.cdecl(t, &n);
+                    self.emit(format!("{};", d));
+                    self.emit_row_copies(&n, &row_ty, &rows);
+                }
+            }
+            // 入れ子の配列の繰り返し: 行を 1 回だけ評価し、どの行にも写す / a repeated row: evaluated once, copied into every row
+            ExprKind::ArrayRepeat(v, _) if Self::nested_rows(t).is_some() && !self.is_zero_value(v) => {
+                let (row_ty, len) = Self::nested_rows(t).unwrap_or((Ty::Err, 0));
+                let n = self.declare_local(l.bind);
+                let d = self.cdecl(t, &n);
+                let row = self.val(v);
+                self.emit(format!("{};", d));
+                self.emit_row_fill(&n, &row_ty, len, &row);
+            }
             ExprKind::ArrayLit(elems) => {
                 let et = match t {
                     Ty::Array(e, _) => (**e).clone(),
@@ -3955,7 +4073,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             ExprKind::ArrayRepeat(v, _) => {
                 let n = self.declare_local(l.bind);
                 let d = self.cdecl(t, &n);
-                if self.is_zero_like(v) {
+                if self.is_zero_value(v) {
                     self.emit(format!("{} = {{ 0 }};", d));
                 } else {
                     let val = self.val(v);
@@ -3977,6 +4095,49 @@ impl<'a, 'p> Cg<'a, 'p> {
 
     fn array_elem_init(&mut self, v: &str, _x: &Expr, _et: &Ty) -> String {
         v.to_string()
+    }
+
+    /// 入れ子の配列の行を 1 つずつ評価する（ソースの順）。あとに副作用のある式（あとの行・あとのフィールド = later）が
+    /// あれば、場所から読む行はその場で一時配列に写す（あとの式がその場所を変えても、書いた順の値になる）
+    /// evaluate the rows of a nested array one by one (source order); when an expression with side effects follows (a later
+    /// row, or a later field = later), a row read from a place is copied into a temporary array right away (it keeps the
+    /// value of its turn even if a later expression changes the place)
+    fn nested_row_vals(&mut self, xs: &[Expr], row_ty: &Ty, later: bool) -> Vec<String> {
+        let imp: Vec<bool> = xs.iter().map(|x| !self.pure(x)).collect();
+        let mut out = Vec::new();
+        for (i, x) in xs.iter().enumerate() {
+            let v = self.val(x);
+            let fresh = matches!(x.kind, ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..));
+            if !fresh && (later || imp[i + 1..].iter().any(|b| *b)) {
+                out.push(self.row_snapshot(row_ty, &v));
+            } else {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// 行の値を新しい一時配列へ写す / copy a row value into a new temporary array
+    fn row_snapshot(&mut self, row_ty: &Ty, v: &str) -> String {
+        let n = self.new_tmp("row");
+        let d = self.cdecl(row_ty, &n);
+        self.emit(format!("{}; __builtin_memcpy({}, {}, sizeof {});", d, n, v, n));
+        n
+    }
+
+    /// dst の行 0..len のどれにも同じ行 row（1 回だけ評価した値）を写す / copy the same row (a value evaluated once) into
+    /// rows 0..len of dst
+    fn emit_row_fill(&mut self, dst: &str, row_ty: &Ty, len: u64, row: &str) {
+        let rc = self.payload_cty(row_ty);
+        self.emit(format!("for (size_t _i = 0; _i < {}u; _i++) __builtin_memcpy({}[_i], {}, sizeof({}));", len, dst, row, rc));
+    }
+
+    /// dst の行 i へ rows[i] を写す / copy rows[i] into row i of dst
+    fn emit_row_copies(&mut self, dst: &str, row_ty: &Ty, rows: &[String]) {
+        let rc = self.payload_cty(row_ty);
+        for (i, r) in rows.iter().enumerate() {
+            self.emit(format!("__builtin_memcpy({}[{}], {}, sizeof({}));", dst, i, r, rc));
+        }
     }
 
     /// 文として評価する（値は捨てる） / evaluate as a statement (value discarded)
@@ -6725,6 +6886,31 @@ impl<'a, 'p> Cg<'a, 'p> {
                 }
             };
             match &rhs.kind {
+                // 入れ子の配列の繰り返し: 行を 1 回だけ評価する。場所から読む行は先に一時配列へ写す（書き込み先と重なり
+                // うる: `a = [a[0]; 2]`）。C では配列に代入できないので行ごとに写す / a repeated row of a nested array:
+                // evaluated once; a row read from a place is first copied into a temporary (it may overlap the destination:
+                // `a = [a[0]; 2]`); C cannot assign arrays, so it is copied row by row
+                ExprKind::ArrayRepeat(v, _) if Self::nested_rows(&arr_ty).is_some() => {
+                    let (row_ty, len) = Self::nested_rows(&arr_ty).unwrap_or((Ty::Err, 0));
+                    let row = self.val(v);
+                    let row = if matches!(v.kind, ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..)) { row } else { self.row_snapshot(&row_ty, &row) };
+                    let d = self.drop_code(&arr_ty, &place);
+                    if !d.is_empty() {
+                        self.emit(d);
+                    }
+                    self.emit_row_fill(&place, &row_ty, len, &row);
+                }
+                // 入れ子の配列リテラル: 値を一時配列に作り終えてから写す（右辺が書き込み先の行を読んでも、書いた順の値になる）
+                // a nested array literal: the value is built in a temporary array first, then copied (right even when the
+                // right side reads rows of the destination)
+                ExprKind::ArrayLit(_) if Self::nested_rows(&arr_ty).is_some() => {
+                    let src = self.val(rhs);
+                    let d = self.drop_code(&arr_ty, &place);
+                    if !d.is_empty() {
+                        self.emit(d);
+                    }
+                    self.emit(format!("__builtin_memcpy({}, {}, {});", place, src, size));
+                }
                 ExprKind::ArrayRepeat(v, _) => {
                     let val = self.val(v);
                     let val = self.hoist(&self.ty(v), &val);
@@ -6949,6 +7135,11 @@ impl<'a, 'p> Cg<'a, 'p> {
     fn hoist_force(&mut self, t: &Ty, v: &str) -> String {
         let n = self.new_tmp("t");
         let d = self.cdecl(t, &n);
+        if Self::nested_rows(t).is_some() {
+            // 入れ子の配列は配列で初期化できないので写す / a nested array cannot be initialized from an array: copy it
+            self.emit(format!("{}; __builtin_memcpy({}, {}, sizeof {});", d, n, v, n));
+            return n;
+        }
         self.emit(format!("{} = {};", d, v));
         n
     }
@@ -7140,14 +7331,34 @@ impl<'a, 'p> Cg<'a, 'p> {
                 let n = self.new_tmp("arr");
                 let d = self.cdecl(&t, &n);
                 match &e.kind {
+                    // 入れ子の配列: 定数だけなら入れ子の初期化子、ほかは行を順に評価して行ごとに写す（配列で配列の要素を
+                    // 初期化できない） / a nested array: a nested initializer for constants only, otherwise the rows are
+                    // evaluated in order and copied row by row (an array element cannot be initialized with an array)
+                    ExprKind::ArrayLit(elems) if Self::nested_rows(&t).is_some() => {
+                        let (row_ty, _) = Self::nested_rows(&t).unwrap_or((Ty::Err, 0));
+                        if self.nested_lit_const(e) {
+                            let v = self.nested_lit_init(e);
+                            self.emit(format!("{} = {};", d, v));
+                        } else {
+                            let rows = self.nested_row_vals(elems, &row_ty, false);
+                            self.emit(format!("{};", d));
+                            self.emit_row_copies(&n, &row_ty, &rows);
+                        }
+                    }
                     ExprKind::ArrayLit(elems) => {
                         let refs: Vec<&Expr> = elems.iter().collect();
                         let vals = self.operands(&refs);
                         self.emit(format!("{} = {{ {} }};", d, vals.join(", ")));
                     }
                     ExprKind::ArrayRepeat(v, _) => {
-                        if self.is_zero_like(v) {
+                        if self.is_zero_value(v) {
                             self.emit(format!("{} = {{ 0 }};", d));
+                        } else if let Some((row_ty, len)) = Self::nested_rows(&t) {
+                            // 入れ子の配列の繰り返し: 行を 1 回だけ評価し、どの行にも写す / a repeated row: evaluated once,
+                            // copied into every row
+                            let row = self.val(v);
+                            self.emit(format!("{};", d));
+                            self.emit_row_fill(&n, &row_ty, len, &row);
                         } else {
                             let val = self.val(v);
                             let val = self.hoist(&self.ty(v), &val);
@@ -7728,6 +7939,11 @@ impl<'a, 'p> Cg<'a, 'p> {
         if !crate::sema::is_place_expr(e) {
             // 一時値への参照: 値を一時変数に置いて借りる / reference to a temporary
             let v = self.val(e);
+            // 入れ子の配列リテラルの値はもう新しい一時配列なので、そのまま借りる / the value of a nested array literal is
+            // already a new temporary array: borrow it as is
+            if Self::nested_rows(&t).is_some() && matches!(e.kind, ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..)) {
+                return v;
+            }
             let tmp = self.hoist_force(&t, &v);
             return match t {
                 Ty::Own(_) | Ty::DmaOwn(_) | Ty::Array(..) => tmp,
@@ -8572,7 +8788,7 @@ impl<'a, 'p> Cg<'a, 'p> {
         let coll = self.gc_collect_flags(&fexprs);
         let own_mark = self.gc_own_temps.len();
         let mut vals: Vec<(String, String)> = Vec::new();
-        let mut array_moves: Vec<(String, String)> = Vec::new();
+        let mut array_moves: Vec<(String, FieldCopy)> = Vec::new();
         for (k, (fname, _, v)) in fields.iter().enumerate() {
             let fty = info.field(fname).map(|x| x.1.ty.clone()).unwrap_or(Ty::Err);
             if let Some(p) = packed_children.and_then(|m| m.get(&v.id)) {
@@ -8581,6 +8797,31 @@ impl<'a, 'p> Cg<'a, 'p> {
             }
             let val = match (&v.kind, &fty) {
                 (ExprKind::ArrayRepeat(x, _), Ty::Array(..)) if self.is_zero_like(x) => "{ 0 }".to_string(),
+                // 入れ子の配列のゼロ: どの段にも中括弧（フィールドの初期化子に裸の { 0 } は GCC の -Wmissing-braces が出る）
+                // a zero nested array: braces at every level (a bare { 0 } in a field initializer trips GCC -Wmissing-braces)
+                (ExprKind::ArrayRepeat(x, _), Ty::Array(..)) if self.is_zero_value(x) => Self::zero_braces(&fty),
+                // 入れ子の配列のフィールド: ゼロで作り、構造体を作った直後に行ごとに写す（行の数によらない）。場所から読む
+                // 行は、あとのフィールドに副作用があればその場で一時配列へ写す / a nested-array field: built as zero and copied
+                // row by row right after the struct is built (whatever the row count); a row read from a place is copied into
+                // a temporary right away when a later field has side effects
+                (ExprKind::ArrayRepeat(x, _), Ty::Array(et, n)) if matches!(**et, Ty::Array(..)) => {
+                    let later = imp[k + 1..].iter().any(|b| *b);
+                    let row = self.val(x);
+                    let fresh = matches!(x.kind, ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..));
+                    let row = if later && !fresh { self.row_snapshot(et, &row) } else { row };
+                    array_moves.push((fname.clone(), FieldCopy::Fill((**et).clone(), *n, row)));
+                    Self::zero_braces(&fty)
+                }
+                (ExprKind::ArrayLit(xs), Ty::Array(et, _)) if matches!(**et, Ty::Array(..)) => {
+                    if self.nested_lit_const(v) {
+                        self.nested_lit_init(v)
+                    } else {
+                        let later = imp[k + 1..].iter().any(|b| *b);
+                        let rows = self.nested_row_vals(xs, et, later);
+                        array_moves.push((fname.clone(), FieldCopy::Rows((**et).clone(), rows)));
+                        Self::zero_braces(&fty)
+                    }
+                }
                 (ExprKind::ArrayRepeat(x, _), Ty::Array(et, n)) if *n <= 32 => {
                     let one = self.val(x);
                     let one = self.hoist(&(**et).clone(), &one);
@@ -8593,8 +8834,13 @@ impl<'a, 'p> Cg<'a, 'p> {
                 }
                 (_, Ty::Array(..)) => {
                     let src = self.val(v);
-                    array_moves.push((fname.clone(), src));
-                    "{ 0 }".to_string()
+                    array_moves.push((fname.clone(), FieldCopy::Whole(src)));
+                    // 入れ子の配列はどの段にも中括弧 / a nested array gets braces at every level
+                    if Self::nested_rows(&fty).is_some() {
+                        Self::zero_braces(&fty)
+                    } else {
+                        "{ 0 }".to_string()
+                    }
                 }
                 _ => {
                     let x = self.val(v);
@@ -8628,8 +8874,18 @@ impl<'a, 'p> Cg<'a, 'p> {
         }
         let tmp = self.new_tmp("s");
         self.emit(format!("{} {} = {};", c, tmp, lit));
-        for (f, src) in array_moves {
-            self.emit(format!("__builtin_memcpy({t}.{f}, {s}, sizeof {t}.{f});", t = tmp, f = f, s = src));
+        for (f, mv) in array_moves {
+            match mv {
+                FieldCopy::Whole(src) => self.emit(format!("__builtin_memcpy({t}.{f}, {s}, sizeof {t}.{f});", t = tmp, f = f, s = src)),
+                FieldCopy::Fill(row_ty, n, row) => {
+                    let dst = format!("{}.{}", tmp, sanitize_field(&f));
+                    self.emit_row_fill(&dst, &row_ty, n, &row);
+                }
+                FieldCopy::Rows(row_ty, rows) => {
+                    let dst = format!("{}.{}", tmp, sanitize_field(&f));
+                    self.emit_row_copies(&dst, &row_ty, &rows);
+                }
+            }
         }
         if hand_over {
             self.gc_hand_over(own_mark);
@@ -8725,7 +8981,14 @@ impl<'a, 'p> Cg<'a, 'p> {
         let disp = self.s.t.display(payload);
         // 中身の値を先に評価する（評価の順序はソースのとおり） / evaluate the contents first (source order)
         let arr = match (&inner.kind, payload) {
-            (ExprKind::ArrayRepeat(v, _), Ty::Array(..)) if self.is_zero_like(v) => Some(None),
+            (ExprKind::ArrayRepeat(v, _), Ty::Array(..)) if self.is_zero_value(v) => Some(None),
+            // 入れ子の配列: 行を 1 回だけ評価し、確保した領域のどの行にも写す（行は配列なので代入できない）
+            // a nested array: the row is evaluated once and copied into every row of the new region (rows are arrays and
+            // cannot be assigned)
+            (ExprKind::ArrayRepeat(v, _), Ty::Array(et, _)) if matches!(**et, Ty::Array(..)) => {
+                let one = self.val(v);
+                Some(Some(("rows", one)))
+            }
             (ExprKind::ArrayRepeat(v, _), Ty::Array(et, _)) => {
                 let one = self.val(v);
                 let one = self.hoist(&(**et).clone(), &one);
@@ -8756,6 +9019,10 @@ impl<'a, 'p> Cg<'a, 'p> {
         ));
         match (arr, v) {
             (Some(None), _) => self.emit(format!("__builtin_memset({}, 0, sizeof({}));", o, pay)),
+            (Some(Some(("rows", one))), _) => {
+                let (row_ty, len) = Self::nested_rows(payload).unwrap_or((Ty::Err, 0));
+                self.emit_row_fill(&o, &row_ty, len, &one);
+            }
             (Some(Some(("repeat", one))), _) => {
                 let len = if let Ty::Array(_, n) = payload { *n } else { 0 };
                 self.emit(format!("for (size_t _i = 0; _i < {}u; _i++) {}[_i] = {};", len, o, one));
@@ -8806,6 +9073,17 @@ enum ArmBody<'a> {
     B(&'a Block),
     E(&'a Expr),
     Empty,
+}
+
+/// 構造体リテラルを作った直後に配列のフィールドへ写すもの / what is copied into an array field right after a struct literal
+/// is built
+enum FieldCopy {
+    /// 配列まるごと（memcpy） / the whole array (memcpy)
+    Whole(String),
+    /// 入れ子の配列: 同じ行（1 回だけ評価した値）をどの行にも / a nested array: the same row (evaluated once) into every row
+    Fill(Ty, u64, String),
+    /// 入れ子の配列: 行ごと / a nested array: row by row
+    Rows(Ty, Vec<String>),
 }
 
 fn summarize_names(v: &[String]) -> String {
