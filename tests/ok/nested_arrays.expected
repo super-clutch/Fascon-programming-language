@@ -1,0 +1,68 @@
+v1 0
+v1 all 0
+v2 14
+v2 all 56
+v3 1
+v3 all 0
+v4 15
+v4 all 56
+v5 1
+v5 all 0
+v5 small 1
+v6 1234
+v7 14
+v7 all 56
+v8 14
+v9 10
+v9 all 40
+v10 18
+v10 all 72
+no type 24
+temporary 12
+mut ref 5
+row copy 5
+option 5678
+once let calls 1
+once let 14
+once field calls 1
+once field 56
+once own calls 1
+once own 14
+once assign calls 1
+once assign 56
+eval 1
+eval 2
+eval 3
+eval 4
+order 1234
+kept row 150
+swap 3412
+self repeat 1212
+assign literal 9876
+big field 7682
+field literal 36
+field from local 48
+field from rows 28
+arena 17
+shared arena 10244
+own noise 10
+own literal 36
+own noise 12
+own repeat 48
+own no alias 8
+own clone 101
+own zero 7
+own assign 72
+static zero 0
+static 3 78
+static field 5
+three let 36
+three field 72
+three write 51
+three assign 24
+three own 60
+three literal 36
+u32 600000
+u32 field 42
+f64 field 12.0
+f64 let 1.0

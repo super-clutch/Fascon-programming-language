@@ -1293,23 +1293,6 @@
   ]
  },
  {
-  "aliases": [
-   "Id",
-   "ハンドル",
-   "handle",
-   "cross-index",
-   "クロス・インデックス型",
-   "着色",
-   "coloring"
-  ],
-  "category": "アリーナ・世代（1.0）",
-  "constraints": "整数から Id は作れない（外部の値は validate で検証）。",
-  "detail": "`Id<@file>` と `Id<@process>` は別の型で、混ぜると F2101。コピーできる値なので構造体に何個でも保存でき、循環グラフ（親子・兄弟・逆リンク）を参照なしで表せる。`Option<Id<@a>>` は 0 を None に使うので 4 バイトのまま。",
-  "name": "Id<@a>",
-  "remedy": "`.index()` / `.generation()` / `.raw()` で中身を見られる。",
-  "summary": "アリーナに着色されたハンドル（32 ビット: 世代 32-K + 添字 K、K は容量から決まる）"
- },
- {
   "name": "世代タグ",
   "category": "アリーナ・世代（1.0）",
   "summary": "ABA 問題を防ぐ再利用カウンタ",
@@ -1323,52 +1306,6 @@
    "世代",
    "再利用"
   ]
- },
- {
-  "aliases": [
-   "get",
-   "get_mut",
-   "lookup",
-   "ルックアップ",
-   "if let"
-  ],
-  "category": "アリーナ・世代（1.0）",
-  "constraints": "参照が生きている間、同じアリーナのスロットを触る（解放する）関数は呼べない: F2502。効果は呼び出し先まで推移的に計算される。",
-  "detail": "`if let Some(p) = @process.get_mut(pid) { p.state = 1; }`。p は第二級参照で、ブロックの外へ出られない。古い Id なら None の腕へ。",
-  "name": "@a.get / @a.get_mut",
-  "remedy": "必要な値をローカルへ写してからブロックを出て操作する。",
-  "summary": "一時的なルックアップ（if let / match の中だけの参照）"
- },
- {
-  "aliases": [
-   "index",
-   "スロット",
-   "slot",
-   "生存証明",
-   "liveness proof"
-  ],
-  "category": "アリーナ・世代（1.0）",
-  "constraints": "同じ呼び出しに同じアリーナの &mut を 2 つ渡すと F0499（Id が同じかもしれない）。",
-  "detail": "フィールドの読み書き・`&mut @a[id]` の受け渡しに使う。alloc の直後・成功したルックアップの中・一度検査した後など、生存を静的に証明できる場所では世代検査を省く（`fascon regions` で件数を確認）。",
-  "name": "@a[id]",
-  "remedy": "片方の値をローカルへ写すか、呼び出しを分ける。",
-  "summary": "検査付きのスロット参照（古い Id なら安全に停止）"
- },
- {
-  "aliases": [
-   "alloc",
-   "free",
-   "remove",
-   "validate",
-   "contains",
-   "for id in"
-  ],
-  "category": "アリーナ・世代（1.0）",
-  "constraints": "再利用は FIFO（解放した順）。",
-  "detail": "alloc(v) → Option<Id>（満杯なら None）。free(id) → bool（own フィールドも解放し、世代 +1）。remove(id) → Option<T>（所有権ごと取り出す）。validate(raw: u32) → Option<Id>（システムコールなど外から来た値を安全に Id へ戻す）。`for id in @a { }` で生存スロットだけを回れる（本体で free してよい）。",
-  "name": "@a.alloc / free / remove / validate",
-  "remedy": "",
-  "summary": "スロットの確保・解放・取り出し・外部値の検証"
  },
  {
   "name": "own T",

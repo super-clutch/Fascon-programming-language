@@ -32,6 +32,14 @@ pub fn find_tool(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+/// 生成 C を翻訳するときの安全網: 整数とポインタの取り違え・合わないポインタの型は警告ではなくエラーにする（成功した
+/// ビルドの警告は表示されないので、型検査を通ったプログラムが黙って壊れた値で動くのを防ぐ。ERRATA-1.0 の 1）。GCC 5 以降と
+/// Clang が受け付ける。生成 C は変わらない
+/// the safety net when generated C is compiled: integer / pointer mix-ups and mismatched pointer types are errors, not
+/// warnings (warnings of a successful build are not shown, so this keeps a type-checked program from silently running
+/// with broken values; ERRATA-1.0 item 1). GCC 5 or later and Clang accept them; the generated C does not change
+pub const C_SAFETY_FLAGS: [&str; 2] = ["-Werror=int-conversion", "-Werror=incompatible-pointer-types"];
+
 fn run_cmd(cmd: &mut Command, what: &str) -> Result<(), String> {
     let out = cmd.output().map_err(|e| format!("{}: {}", what, e))?;
     if !out.status.success() {
@@ -166,7 +174,7 @@ impl Toolchain {
     }
 }
 
-const X86_FLAGS: [&str; 17] = [
+const X86_FLAGS: [&str; 19] = [
     "-O2",
     "-std=c11",
     "-ffreestanding",
@@ -181,6 +189,8 @@ const X86_FLAGS: [&str; 17] = [
     "-march=x86-64",
     "-Wall",
     "-Wextra",
+    C_SAFETY_FLAGS[0],
+    C_SAFETY_FLAGS[1],
     "-DFASCON2_FREESTANDING",
     "-DFASCON2_HEAP_SIZE=64",
     "-DFASCON2_FRAME_SIZE=64",
@@ -257,7 +267,7 @@ pub fn build_aarch64_bios(c_file: &Path, out_dir: &Path, name: &str, lang: Lang,
         )
         .to_string()
     })?;
-    let flags = ["-mcpu=cortex-a72", "-O2", "-std=c11", "-ffreestanding", "-fno-builtin", "-nostdlib", "-mstrict-align", "-Wall", "-Wextra", "-DFASCON2_FREESTANDING", "-DFASCON2_HEAP_SIZE=64", "-DFASCON2_FRAME_SIZE=64"];
+    let flags = ["-mcpu=cortex-a72", "-O2", "-std=c11", "-ffreestanding", "-fno-builtin", "-nostdlib", "-mstrict-align", "-Wall", "-Wextra", C_SAFETY_FLAGS[0], C_SAFETY_FLAGS[1], "-DFASCON2_FREESTANDING", "-DFASCON2_HEAP_SIZE=64", "-DFASCON2_FRAME_SIZE=64"];
     let inc = format!("-I{}", out_dir.display());
     let mut objs = Vec::new();
     for (src, obj) in [(bsp.join("firmware.S"), "a64_fw.o"), (bsp.join("start.S"), "a64_start.o"), (bsp.join("bsp.c"), "a64_bsp.o"), (c_file.to_path_buf(), "a64_app.o")] {
@@ -287,7 +297,7 @@ pub fn build_user_aarch64(c_file: &Path, out_dir: &Path, name: &str, base: u64, 
     std::fs::create_dir_all(&bsp).and_then(|_| wr("crt0.S", assets::USER_CRT0_S)).and_then(|_| wr("user.c", assets::USER_C)).and_then(|_| wr("user.ld", assets::USER_LD)).map_err(|e| e.to_string())?;
     let elf = out_dir.join(format!("{}.user.elf", name));
     let inc = format!("-I{}", out_dir.display());
-    let common = ["-mcpu=cortex-a72", "-Os", "-std=c11", "-ffreestanding", "-fno-builtin", "-nostdlib", "-mstrict-align", "-ffunction-sections", "-fdata-sections", "-Wall", "-Wextra", "-DFASCON2_FREESTANDING", "-DFASCON2_USER=1", "-DFASCON2_HEAP_SIZE=64", "-DFASCON2_FRAME_SIZE=64"];
+    let common = ["-mcpu=cortex-a72", "-Os", "-std=c11", "-ffreestanding", "-fno-builtin", "-nostdlib", "-mstrict-align", "-ffunction-sections", "-fdata-sections", "-Wall", "-Wextra", C_SAFETY_FLAGS[0], C_SAFETY_FLAGS[1], "-DFASCON2_FREESTANDING", "-DFASCON2_USER=1", "-DFASCON2_HEAP_SIZE=64", "-DFASCON2_FRAME_SIZE=64"];
     let defs = [format!("--defsym=USER_BASE={:#x}", base), format!("--defsym=USER_SIZE={:#x}", size)];
     let want_gcc = cc_pref == Some("gcc");
     let clang = if want_gcc { None } else { find_tool(&["clang", "clang-18", "clang-17", "clang-16", "clang-19"]) };
@@ -356,6 +366,8 @@ pub fn build_user_x86_64(c_file: &Path, out_dir: &Path, name: &str, base: u64, s
         "-fdata-sections",
         "-Wall",
         "-Wextra",
+        C_SAFETY_FLAGS[0],
+        C_SAFETY_FLAGS[1],
         "-DFASCON2_FREESTANDING",
         "-DFASCON2_USER=1",
         "-DFASCON2_HEAP_SIZE=64",
@@ -446,7 +458,7 @@ pub fn build_aarch64(c_file: &Path, out_dir: &Path, name: &str, lang: Lang, cc_p
     let bsp = write_bsp(out_dir).map_err(|e| e.to_string())?;
     let elf = out_dir.join(format!("{}.elf", name));
     let inc = format!("-I{}", out_dir.display());
-    let mut common = vec!["-mcpu=cortex-a72", "-O2", "-std=c11", "-ffreestanding", "-fno-builtin", "-nostdlib", "-mstrict-align", "-Wall", "-Wextra", "-DFASCON2_FREESTANDING", "-DFASCON2_HEAP_SIZE=64", "-DFASCON2_FRAME_SIZE=64"];
+    let mut common = vec!["-mcpu=cortex-a72", "-O2", "-std=c11", "-ffreestanding", "-fno-builtin", "-nostdlib", "-mstrict-align", "-Wall", "-Wextra", C_SAFETY_FLAGS[0], C_SAFETY_FLAGS[1], "-DFASCON2_FREESTANDING", "-DFASCON2_HEAP_SIZE=64", "-DFASCON2_FRAME_SIZE=64"];
     // マルチコアのプログラム: BSP も同じ定義で翻訳する（コアごとの実体は TLS。TP からの固定の位置で読む）
     // a multi-core program: the BSP is compiled with the same definition (per-core instances are TLS at fixed offsets from TP)
     if is_smp_c(c_file) {
@@ -561,6 +573,7 @@ pub fn build_host(c_file: &Path, out_dir: &Path, name: &str, lang: Lang, native:
     let build = |flags: &[&str]| -> Result<(), String> {
         let mut c = Command::new(&cc);
         c.args(["-O2", "-std=c11", "-Wall", "-Wextra", "-DFASCON2_HOSTED_MMIO"]);
+        c.args(C_SAFETY_FLAGS);
         // マルチコアのプログラム: PC ではコア = スレッド（コアごとの実体はスレッドごとの実体になる）
         // a multi-core program: on the PC a core is a thread (per-core instances become per-thread instances)
         if smp {

@@ -1,0 +1,284 @@
+// 入れ子の配列の値（docs/ERRATA-1.0.md の 1）: let（型注釈あり・なし）・代入・式の値・構造体のフィールド（行が 32 以下・
+// 32 超）・arena / shared arena の alloc・own・static・参照の引数・3 段の入れ子・u32 と f64 の要素。どの確かめも全要素の和か
+// 各要素を出す（ゴミの値なら必ず分かる）。繰り返しの要素の式は 1 回だけ評価され、行はソースの順に評価される
+// nested array values (docs/ERRATA-1.0.md item 1): let (with and without a type), assignment, expression values, struct
+// fields (32 rows or fewer, more than 32), arena / shared arena alloc, own, static, reference parameters, three levels,
+// u32 and f64 elements. Every check prints the sum of all elements or each element (garbage always shows). A repeated
+// element expression is evaluated once, and rows are evaluated in source order
+
+struct T { h: [[u8; 4]; 2], n: u32 }
+struct Big { h: [[u8; 64]; 40], n: u32 }
+struct Tri { c: [[[u16; 2]; 3]; 2] }
+struct Mix { w: [[u32; 3]; 2], f: [[f64; 2]; 2] }
+
+shared arena ts: T[1];
+shared arena bigs: Big[2];
+arena tas: T[4];
+
+static G: [[u8; 4]; 2] = [[7; 4]; 2];
+static Z: [[u8; 4]; 2] = [[0; 4]; 2];
+static C3: [[[u16; 2]; 3]; 2] = [[[1, 2], [3, 4], [5, 6]], [[7, 8], [9, 10], [11, 12]]];
+static ST: T = T { h: [[0; 4]; 2], n: 5 };
+
+fn show(label: Str, v: u32) {
+    put(label);
+    put(" ");
+    put(v);
+    put("\n");
+}
+
+fn showf(label: Str, v: f64) {
+    put(label);
+    put(" ");
+    put(v);
+    put("\n");
+}
+
+// 4 行 2 列の全要素の和（&[[u8; 4]; 2] を受け取る関数） / the sum of all elements (a function taking &[[u8; 4]; 2])
+fn sum24(m: &[[u8; 4]; 2]) -> u32 {
+    let mut s: u32 = 0;
+    let mut i: usize = 0;
+    while i < 2 {
+        let mut j: usize = 0;
+        while j < 4 {
+            s = s + (m[i][j] as u32);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    s
+}
+
+fn sum22(m: &[[u8; 2]; 2]) -> u32 {
+    (m[0][0] as u32) + (m[0][1] as u32) + (m[1][0] as u32) + (m[1][1] as u32)
+}
+
+// 各要素を桁に並べる（行の入れ替わりも分かる） / each element as one digit (swapped rows show too)
+fn digits22(m: &[[u8; 2]; 2]) -> u32 {
+    (m[0][0] as u32) * 1000 + (m[0][1] as u32) * 100 + (m[1][0] as u32) * 10 + (m[1][1] as u32)
+}
+
+fn sum_big(m: &[[u8; 64]; 40]) -> u32 {
+    let mut s: u32 = 0;
+    let mut i: usize = 0;
+    while i < 40 {
+        let mut j: usize = 0;
+        while j < 64 {
+            s = s + (m[i][j] as u32);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    s
+}
+
+fn sum3(m: &[[[u16; 2]; 3]; 2]) -> u32 {
+    let mut s: u32 = 0;
+    let mut i: usize = 0;
+    while i < 2 {
+        let mut j: usize = 0;
+        while j < 3 {
+            let mut k: usize = 0;
+            while k < 2 {
+                s = s + (m[i][j][k] as u32);
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    s
+}
+
+fn sum_w(m: &[[u32; 3]; 2]) -> u32 {
+    m[0][0] + m[0][1] + m[0][2] + m[1][0] + m[1][1] + m[1][2]
+}
+
+fn sum_f(m: &[[f64; 2]; 2]) -> f64 {
+    m[0][0] + m[0][1] + m[1][0] + m[1][1]
+}
+
+fn bump(m: &mut [[u8; 4]; 2]) {
+    m[1][2] = m[1][2] + 1;
+}
+
+// 呼ばれた回数を数える / counts its calls
+fn tick(c: &mut u32) -> u8 {
+    c = c + 1;
+    7
+}
+
+// 評価の順序を出す / prints the order of evaluation
+fn trace(k: u8) -> u8 {
+    show("eval", k as u32);
+    k
+}
+
+fn change(r: &mut [u8; 4]) -> u8 {
+    r[0] = 50;
+    2
+}
+
+// 関数の外へ出る own（行が一時配列を指していないこと） / an own leaving its function (rows never point at a temporary)
+fn make_own() -> own [[u8; 4]; 2] {
+    own [[1u8, 2, 3, 4], [5, 6, 7, 8]]
+}
+
+fn make_own_repeat() -> own [[u8; 4]; 2] {
+    own [[6u8; 4]; 2]
+}
+
+// スタックを別の値で上書きする / overwrites the stack with other values
+fn noise(k: u32) -> u32 {
+    let z: [u32; 16] = [k; 16];
+    z[3] + z[9]
+}
+
+fn main() {
+    // ───── v1〜v10 ─────
+    let a1: [[u8; 4]; 2] = [[0; 4]; 2];
+    show("v1", (a1[0][0] as u32) + (a1[1][3] as u32));
+    show("v1 all", sum24(&a1));
+    let a2: [[u8; 4]; 2] = [[7; 4]; 2];
+    show("v2", (a2[0][0] as u32) + (a2[1][3] as u32));
+    show("v2 all", sum24(&a2));
+    let t3 = T { h: [[0; 4]; 2], n: 1 };
+    show("v3", (t3.h[0][0] as u32) + (t3.h[0][1] as u32) + t3.n);
+    show("v3 all", sum24(&t3.h));
+    let t4 = T { h: [[7; 4]; 2], n: 1 };
+    show("v4", (t4.h[0][0] as u32) + (t4.h[1][3] as u32) + t4.n);
+    show("v4 all", sum24(&t4.h));
+    ts.alloc(T { h: [[0; 4]; 2], n: 1 });
+    bigs.alloc(Big { h: [[0; 64]; 40], n: 1 });
+    for i in bigs { show("v5", (bigs[i].h[0][0] as u32) + (bigs[i].h[39][63] as u32) + bigs[i].n); }
+    for i in bigs { show("v5 all", sum_big(&bigs[i].h)); }
+    for i in ts { show("v5 small", sum24(&ts[i].h) + ts[i].n); }
+    let a6: [[u8; 2]; 2] = [[1, 2], [3, 4]];
+    show("v6", digits22(&a6));
+    show("v7", (G[0][0] as u32) + (G[1][3] as u32));
+    show("v7 all", sum24(&G));
+    let o8 = own [[7u8; 4]; 2];
+    show("v8", (o8[0][0] as u32) + (o8[1][3] as u32));
+    let mut a9: [[u8; 4]; 2] = [[1; 4]; 2];
+    a9 = [[5; 4]; 2];
+    show("v9", (a9[0][0] as u32) + (a9[1][3] as u32));
+    show("v9 all", sum24(&a9));
+    let x: u8 = 9;
+    let a10: [[u8; 4]; 2] = [[x; 4]; 2];
+    show("v10", (a10[0][0] as u32) + (a10[1][3] as u32));
+    show("v10 all", sum24(&a10));
+
+    // ───── let の型注釈なし・式の値・参照の引数 / let without a type, expression values, reference parameters ─────
+    let b1 = [[3u8; 4]; 2];
+    show("no type", sum24(&b1));
+    show("temporary", sum24(&[[1, 1, 1, 1], [2, 2, 2, 2]]));
+    let mut b2: [[u8; 4]; 2] = [[0; 4]; 2];
+    b2[1][2] = 4;
+    bump(&mut b2);
+    show("mut ref", sum24(&b2));
+    let row: [u8; 4] = b2[1];
+    show("row copy", (row[2] as u32) + (row[0] as u32));
+    let op: Option<[[u8; 2]; 2]> = Some([[5, 6], [7, 8]]);
+    if let Some(m) = op {
+        show("option", digits22(&m));
+    }
+
+    // ───── 1 回だけの評価と評価の順序 / evaluated once, and the order of evaluation ─────
+    let mut calls: u32 = 0;
+    let e1: [[u8; 4]; 3] = [[tick(&mut calls); 4]; 3];
+    show("once let calls", calls);
+    show("once let", (e1[0][0] as u32) + (e1[2][3] as u32));
+    let mut calls2: u32 = 0;
+    let e2 = T { h: [[tick(&mut calls2); 4]; 2], n: 0 };
+    show("once field calls", calls2);
+    show("once field", sum24(&e2.h));
+    let mut calls3: u32 = 0;
+    let e3 = own [[tick(&mut calls3); 4]; 2];
+    show("once own calls", calls3);
+    show("once own", (e3[0][0] as u32) + (e3[1][3] as u32));
+    let mut calls4: u32 = 0;
+    let mut e4: [[u8; 4]; 2] = [[0; 4]; 2];
+    e4 = [[tick(&mut calls4); 4]; 2];
+    show("once assign calls", calls4);
+    show("once assign", sum24(&e4));
+    let ord: [[u8; 2]; 2] = [[trace(1), trace(2)], [trace(3), trace(4)]];
+    show("order", digits22(&ord));
+    let mut r: [u8; 4] = [1, 1, 1, 1];
+    let kept: [[u8; 4]; 2] = [r, [change(&mut r); 4]];
+    show("kept row", (kept[0][0] as u32) * 100 + (r[0] as u32));
+
+    // ───── 代入 / assignment ─────
+    let mut s1: [[u8; 2]; 2] = [[1, 2], [3, 4]];
+    s1 = [s1[1], s1[0]];
+    show("swap", digits22(&s1));
+    s1 = [s1[1]; 2];
+    show("self repeat", digits22(&s1));
+    s1 = [[9, 8], [7, 6]];
+    show("assign literal", digits22(&s1));
+
+    // ───── 構造体のフィールド / struct fields ─────
+    let big = Big { h: [[3; 64]; 40], n: 2 };
+    show("big field", sum_big(&big.h) + big.n);
+    let lit = T { h: [[1, 2, 3, 4], [5, 6, 7, 8]], n: 0 };
+    show("field literal", sum24(&lit.h));
+    let g8: [[u8; 4]; 2] = [[6; 4]; 2];
+    let r8: [u8; 4] = [1, 1, 1, 1];
+    let from_local = T { h: g8, n: 0 };
+    let from_rows = T { h: [r8, g8[0]], n: 0 };
+    show("field from local", sum24(&from_local.h));
+    show("field from rows", sum24(&from_rows.h));
+    tas.alloc(T { h: [[2; 4]; 2], n: 1 });
+    bigs.alloc(Big { h: [[4; 64]; 40], n: 3 });
+    for i in tas { show("arena", sum24(&tas[i].h) + tas[i].n); }
+    let mut bt: u32 = 0;
+    for i in bigs { bt = bt + sum_big(&bigs[i].h) + bigs[i].n; }
+    show("shared arena", bt);
+
+    // ───── own ─────
+    let o1 = make_own();
+    show("own noise", noise(5));
+    show("own literal", sum24(&o1));
+    let o2 = make_own_repeat();
+    show("own noise", noise(6));
+    show("own repeat", sum24(&o2));
+    let mut o3 = own [[7u8; 4]; 2];
+    o3[0][0] = 1;
+    show("own no alias", (o3[0][0] as u32) + (o3[1][0] as u32));
+    let mut o4 = o1.clone();
+    o4[0][0] = 100;
+    show("own clone", (o1[0][0] as u32) + (o4[0][0] as u32));
+    let mut o5 = own [[0u8; 4]; 2];
+    o5[1][1] = 7;
+    show("own zero", sum24(&o5));
+    *o5 = [[9; 4]; 2];
+    show("own assign", sum24(&o5));
+
+    // ───── static ─────
+    show("static zero", sum24(&Z));
+    show("static 3", sum3(&C3));
+    show("static field", ST.n + sum24(&ST.h));
+
+    // ───── 3 段の入れ子 / three levels ─────
+    let c1: [[[u16; 2]; 3]; 2] = [[[3; 2]; 3]; 2];
+    show("three let", sum3(&c1));
+    let tri = Tri { c: [[[6; 2]; 3]; 2] };
+    show("three field", sum3(&tri.c));
+    let mut c2: [[[u16; 2]; 3]; 2] = [[[1; 2]; 3]; 2];
+    c2[1][2][1] = 40;
+    show("three write", sum3(&c2));
+    c2 = [[[2; 2]; 3]; 2];
+    show("three assign", sum3(&c2));
+    let c3 = own [[[5u16; 2]; 3]; 2];
+    show("three own", sum3(&c3));
+    let c4: [[[u16; 2]; 3]; 2] = [[[1, 2], [3, 4], [5, 6]], [[0; 2], [0; 2], [7, 8]]];
+    show("three literal", sum3(&c4));
+
+    // ───── u32 と f64 の要素 / u32 and f64 elements ─────
+    let w1: [[u32; 3]; 2] = [[100000; 3]; 2];
+    show("u32", sum_w(&w1));
+    let mx = Mix { w: [[7; 3]; 2], f: [[1.5, 2.5], [3.5, 4.5]] };
+    show("u32 field", sum_w(&mx.w));
+    showf("f64 field", sum_f(&mx.f));
+    let f1: [[f64; 2]; 2] = [[0.25; 2]; 2];
+    showf("f64 let", sum_f(&f1));
+}

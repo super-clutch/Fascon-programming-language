@@ -16,6 +16,12 @@
   5. VS Code 拡張の辞書（vscode-extension/dictionary.json = 日本語、dictionary.en.json = 英語）は、1.0 の項目を同じ名前・
      同じ文で持つ（拡張には 0.1 の項目も入っている） / the dictionaries of the VS Code extension hold the 1.0 entries with the
      same names and the same text (they also carry the 0.1 entries)
+  6. 拡張にだけある項目（0.1 の項目）は、1.0 の項目の古い名前ではない: `@` を含む名前から `@` を除いたものが 1.0 の項目の
+     名前にならない（1.0 で `@a` は `a` と書くようになり、項目の名前も変わった）。sync_dictionary.py は拡張にだけある項目を
+     残すので、名前を変えた項目の古い写しが残らないようにここで見張る / entries found only in the extension (the 0.1
+     entries) are not old names of 1.0 entries: a name with `@`, once the `@` is dropped, is not the name of a 1.0 entry (1.0
+     writes `@a` as `a`, and the entries were renamed with it). sync_dictionary.py keeps entries found only in the
+     extension, so this guards against stale copies of renamed entries
 終了コード 0 = 問題なし / exit code 0 = no problem
 """
 import json
@@ -141,6 +147,12 @@ for rel, lang in (("vscode-extension/dictionary.json", "ja"), ("vscode-extension
                 problems.append("%s: %s.%s differs from data/dictionary.json" % (rel, e["name"], field))
         if sorted(x.get("aliases", [])) != sorted(e.get("aliases", [])):
             problems.append("%s: %s.aliases differ from data/dictionary.json" % (rel, e["name"]))
+    # 1.0 の項目の古い名前が、拡張にだけある項目として残っていないこと / no old name of a 1.0 entry is left behind as an
+    # entry found only in the extension
+    names10 = {e["name"] for e in data}
+    for n in by_name:
+        if n not in names10 and "@" in n and n.replace("@", "") in names10:
+            problems.append("%s: %s is an old name of the 1.0 entry %s (remove it; the 1.0 entry covers it)" % (rel, n, n.replace("@", "")))
 
 if VERBOSE:
     print("codes emitted by src/*.rs: %d, covered by data/dictionary.json: %d entries / %d codes" % (len(emitted), len(data), len(covered)))

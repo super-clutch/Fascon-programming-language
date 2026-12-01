@@ -1294,23 +1294,6 @@
   ]
  },
  {
-  "aliases": [
-   "Id",
-   "ハンドル",
-   "handle",
-   "cross-index",
-   "クロス・インデックス型",
-   "着色",
-   "coloring"
-  ],
-  "category": "Arenas & generations (1.0)",
-  "constraints": "An Id cannot be made from an integer (validate external values).",
-  "detail": "`Id<@file>` and `Id<@process>` are different types (mixing them is F2101). Ids are copyable values, so they can be stored anywhere and express cyclic graphs (parent/child/sibling/back links) without references. `Option<Id<@a>>` uses 0 as None and stays 4 bytes.",
-  "name": "Id<@a>",
-  "remedy": "Inspect it with `.index()` / `.generation()` / `.raw()`.",
-  "summary": "a handle coloured by its arena (32 bits: generation 32-K + index K, with K set by the capacity)"
- },
- {
   "name": "世代タグ",
   "category": "Arenas & generations (1.0)",
   "summary": "the reuse counter that prevents the ABA problem",
@@ -1324,52 +1307,6 @@
    "世代",
    "再利用"
   ]
- },
- {
-  "aliases": [
-   "get",
-   "get_mut",
-   "lookup",
-   "ルックアップ",
-   "if let"
-  ],
-  "category": "Arenas & generations (1.0)",
-  "constraints": "While the reference is live, functions that touch (free) slots of the same arena cannot be called: F2502; effects are computed transitively through callees.",
-  "detail": "`if let Some(p) = @process.get_mut(pid) { p.state = 1; }`. p is a second-class reference that cannot leave the block; a stale Id takes the None arm.",
-  "name": "@a.get / @a.get_mut",
-  "remedy": "Copy what you need into locals, leave the block, then do the operation.",
-  "summary": "a temporary lookup (a reference that exists only inside if let / match)"
- },
- {
-  "aliases": [
-   "index",
-   "スロット",
-   "slot",
-   "生存証明",
-   "liveness proof"
-  ],
-  "category": "Arenas & generations (1.0)",
-  "constraints": "Passing two &mut of the same arena to one call is F0499 (the Ids may be equal).",
-  "detail": "Used to read/write fields and to pass `&mut @a[id]`. Where liveness is statically proven (right after alloc, inside a successful lookup, after an earlier check) the generation check is omitted (see the counts with `fascon regions`).",
-  "name": "@a[id]",
-  "remedy": "Copy one side into a local, or split the call.",
-  "summary": "a checked slot access (a stale Id stops safely)"
- },
- {
-  "aliases": [
-   "alloc",
-   "free",
-   "remove",
-   "validate",
-   "contains",
-   "for id in"
-  ],
-  "category": "Arenas & generations (1.0)",
-  "constraints": "Reuse is FIFO (in freeing order).",
-  "detail": "alloc(v) → Option<Id> (None when full). free(id) → bool (also frees own fields; generation +1). remove(id) → Option<T> (moves the value out). validate(raw: u32) → Option<Id> (turns a value from outside, e.g. a syscall, back into an Id safely). `for id in @a { }` visits live slots only (the body may free).",
-  "name": "@a.alloc / free / remove / validate",
-  "remedy": "",
-  "summary": "allocate, free, take out, and validate external values"
  },
  {
   "name": "own T",

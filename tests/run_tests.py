@@ -671,6 +671,13 @@ if have_cc and FUZZ > 0:
 # the dictionary: the audit (every error code the compiler can emit has an entry, both languages are present, the
 # extension dictionaries hold the same text), every entry and alias found by `fascon dict` in both languages, and
 # `fascon explain` printing its three steps for every file in tests/err
+# fascon と同じフォルダ（か FASCON_CORE）に 0.1 エンジン fascon-core があると、`fascon dict --json` は 0.1.0 の辞書の項目
+# （1.0 と同じ名前のものを除く）を先に並べ、そのあとに 1.0 の全項目を並べる（配布物の形）。1.0 の部分は data/dictionary.json と
+# 同じ順、0.1.0 の部分は拡張の辞書が持つ 0.1 の項目と同じ集合であること（ERRATA-1.0 の 2）
+# with the 0.1 engine fascon-core next to fascon (or in FASCON_CORE), `fascon dict --json` lists the entries of the
+# 0.1.0 dictionary first (minus those 1.0 also has), then every 1.0 entry (the shape of the release). The 1.0 part must
+# follow data/dictionary.json, and the 0.1.0 part must be the set of 0.1 entries the extension dictionaries carry
+# (ERRATA-1.0 item 2)
 r = run([sys.executable, "-I", os.path.join(ROOT, "tools", "check_dictionary.py")])
 report(r.returncode == 0, "tools/check_dictionary.py (dictionary audit)", r.stdout[-1500:] + r.stderr[-300:])
 r = run([sys.executable, "-I", os.path.join(ROOT, "tools", "sync_dictionary.py"), "--check"])
@@ -683,6 +690,12 @@ for lang in ("ja", "en"):
         listed = [x["name"] for x in json.loads(r.stdout)]
     except ValueError:
         listed = []
+    names10 = [e["name"] for e in dict_entries]
+    with open(os.path.join(ROOT, "vscode-extension", "dictionary.json" if lang == "ja" else "dictionary.en.json"), encoding="utf-8") as fh:
+        ext01 = {x["name"] for x in json.load(fh)} - set(names10)
+    legacy = listed[: max(0, len(listed) - len(names10))]
+    legacy_ok = not legacy or set(legacy) == ext01
+    listed = listed[len(legacy):]
     misses = []
     for e in dict_entries:
         for term in [e["name"]] + e["aliases"]:
@@ -693,8 +706,13 @@ for lang in ("ja", "en"):
                 found = []
             if e["name"] not in found:
                 misses.append(term)
-    ok = listed == [e["name"] for e in dict_entries] and not misses
-    report(ok, "fascon dict --lang %s (all %d entries and their aliases)" % (lang, len(dict_entries)), "listed %d, not found: %s" % (len(listed), misses[:10]))
+    ok = listed == names10 and legacy_ok and not misses
+    report(ok, "fascon dict --lang %s (all %d entries and their aliases%s)" % (lang, len(dict_entries), ", after the %d entries of the 0.1.0 dictionary" % len(legacy) if legacy else ""), "listed %d (+%d of 0.1.0, %s the 0.1 entries of the extension), not found: %s" % (len(listed), len(legacy), "same as" if legacy_ok else "NOT the same as", misses[:10]))
+# 番号は上の tests/err の検査と同じく 1.0 エンジン（--engine 1）で出したもの。既定の auto では、1.0 だけの構文を含まない
+# ファイルは fascon-core（0.1 エンジン）へ回るので、1.0 の番号の説明は 1.0 エンジンに頼む（ERRATA-1.0 の 2）
+# the codes come from the 1.0 engine (--engine 1), as in the tests/err check above; under the default auto, a file without
+# 1.0-only syntax goes to fascon-core (the 0.1 engine), so the explanation of a 1.0 code is asked of the 1.0 engine
+# (ERRATA-1.0 item 2)
 explain_bad = []
 for f in sorted(os.listdir(os.path.join(ROOT, "tests", "err"))):
     if f.endswith(".fsc"):
@@ -705,10 +723,10 @@ for f in sorted(os.listdir(os.path.join(ROOT, "tests", "err"))):
         if len(head) > 1 and "env:" in head[1]:
             k, v = head[1].split("env:")[1].strip().split("=", 1)
             env[k.strip()] = v.strip()
-        r = run([FASCON, "explain", path, "--code", code, "--lang", "en"], env=env)
+        r = run([FASCON, "explain", path, "--code", code, "--lang", "en", "--engine", "1"], env=env)
         if not all(s in r.stdout for s in ("## " + code, "Step 1", "Step 2", "Step 3")):
             explain_bad.append(f)
-report(not explain_bad, "fascon explain on every tests/err file (timeline, fix, explanation)", "missing steps: %s" % explain_bad[:10])
+report(not explain_bad, "fascon explain on every tests/err file (timeline, fix, explanation)", "missing steps in %d file(s): %s" % (len(explain_bad), explain_bad))
 
 for f, marker in (("kernel_core.fsc", "FASCON-KERNEL-OK"), ("gui_desktop.fsc", "FASCON-GUI-READY 3"), ("gui_dual.fsc", "FASCON-GUI-READY 3"), ("bios_dual.fsc", "FASCON-BIOS-OK"), ("rust_style.rs", "FASCON-RUST-OK"), ("app_wordfreq.fsc", "  the: 6"), ("own_callbacks.fsc", "FASCON-CALLBACK-OK"), ("smp_kernel.fsc", "FASCON-SMP-OK")):
     path = os.path.join(ROOT, "examples", f)
