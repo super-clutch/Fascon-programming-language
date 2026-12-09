@@ -9,15 +9,19 @@
   python3 tools/compare_c.py <new fascon> <old fascon> <file.fsc>...   # 2 つのコンパイラを直接比べる / compare two
                                                      # compilers directly
 
-基準（tests/golden_c.json）は、examples/*.fsc・examples/*.rs・tests/**/*.fsc のすべてを既定・--columns mirrored・
---columns off の 3 通りでビルドした C（注釈と空白を除いて正規化）の SHA-256 と、ビルドできないファイルのエラー番号を持つ。
-新しい機能（f32 / f64 の列・gpu_arena・--target hpc・qpu_arena など）を足しても、それを使わない既存のプログラムの生成 C は
+基準（tests/golden_c.json）は、examples/*.fsc・examples/*.rs・tests/**/*.fsc のすべてを 11 通り（既定・--columns mirrored・
+--columns off・--nontemporal on / off・--fast-math・--lang ja・--target x86_64 / i686 / hpc / generic-os）でビルドした C
+（注釈と空白を除いて正規化）の SHA-256 と、ビルドできないファイルのエラー番号を持つ。新しい機能（f32 / f64 の列・gpu_arena・
+--target hpc・qpu_arena・spe_arena・photonic_arena・quantum_arena など）を足しても、それを使わない既存のプログラムの生成 C は
 1 バイトも変わらないことを、この基準との照合で確かめる。基準にないファイル（新しい機能のテスト）は NEW と表示して数えない。
+基準は 2026-12 の Cell・光・量子の拡張の前に、リリース済みの fascon 1.0.0（SHA256SUMS.txt で確かめた linux-x64 版）で記録した。
 The baseline (tests/golden_c.json) holds, for every examples/*.fsc, examples/*.rs and tests/**/*.fsc, the SHA-256 of the C
-built with the default flags, --columns mirrored and --columns off (normalized without comments and whitespace), and the
-error codes of files that do not build. Comparing against it confirms that new features (f32 / f64 columns, gpu_arena,
---target hpc, qpu_arena, ...) leave the generated C of existing programs unchanged to the byte. Files missing from the baseline (tests
-of the new features) are shown as NEW and not counted.
+built in 11 ways (default, --columns mirrored, --columns off, --nontemporal on / off, --fast-math, --lang ja, --target
+x86_64 / i686 / hpc / generic-os), normalized without comments and whitespace, and the error codes of files that do not
+build. Comparing against it confirms that new features (f32 / f64 columns, gpu_arena, --target hpc, qpu_arena, spe_arena,
+photonic_arena, quantum_arena, ...) leave the generated C of existing programs unchanged to the byte. Files missing from the
+baseline (tests of the new features) are shown as NEW and not counted. The baseline was recorded with the released fascon
+1.0.0 (the linux-x64 build checked against SHA256SUMS.txt) before the December 2026 Cell, photonic and quantum extensions.
 
 gc_arena を使うプログラム（fascon-gc）は、ローカルの own の根（SPEC-1.0-UNIVERSAL §5.7、2026-11）で生成 C が変わってよいので、
 違っても GC と表示して数えない（gc_arena を使わないプログラムは 1 バイトも変わらないこと）。
@@ -37,7 +41,21 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GOLDEN = os.path.join(ROOT, "tests", "golden_c.json")
-MODES = (("default", []), ("mirrored", ["--columns", "mirrored"]), ("off", ["--columns", "off"]))
+# 11 通りのビルド（列・非テンポラル・fast-math・表示言語・ターゲット）。基準に無いモードは NEW として数えない
+# 11 builds (columns, non-temporal stores, fast-math, display language, targets); a mode missing from the baseline is NEW
+MODES = (
+    ("default", []),
+    ("mirrored", ["--columns", "mirrored"]),
+    ("off", ["--columns", "off"]),
+    ("nt-on", ["--nontemporal", "on"]),
+    ("nt-off", ["--nontemporal", "off"]),
+    ("fast-math", ["--fast-math"]),
+    ("lang-ja", ["--lang", "ja"]),
+    ("x86_64", ["--target", "x86_64"]),
+    ("i686", ["--target", "i686"]),
+    ("hpc", ["--target", "hpc"]),
+    ("generic-os", ["--target", "generic-os"]),
+)
 
 
 def norm(c):
@@ -61,7 +79,7 @@ def build(fascon, rel, extra):
     the normalized C or "ERROR <codes>" """
     d = tempfile.mkdtemp(prefix="fascon-cmp-")
     env = dict(os.environ)
-    for k in ("FASCON_COLUMNS", "FASCON_NONTEMPORAL", "FASCON_GC", "FASCON_GPU", "FASCON_QPU", "FASCON_FAST_MATH"):
+    for k in ("FASCON_COLUMNS", "FASCON_NONTEMPORAL", "FASCON_GC", "FASCON_GPU", "FASCON_QPU", "FASCON_QUANTUM", "FASCON_PHOTONIC", "FASCON_SPE", "FASCON_FAST_MATH", "FASCON_LANG", "FASCON_REFRAMING"):
         env.pop(k, None)
     r = subprocess.run([fascon, "build", rel, "--engine", "1", "--out-dir", d, "--lang", "en"] + extra, capture_output=True, text=True, cwd=ROOT, env=env)
     p = os.path.join(d, stem_of(rel) + ".fascon.c")
@@ -166,11 +184,15 @@ def main():
     bad = 0
     gc_diff = 0
     gc_files = 0
+    new_modes = 0
     for f in known:
         uses_gc = re.search(r"\bgc_arena\b", open(os.path.join(ROOT, split_key(f)[0]), encoding="utf-8").read()) is not None
         gc_files += 1 if uses_gc else 0
         for m, _ in MODES:
             want, got = golden[f].get(m), res[f][m]
+            if want is None:
+                new_modes += 1
+                continue
             if want != got:
                 if uses_gc:
                     gc_diff += 1
@@ -185,6 +207,8 @@ def main():
     for f in gone:
         print("GONE %s (in the baseline but missing)" % f)
     print("%d programs x %d modes compared (%d without gc_arena, %d with): %s; gc_arena programs that changed: %d build(s)" % (len(known), len(MODES), len(known) - gc_files, gc_files, "every program without gc_arena SAME" if not bad and not gone else "%d differ, %d missing" % (bad, len(gone)), gc_diff))
+    if new_modes:
+        print("%d build(s) in modes missing from the baseline (NEW, not counted)" % new_modes)
     return 1 if bad or gone else 0
 
 
