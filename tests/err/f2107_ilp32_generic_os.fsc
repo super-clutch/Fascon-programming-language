@@ -1,0 +1,14 @@
+// expect: F2107
+// fascon-target: generic-os+riscv32
+// generic-os は 64 ビットの Id と 64 ビットの仮想番地の予約を前提にするので、32 ビットの CPU とは組み合わせられない
+// generic-os is built on 64-bit Ids and 64-bit virtual address reservations, so it cannot be combined with a 32-bit CPU
+struct Proc {
+    pid: u32,
+}
+
+arena @procs: Proc[64];
+
+fn main() {
+    let p = @procs.alloc(Proc { pid: 1 });
+    print_int(if p.is_some() { 1 } else { 0 });
+}

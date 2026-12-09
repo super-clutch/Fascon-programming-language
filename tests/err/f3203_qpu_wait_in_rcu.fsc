@@ -1,0 +1,9 @@
+// expect: F3203
+// rcu_read の中で reclaim_wait（Sleep 効果）は呼べない / reclaim_wait (Sleep effect) cannot be called inside rcu_read
+qpu_arena @qpu: Qubit[8];
+fn main() {
+    let f = @qpu.dispatch(1, 100);
+    rcu_read {
+        @qpu.reclaim_wait(f);
+    }
+}

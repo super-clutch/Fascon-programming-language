@@ -13,6 +13,12 @@
 //!   3. an indirect call (__indirect_call) becomes edges to every function used as a value (the callback candidates)
 //!   4. per root (main and interrupt handlers) the longest path S(f) = frame(f) + max S(callee) is computed, and the worst
 //!      case S(main) + max S(irq) (interrupts stack on top of the current stack) is compared with the limit
+//!   32 ビットのターゲット（`--target i686 | armv7 | armv7m | armv6m | riscv32`）では、その CPU の 32 ビットの ABI でコンパイル
+//!   する（gcc -m32・arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb・riscv64-unknown-elf-gcc -march=rv32imac -mabi=ilp32 など）ので、
+//!   フレームの大きさはその ABI のもの（4 バイトのポインタ・レジスタの退避・引数の渡し方）
+//!   on 32-bit targets (`--target i686 | armv7 | armv7m | armv6m | riscv32`) the C is compiled for the 32-bit ABI of that
+//!   CPU (gcc -m32, arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb, riscv64-unknown-elf-gcc -march=rv32imac -mabi=ilp32, ...), so
+//!   frame sizes are those of that ABI (4-byte pointers, register saves, argument passing)
 use crate::diag::Lang;
 use std::collections::{HashMap, HashSet};
 
@@ -39,12 +45,17 @@ fn parse_ci(text: &str, nodes: &mut HashMap<String, Node>, edges: &mut Vec<(Stri
             let Some(t) = field("title") else { continue };
             let label = field("label").unwrap_or_default();
             let n = nodes.entry(t).or_default();
-            // "112 bytes (static)" / "48 bytes (dynamic,bounded)" / "dynamic"
+            // "112 bytes (static)" / "48 bytes (dynamic,bounded)" / "dynamic"。dynamic,bounded は大きさが変わりうるが上限が
+            // その数（i686 などでスタックを境界にそろえ直す関数。alloca / VLA は下の dynamic objects に出る）なので、その数を
+            // フレームとして証明に使う。上限のない dynamic だけを証明できないものとする
+            // "dynamic,bounded" may vary but is bounded by that number (functions that realign the stack, on i686 and the like;
+            // alloca / VLAs show up as dynamic objects below), so the number is used as the frame; only an unbounded "dynamic"
+            // stops the proof
             for part in label.split("\\n") {
                 if let Some(b) = part.strip_suffix(")").and_then(|p| p.split_once(" bytes (")) {
                     n.frame = n.frame.max(b.0.trim().parse::<u64>().unwrap_or(0));
                     n.defined = true;
-                    if b.1.contains("dynamic") {
+                    if b.1.contains("dynamic") && !b.1.contains("bounded") {
                         n.dynamic = true;
                     }
                 }
@@ -67,7 +78,11 @@ pub struct Report {
 }
 
 /// 生成 C のファイルを解析して報告を作る / analyse a generated C file and build the report
-pub fn analyse(c_file: &std::path::Path, cc: &str, extra: &[String], callbacks: &[String], irqs: &[String], ext_budget: u64, limit: u64, lang: Lang) -> Result<Report, String> {
+/// library: main のないモジュール（ライブラリ）。Fascon の関数（fsc_*）をすべて入口として、最も深いものを最悪とする
+/// library: a module without main (a library); every Fascon function (fsc_*) is an entry point and the deepest one is
+/// the worst case
+#[allow(clippy::too_many_arguments)]
+pub fn analyse_roots(c_file: &std::path::Path, cc: &str, extra: &[String], callbacks: &[String], irqs: &[String], ext_budget: u64, limit: u64, abi: &str, lang: Lang, library: bool) -> Result<Report, String> {
     let dir = c_file.parent().unwrap_or(std::path::Path::new("."));
     let obj = dir.join("fascon_stack.o");
     let mut cmd = std::process::Command::new(cc);
@@ -128,7 +143,21 @@ pub fn analyse(c_file: &std::path::Path, cc: &str, extra: &[String], callbacks: 
     let mut memo = HashMap::new();
     let mut err = None;
     let mut on = HashSet::new();
-    let main = depth("fascon2_main", &nodes, &adj, ext_budget, &mut memo, &mut on, &mut err);
+    let main = if library {
+        // 入口ごとの深さ（名前の順に調べ、最も深いものを取る） / depth per entry point (checked in name order; the deepest wins)
+        let mut names: Vec<String> = nodes.iter().filter(|(k, n)| n.defined && k.starts_with("fsc_")).map(|(k, _)| k.clone()).collect();
+        names.sort();
+        let mut best = (0u64, Vec::new());
+        for f in &names {
+            let d = depth(f, &nodes, &adj, ext_budget, &mut memo, &mut on, &mut err);
+            if d.0 > best.0 {
+                best = d;
+            }
+        }
+        best
+    } else {
+        depth("fascon2_main", &nodes, &adj, ext_budget, &mut memo, &mut on, &mut err)
+    };
     let mut irq_max = (0u64, Vec::new(), String::new());
     for i in irqs {
         if nodes.contains_key(i) {
@@ -141,7 +170,12 @@ pub fn analyse(c_file: &std::path::Path, cc: &str, extra: &[String], callbacks: 
     let worst = main.0 + irq_max.0;
     let mut t = String::new();
     t.push_str(&format!("{} {} ({}, -O2)\n", lang.pick("スタックの最大消費量の証明:", "proof of the maximum stack use:"), c_file.display(), cc));
-    t.push_str(&format!("  main: {} B\n    {}\n", main.0, main.1.join(" → ")));
+    t.push_str(&format!("  ABI: {}\n", abi));
+    if library {
+        t.push_str(&format!("  {}: {} B\n    {}\n", lang.pick("ライブラリ（main なし）の最も深い入口", "the deepest entry point of the library (no main)"), main.0, main.1.join(" → ")));
+    } else {
+        t.push_str(&format!("  main: {} B\n    {}\n", main.0, main.1.join(" → ")));
+    }
     if !irq_max.2.is_empty() {
         t.push_str(&format!("  {}: {} B ({})\n    {}\n", lang.pick("最も深い割り込みハンドラ", "deepest interrupt handler"), irq_max.0, irq_max.2, irq_max.1.join(" → ")));
     }

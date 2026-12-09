@@ -33,6 +33,19 @@ pub enum Ty {
     /// `GpuFence<@g>`: dispatch の完了を待つ引換券（コピーできる。reclaim が所有権を返すのは 1 回だけ）
     /// a ticket for a dispatch's completion (copyable; reclaim returns ownership only once)
     GpuFence(usize),
+    /// `Qubit<@q>`: qpu_arena の量子ビットの移動専用のハンドル（複製不可能定理: コピーできない。ゲートは `&mut` で借り、
+    /// measure・reset が値で受け取って消す）
+    /// the move-only handle of a qpu_arena qubit (no-cloning theorem: never copied; gates borrow it with `&mut`, measure and
+    /// reset take it by value and consume it)
+    Qubit(usize),
+    /// `QReg<@q, N>`: 連続した N 本の量子ビットのレジスタ（移動専用。ゲートは `h_at(&mut r, i)` のように `&mut` で借りて添字で
+    /// 指し、measure_reg・reset_reg が値で受け取って消す）
+    /// a register of N contiguous qubits (move-only; gates borrow it with `&mut` and pick a qubit by index, as in
+    /// `h_at(&mut r, i)`; measure_reg and reset_reg take it by value and consume it)
+    QReg(usize, u32),
+    /// `QpuFence<@q>`: 量子回路のバッチ実行（dispatch）の完了を確かめる引換券（コピーできる。[番号 32 | 添字 32]）
+    /// a ticket for the completion of a batch circuit run (dispatch); copyable, [number 32 | index 32]
+    QpuFence(usize),
     Never,
     Struct(usize),
     Option(Box<Ty>),
@@ -263,6 +276,10 @@ pub struct ArenaInfo {
     /// `gpu_arena`: アクセラレータへ貸し出すピン留めの表（ハンドルは移動専用の `GpuBuf<@g>`） / a pinned table lent to
     /// an accelerator (handles are move-only `GpuBuf<@g>`)
     pub gpu: bool,
+    /// `qpu_arena`: 量子ビットの表（ハンドルは移動専用の `Qubit<@q>` と `QReg<@q, N>`、要素は装置の量子ビット番号と本数の u64）
+    /// a table of qubits (handles are move-only `Qubit<@q>` and `QReg<@q, N>`; the element is a u64 of the device qubit
+    /// number and the count)
+    pub qpu: bool,
 }
 
 /// `chan @ch: own T[CAP];`
@@ -389,6 +406,9 @@ impl Tables {
             Ty::Dma(a) => format!("Dma<{}>", self.arenas[*a].name),
             Ty::GpuBuf(a) => format!("GpuBuf<{}>", self.arenas[*a].name),
             Ty::GpuFence(a) => format!("GpuFence<{}>", self.arenas[*a].name),
+            Ty::Qubit(a) => format!("Qubit<{}>", self.arenas[*a].name),
+            Ty::QReg(a, n) => format!("QReg<{}, {}>", self.arenas[*a].name, n),
+            Ty::QpuFence(a) => format!("QpuFence<{}>", self.arenas[*a].name),
             Ty::Never => "!".to_string(),
             Ty::Struct(s) => self.structs[*s].name.clone(),
             Ty::Option(i) => format!("Option<{}>", self.display(i)),
@@ -417,7 +437,7 @@ impl Tables {
     pub fn is_copy(&self, t: &Ty) -> bool {
         match t {
             Ty::Int(_) | Ty::IntVar(_) | Ty::Var(_) | Ty::Bool | Ty::Unit | Ty::Str | Ty::Never | Ty::Id(_) | Ty::Err => true,
-            Ty::Float(_) | Ty::FloatVar(_) | Ty::GpuFence(_) => true,
+            Ty::Float(_) | Ty::FloatVar(_) | Ty::GpuFence(_) | Ty::QpuFence(_) => true,
             // 関数ポインタはコードの番地だけ（データを所有しない） / a function pointer is just a code address (owns no data)
             Ty::Fn(..) => true,
             Ty::Option(i) => self.is_copy(i),
@@ -426,7 +446,8 @@ impl Tables {
             // FaultError と MMIO のハンドルは値（データを所有しない） / FaultError and MMIO handles are plain values (own no data)
             Ty::Fault | Ty::MmioBind(_) => true,
             Ty::Result(a, b) => self.is_copy(a) && self.is_copy(b),
-            Ty::Struct(_) | Ty::Own(_) | Ty::Slice(_) | Ty::Dma(_) | Ty::GpuBuf(_) | Ty::User(_) | Ty::DmaOwn(_) => false,
+            // Qubit・QReg はコピーできない（複製不可能定理） / a Qubit or QReg is never copied (the no-cloning theorem)
+            Ty::Struct(_) | Ty::Own(_) | Ty::Slice(_) | Ty::Dma(_) | Ty::GpuBuf(_) | Ty::Qubit(_) | Ty::QReg(..) | Ty::User(_) | Ty::DmaOwn(_) => false,
         }
     }
 
@@ -462,7 +483,9 @@ impl Tables {
 
     pub fn needs_drop(&self, t: &Ty) -> bool {
         match t {
-            Ty::Own(_) | Ty::Dma(_) | Ty::GpuBuf(_) | Ty::DmaOwn(_) => true,
+            // 消えずに残った Qubit・QReg は量子ビットをリセットしてスロットを返す / a Qubit or QReg left over resets its qubits
+            // and returns the slot
+            Ty::Own(_) | Ty::Dma(_) | Ty::GpuBuf(_) | Ty::Qubit(_) | Ty::QReg(..) | Ty::DmaOwn(_) => true,
             Ty::Struct(s) => self.structs[*s].needs_drop,
             Ty::Option(i) | Ty::Result(i, _) => self.needs_drop(i),
             Ty::Array(e, _) => self.needs_drop(e),

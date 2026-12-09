@@ -150,6 +150,9 @@ impl<'a, 'p> P<'a, 'p> {
             Ty::FloatVar(_) => "f64".to_string(),
             Ty::GpuBuf(a) => format!("GpuBuf<{}>", self.s.t.arenas[*a].name),
             Ty::GpuFence(a) => format!("GpuFence<{}>", self.s.t.arenas[*a].name),
+            Ty::Qubit(a) => format!("Qubit<{}>", self.s.t.arenas[*a].name),
+            Ty::QReg(a, n) => format!("QReg<{}, {}>", self.s.t.arenas[*a].name, n),
+            Ty::QpuFence(a) => format!("QpuFence<{}>", self.s.t.arenas[*a].name),
             Ty::Bool => "bool".to_string(),
             Ty::Unit => "()".to_string(),
             Ty::Str => "Str".to_string(),
@@ -616,6 +619,7 @@ impl<'a, 'p> P<'a, 'p> {
                         .map(|g| match g {
                             GenericArg::Type(t) => self.type_expr_text(t),
                             GenericArg::Arena(n, _) => n.clone(),
+                            GenericArg::Int(v, _) => v.to_string(),
                         })
                         .collect();
                     format!("{}<{}>", name, a.join(", "))
@@ -702,7 +706,17 @@ impl<'a, 'p> P<'a, 'p> {
                 Item::Arena(ad) => {
                     let Some(ai) = t.arena_of_name(&ad.name) else { continue };
                     let a = &t.arenas[ai];
-                    let kind = if a.gc && a.shared { "shared gc_arena" } else if a.gc { "gc_arena" } else if a.dma { "dma_arena" } else if a.gpu { "gpu_arena" } else if a.task_stack.is_some() { "task_arena" } else if a.bump { "bump_arena" } else if a.shared { "shared arena" } else { "arena" };
+                    let kind = if a.gc && a.shared { "shared gc_arena" } else if a.gc { "gc_arena" } else if a.dma { "dma_arena" } else if a.gpu { "gpu_arena" } else if a.qpu { "qpu_arena" } else if a.task_stack.is_some() { "task_arena" } else if a.bump { "bump_arena" } else if a.shared { "shared arena" } else { "arena" };
+                    // qpu_arena: 要素は書かない（いつも量子ビット） / qpu_arena: no element type (always qubits)
+                    if a.qpu {
+                        if ad.allow_qpu_stub {
+                            let _ = writeln!(out, "#[allow(qpu_stub)]");
+                        }
+                        let note = self.c("量子ビット（Qubit は移動専用: 測定・リセットで消える。ゲートは &mut で借りる）", "qubits (a Qubit is move-only: consumed by measure / reset; gates borrow it with &mut)");
+                        let _ = writeln!(out, "qpu_arena {}: Qubit[{}]; // {}", a.name, a.cap, note);
+                        any = true;
+                        continue;
+                    }
                     let note = if a.gc {
                         self.c("fascon-gc が回収する（手動の free / remove は F2621）", "reclaimed by fascon-gc (manual free / remove is F2621)")
                     } else if a.bump {

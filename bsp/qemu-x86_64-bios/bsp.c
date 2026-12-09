@@ -1902,3 +1902,29 @@ static void bsp_vm_report(void) {
     put_dec(bsp_pt_peak);
     puts_raw("\n");
 }
+
+#if defined(FASCON2_CRYPTO)
+/* ───── 暗号論的な乱数（random_bytes の入口）: RDRAND（CPUID.01H:ECX.RDRAND を確かめ、失敗は 32 回まで引き直す）。無い CPU
+ * では -1 → EIO / cryptographic random bytes (behind random_bytes): RDRAND (checking CPUID.01H:ECX.RDRAND, retrying a
+ * failure up to 32 times); on CPUs without it -1 → EIO ───── */
+int fascon_plat_csprng_fill(uint8_t *buf, size_t len) {
+    uint32_t a = 1u, b, c = 0u, d;
+    __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (!(c & (1u << 30))) return -1;
+    while (len > 0u) {
+        uint64_t v = 0u;
+        uint8_t ok = 0u;
+        for (int t = 0; t < 32 && !ok; t++) {
+            __asm__ __volatile__("rdrand %0\n\tsetc %1" : "=r"(v), "=qm"(ok) : : "cc");
+        }
+        if (!ok) return -1;
+        const size_t n = len < 8u ? len : 8u;
+        for (size_t i = 0; i < n; i++) buf[i] = (uint8_t)(v >> (8u * i));
+        buf += n;
+        len -= n;
+        v = 0u;
+        __asm__ __volatile__("" : "+r"(v));
+    }
+    return 0;
+}
+#endif /* FASCON2_CRYPTO */

@@ -1,0 +1,761 @@
+// crypto::ml_dsa — NIST FIPS 204 の ML-DSA-65（格子に基づく電子署名）
+// crypto::ml_dsa — ML-DSA-65 of NIST FIPS 204 (lattice-based digital signatures)
+//
+//   let mut pk = ml_dsa::MlDsa65Public { pk: [0; 1952] };
+//   let mut sk = ml_dsa::MlDsa65Secret { sk: [0; 4032] };
+//   ml_dsa::keygen65(&mut pk, &mut sk)?;
+//   ml_dsa::sign65(&sk, &msg, &ctx, &mut sig)?;         // ヘッジ付き（乱数を混ぜる）/ hedged (mixes in random bytes)
+//   if ml_dsa::verify65(&pk, &msg, &ctx, &sig) { .. }   // ctx は 255 バイトまで / ctx is at most 255 bytes
+//
+// 署名は FIPS 204 の「純粋な」形（M_prime = 0 || |ctx| || ctx || M）。鍵 1952 / 4032 バイト、署名 3309 バイト
+// signatures use the "pure" form of FIPS 204 (M_prime = 0 || |ctx| || ctx || M); keys 1952 / 4032 bytes, signatures 3309 bytes
+//
+// 定数時間: 秘密の係数で分岐・添字・除算をしない（分解はかけ算とシフト、余りは Montgomery）。棄却の判定（ノルム・ヒントの数）
+// は全係数をマスクで調べてから 1 回だけ declassify する（棄却された候補は捨てるので、判定の結果だけが漏れる。FIPS 204 の
+// 想定どおり）。秘密の係数の拒否サンプリング（ExpandS）も受け入れの判定だけを declassify する。チャレンジ c~ は署名に載る値
+// なので declassify してから SampleInBall に使う。行列 A は行ごとにその場で作る（30 KB を持たない）。再帰なし
+// constant time: no branches, indices or divisions on secret coefficients (decomposition uses multiplications and shifts,
+// remainders are Montgomery reductions). Each rejection decision (norms, the hint count) checks every coefficient with
+// masks and is declassified once (a rejected candidate is thrown away, so only the decision leaks, as FIPS 204 expects).
+// Rejection sampling of secret coefficients (ExpandS) declassifies only the accept decision. The challenge c~ ends up in
+// the signature, so it is declassified before SampleInBall. The matrix A is made row by row on the fly (never 30 KB at
+// once). No recursion
+
+import crypto::sha3;
+
+#[secret]
+struct MlDsa65Secret { sk: [u8; 4032] }
+
+struct MlDsa65Public { pk: [u8; 1952] }
+
+const Q: i32 = 8380417;
+const GAMMA2: i32 = 261888;
+
+// NTT の回転因子（Montgomery 形式 2^32 * 1753^brv8(i) mod q、中心化） / NTT twiddles (Montgomery form 2^32 *
+// 1753^brv8(i) mod q, centered)
+const ZETAS: [i32; 256] = [
+    0, 25847, -2608894, -518909, 237124, -777960, -876248, 466468,
+    1826347, 2353451, -359251, -2091905, 3119733, -2884855, 3111497, 2680103,
+    2725464, 1024112, -1079900, 3585928, -549488, -1119584, 2619752, -2108549,
+    -2118186, -3859737, -1399561, -3277672, 1757237, -19422, 4010497, 280005,
+    2706023, 95776, 3077325, 3530437, -1661693, -3592148, -2537516, 3915439,
+    -3861115, -3043716, 3574422, -2867647, 3539968, -300467, 2348700, -539299,
+    -1699267, -1643818, 3505694, -3821735, 3507263, -2140649, -1600420, 3699596,
+    811944, 531354, 954230, 3881043, 3900724, -2556880, 2071892, -2797779,
+    -3930395, -1528703, -3677745, -3041255, -1452451, 3475950, 2176455, -1585221,
+    -1257611, 1939314, -4083598, -1000202, -3190144, -3157330, -3632928, 126922,
+    3412210, -983419, 2147896, 2715295, -2967645, -3693493, -411027, -2477047,
+    -671102, -1228525, -22981, -1308169, -381987, 1349076, 1852771, -1430430,
+    -3343383, 264944, 508951, 3097992, 44288, -1100098, 904516, 3958618,
+    -3724342, -8578, 1653064, -3249728, 2389356, -210977, 759969, -1316856,
+    189548, -3553272, 3159746, -1851402, -2409325, -177440, 1315589, 1341330,
+    1285669, -1584928, -812732, -1439742, -3019102, -3881060, -3628969, 3839961,
+    2091667, 3407706, 2316500, 3817976, -3342478, 2244091, -2446433, -3562462,
+    266997, 2434439, -1235728, 3513181, -3520352, -3759364, -1197226, -3193378,
+    900702, 1859098, 909542, 819034, 495491, -1613174, -43260, -522500,
+    -655327, -3122442, 2031748, 3207046, -3556995, -525098, -768622, -3595838,
+    342297, 286988, -2437823, 4108315, 3437287, -3342277, 1735879, 203044,
+    2842341, 2691481, -2590150, 1265009, 4055324, 1247620, 2486353, 1595974,
+    -3767016, 1250494, 2635921, -3548272, -2994039, 1869119, 1903435, -1050970,
+    -1333058, 1237275, -3318210, -1430225, -451100, 1312455, 3306115, -1962642,
+    -1279661, 1917081, -2546312, -1374803, 1500165, 777191, 2235880, 3406031,
+    -542412, -2831860, -1671176, -1846953, -2584293, -3724270, 594136, -3776993,
+    -2013608, 2432395, 2454455, -164721, 1957272, 3369112, 185531, -1207385,
+    -3183426, 162844, 1616392, 3014001, 810149, 1652634, -3694233, -1799107,
+    -3038916, 3523897, 3866901, 269760, 2213111, -975884, 1717735, 472078,
+    -426683, 1723600, -1803090, 1910376, -1667432, -1104333, -260646, -3833893,
+    -2939036, -2235985, -420899, -2286327, 183443, -976891, 1612842, -3545687,
+    -554416, 3919660, -48306, -1362209, 3937738, 1400424, -846154, 1976782,
+];
+
+// ───── q = 8380417 の算術 / arithmetic mod q = 8380417 ─────
+
+// a * 2^-32 mod q / a * 2^-32 mod q
+fn mont(a: i64) -> i32 {
+    let t = (a as i32).wrapping_mul(58728449);
+    ((a - (t as i64) * 8380417) >> 32) as i32
+}
+
+fn reduce32(a: i32) -> i32 {
+    let t = (a + 4194304) >> 23;
+    a - t * 8380417
+}
+
+fn caddq(a: i32) -> i32 {
+    a + ((a >> 31) & 8380417)
+}
+
+fn ntt(a: &mut [i32; 256]) {
+    let mut k: u64 = 0;
+    let mut len: u64 = 128;
+    while len > 0 {
+        let mut start: u64 = 0;
+        while start < 256 {
+            k += 1;
+            let zeta = ZETAS[k] as i64;
+            for j in start..start + len {
+                let t = mont(zeta * (a[j + len] as i64));
+                a[j + len] = a[j] - t;
+                a[j] = a[j] + t;
+            }
+            start = start + 2 * len;
+        }
+        len = len >> 1;
+    }
+}
+
+// 逆 NTT（Montgomery 形式の因子を掛けて戻す: f = 41978） / the inverse NTT (multiplies by the Montgomery factor: f = 41978)
+fn invntt(a: &mut [i32; 256]) {
+    let mut k: u64 = 256;
+    let mut len: u64 = 1;
+    while len < 256 {
+        let mut start: u64 = 0;
+        while start < 256 {
+            k -= 1;
+            let zeta = (0 - ZETAS[k]) as i64;
+            for j in start..start + len {
+                let t = a[j];
+                a[j] = t + a[j + len];
+                a[j + len] = t - a[j + len];
+                a[j + len] = mont(zeta * (a[j + len] as i64));
+            }
+            start = start + 2 * len;
+        }
+        len = len << 1;
+    }
+    for j in 0..256 {
+        a[j] = mont(41978 * (a[j] as i64));
+    }
+}
+
+fn pointwise(c: &mut [i32; 256], a: &[i32; 256], b: &[i32; 256]) {
+    for i in 0..256 {
+        c[i] = mont((a[i] as i64) * (b[i] as i64));
+    }
+}
+
+fn pointwise_acc(c: &mut [i32; 256], a: &[i32; 256], b: &[i32; 256]) {
+    for i in 0..256 {
+        c[i] = c[i] + mont((a[i] as i64) * (b[i] as i64));
+    }
+}
+
+fn poly_zero(a: &mut [i32; 256]) {
+    for i in 0..256 {
+        a[i] = 0;
+    }
+}
+
+fn poly_reduce(a: &mut [i32; 256]) {
+    for i in 0..256 {
+        a[i] = reduce32(a[i]);
+    }
+}
+
+fn poly_caddq(a: &mut [i32; 256]) {
+    for i in 0..256 {
+        a[i] = caddq(a[i]);
+    }
+}
+
+// どれかの係数の絶対値が b 以上なら 1（全係数をマスクで調べる。分岐なし） / 1 when some coefficient has absolute value b or
+// more (every coefficient is checked with masks; no branches)
+fn chknorm(a: &[i32; 256], b: i32) -> i32 {
+    let mut bad: i32 = 0;
+    for i in 0..256 {
+        let t = a[i] >> 31;
+        let abs = a[i] - (t & (2 * a[i]));
+        bad = bad | (((b - 1 - abs) >> 31) & 1);
+    }
+    bad
+}
+
+// ───── 分解とヒント（γ2 = (q - 1) / 32） / decomposition and hints (γ2 = (q - 1) / 32) ─────
+
+// 上位ビット（[0, q) の a から 0..15） / the high bits (0..15 from a in [0, q))
+fn high_bits(a: i32) -> i32 {
+    let mut a1 = (a + 127) >> 7;
+    a1 = (a1 * 1025 + 2097152) >> 22;
+    a1 & 15
+}
+
+// 下位ビット（中心化） / the low bits (centered)
+fn low_bits(a: i32) -> i32 {
+    let a1 = high_bits(a);
+    let a0 = a - a1 * 2 * 261888;
+    a0 - (((4190208 - a0) >> 31) & 8380417)
+}
+
+// ヒント: a0 > γ2 か a0 < -γ2 か (a0 = -γ2 かつ a1 != 0)（比較は符号ビットと == で） / the hint: a0 > γ2, a0 < -γ2, or
+// (a0 = -γ2 and a1 != 0) (comparisons through sign bits and ==)
+fn make_hint(a0: i32, a1: i32) -> i32 {
+    let gt = ((261888 - a0) >> 31) & 1;
+    let lt = ((a0 + 261888) >> 31) & 1;
+    let eq = select(a0 == -261888, 1, 0) & select(a1 != 0, 1, 0);
+    gt | lt | eq
+}
+
+// UseHint（検証。値は公開） / UseHint (verification; public values)
+fn use_hint(a: i32, hint: i32) -> i32 {
+    let a1 = high_bits(a);
+    if hint == 0 {
+        return a1;
+    }
+    let a0 = low_bits(a);
+    if a0 > 0 {
+        (a1 + 1) & 15
+    } else {
+        (a1 - 1) & 15
+    }
+}
+
+// ───── サンプリング / sampling ─────
+
+// RejNTTPoly(rho || s || r): SHAKE128 から q 未満の 23 ビットの値（rho は公開） / RejNTTPoly(rho || s || r): 23-bit values
+// below q from SHAKE128 (rho is public)
+fn rej_ntt_poly(a: &mut [i32; 256], rho: &[u8; 32], s: u8, r: u8) {
+    let mut st = sha3::shake128_init();
+    sha3::absorb(&mut st, rho);
+    sha3::absorb_byte(&mut st, s);
+    sha3::absorb_byte(&mut st, r);
+    let mut buf: [u8; 168] = [0; 168];
+    let mut j: u64 = 0;
+    while j < 256 {
+        sha3::squeeze(&mut st, &mut buf);
+        let mut p: u64 = 0;
+        while p + 3 <= 168 && j < 256 {
+            let v = (buf[p] as i32) | ((buf[p + 1] as i32) << 8) | (((buf[p + 2] as i32) & 0x7f) << 16);
+            if v < 8380417 {
+                a[j] = v;
+                j += 1;
+            }
+            p += 3;
+        }
+    }
+}
+
+// RejBoundedPoly(rho2 || n)（η = 4: 9 未満の半バイトから 4 - b）。受け入れの判定だけを declassify する
+// RejBoundedPoly(rho2 || n) (η = 4: 4 - b from half-bytes below 9); only the accept decision is declassified
+fn rej_bounded_poly(a: &mut [i32; 256], rho2: &[u8; 64], n: u16) {
+    let mut st = sha3::shake256_init();
+    sha3::absorb(&mut st, rho2);
+    sha3::absorb_byte(&mut st, (n & 0xff) as u8);
+    sha3::absorb_byte(&mut st, (n >> 8) as u8);
+    let mut buf: [u8; 136] = [0; 136];
+    let mut j: u64 = 0;
+    while j < 256 {
+        sha3::squeeze(&mut st, &mut buf);
+        let mut p: u64 = 0;
+        while p < 136 && j < 256 {
+            let t0 = (buf[p] & 0x0f) as i32;
+            let t1 = (buf[p] >> 4) as i32;
+            if declassify(((t0 - 9) >> 31) == -1) {
+                a[j] = 4 - t0;
+                j += 1;
+            }
+            if j < 256 && declassify(((t1 - 9) >> 31) == -1) {
+                a[j] = 4 - t1;
+                j += 1;
+            }
+            p += 1;
+        }
+    }
+}
+
+// ExpandMask: y = γ1 - (20 ビットの値)（SHAKE256(rho2 || n) の 640 バイト） / ExpandMask: y = γ1 - (a 20-bit value) (640
+// bytes of SHAKE256(rho2 || n))
+fn expand_mask(a: &mut [i32; 256], rho2: &[u8; 64], n: u16) {
+    let mut st = sha3::shake256_init();
+    sha3::absorb(&mut st, rho2);
+    sha3::absorb_byte(&mut st, (n & 0xff) as u8);
+    sha3::absorb_byte(&mut st, (n >> 8) as u8);
+    let mut buf: [u8; 640] = [0; 640];
+    sha3::squeeze(&mut st, &mut buf);
+    for i in 0..128 {
+        let b0 = buf[5 * i] as i32;
+        let b1 = buf[5 * i + 1] as i32;
+        let b2 = buf[5 * i + 2] as i32;
+        let b3 = buf[5 * i + 3] as i32;
+        let b4 = buf[5 * i + 4] as i32;
+        let v0 = (b0 | (b1 << 8) | (b2 << 16)) & 0xfffff;
+        let v1 = (b2 >> 4) | (b3 << 4) | (b4 << 12);
+        a[2 * i] = 524288 - v0;
+        a[2 * i + 1] = 524288 - v1;
+    }
+}
+
+// SampleInBall(c~): τ = 49 個の ±1（c~ は公開の値） / SampleInBall(c~): τ = 49 entries of ±1 (c~ is public)
+fn sample_in_ball(c: &mut [i32; 256], ct: &[u8; 48]) {
+    let mut st = sha3::shake256_init();
+    sha3::absorb(&mut st, ct);
+    let mut buf: [u8; 136] = [0; 136];
+    sha3::squeeze(&mut st, &mut buf);
+    let mut signs: u64 = 0;
+    for i in 0..8 {
+        signs = signs | ((buf[i] as u64) << (8 * i));
+    }
+    let mut pos: u64 = 8;
+    poly_zero(c);
+    let mut i: u64 = 207;
+    while i < 256 {
+        let mut j: u64 = 256;
+        while j > i {
+            if pos >= 136 {
+                sha3::squeeze(&mut st, &mut buf);
+                pos = 0;
+            }
+            j = buf[pos] as u64;
+            pos += 1;
+        }
+        c[i] = c[j];
+        c[j] = 1 - 2 * ((signs & 1) as i32);
+        signs = signs >> 1;
+        i += 1;
+    }
+}
+
+// ───── 符号化 / encodings ─────
+
+// n ビットずつ詰める（v = 係数を off からの値に直したもの） / pack n bits each
+fn pack_bits(out: &mut [u8], off: u64, a: &[i32; 256], bits: u64, base: i32, sign: i32) {
+    let mut acc: u64 = 0;
+    let mut nb: u64 = 0;
+    let mut o = off;
+    for i in 0..256 {
+        let v = (base + sign * a[i]) as u64;
+        acc = acc | (v << nb);
+        nb += bits;
+        while nb >= 8 {
+            out[o] = (acc & 0xff) as u8;
+            acc = acc >> 8;
+            nb -= 8;
+            o += 1;
+        }
+    }
+}
+
+// pack_bits の逆（a = base + sign * v） / the inverse of pack_bits (a = base + sign * v)
+fn unpack_bits(a: &mut [i32; 256], inp: &[u8], off: u64, bits: u64, base: i32, sign: i32) {
+    let mut acc: u64 = 0;
+    let mut nb: u64 = 0;
+    let mut o = off;
+    let mask = (1 << bits) - 1;
+    for i in 0..256 {
+        while nb < bits {
+            acc = acc | ((inp[o] as u64) << nb);
+            nb += 8;
+            o += 1;
+        }
+        let v = (acc & mask) as i32;
+        a[i] = base + sign * v;
+        acc = acc >> bits;
+        nb -= bits;
+    }
+}
+
+// 秘密鍵の中の位置（rho 32 | K 32 | tr 64 | s1 5 x 128 | s2 6 x 128 | t0 6 x 416） / offsets inside the secret key
+fn sk_s1(i: u64) -> u64 {
+    128 + 128 * i
+}
+
+fn sk_s2(i: u64) -> u64 {
+    768 + 128 * i
+}
+
+fn sk_t0(i: u64) -> u64 {
+    1536 + 416 * i
+}
+
+// 署名の中の位置（c~ 48 | z 5 x 640 | h 55 + 6） / offsets inside a signature
+fn sig_z(i: u64) -> u64 {
+    48 + 640 * i
+}
+
+// ───── 鍵生成（FIPS 204 の Algorithm 6） / key generation (FIPS 204 Algorithm 6) ─────
+
+fn keygen_internal(xi: &[u8; 32], pk: &mut [u8; 1952], sk: &mut [u8; 4032]) {
+    let mut st = sha3::shake256_init();
+    sha3::absorb(&mut st, xi);
+    sha3::absorb_byte(&mut st, 6);
+    sha3::absorb_byte(&mut st, 5);
+    let mut seeds: [u8; 128] = [0; 128];
+    sha3::squeeze(&mut st, &mut seeds);
+    let mut rho: [u8; 32] = [0; 32];
+    let mut rho2: [u8; 64] = [0; 64];
+    for i in 0..32 {
+        rho[i] = declassify(seeds[i]);
+        sk[i] = seeds[i];
+        sk[32 + i] = seeds[96 + i];
+    }
+    for i in 0..64 {
+        rho2[i] = seeds[32 + i];
+    }
+    let mut s1: [[i32; 256]; 5] = [[0; 256]; 5];
+    let mut p: [i32; 256] = [0; 256];
+    for i in 0..5 {
+        rej_bounded_poly(&mut s1[i], &rho2, i as u16);
+        pack_bits(sk, sk_s1(i), &s1[i], 4, 4, -1);
+        ntt(&mut s1[i]);
+    }
+    let mut pkb: [u8; 1952] = [0; 1952];
+    for i in 0..32 {
+        pkb[i] = rho[i];
+    }
+    let mut a: [i32; 256] = [0; 256];
+    let mut t: [i32; 256] = [0; 256];
+    let mut t1: [i32; 256] = [0; 256];
+    for r in 0..6 {
+        poly_zero(&mut t);
+        for s in 0..5 {
+            rej_ntt_poly(&mut a, &rho, s as u8, r as u8);
+            pointwise_acc(&mut t, &a, &s1[s]);
+        }
+        poly_reduce(&mut t);
+        invntt(&mut t);
+        rej_bounded_poly(&mut p, &rho2, (5 + r) as u16);
+        pack_bits(sk, sk_s2(r), &p, 4, 4, -1);
+        for i in 0..256 {
+            t[i] = caddq(reduce32(t[i] + p[i]));
+            // Power2Round（d = 13） / Power2Round (d = 13)
+            let hi = (t[i] + 4095) >> 13;
+            t1[i] = hi;
+            t[i] = t[i] - (hi << 13);
+        }
+        pack_bits(&mut pkb, 32 + 320 * r, &t1, 10, 0, 1);
+        pack_bits(sk, sk_t0(r), &t, 13, 4096, -1);
+    }
+    for i in 0..1952 {
+        pk[i] = declassify(pkb[i]);
+    }
+    let mut tr: [u8; 64] = [0; 64];
+    let mut ht = sha3::shake256_init();
+    sha3::absorb(&mut ht, pk);
+    sha3::squeeze(&mut ht, &mut tr);
+    for i in 0..64 {
+        sk[64 + i] = tr[i];
+    }
+}
+
+// ───── 署名（FIPS 204 の Algorithm 7。M_prime = pre || msg） / signing (FIPS 204 Algorithm 7; M_prime = pre || msg) ─────
+
+// w = NTT^-1(A o NTT(y)) の上位ビット w1 と下位ビット w0 / the high bits w1 and low bits w0 of w = NTT^-1(A o NTT(y))
+fn compute_w(rho: &[u8; 32], y: &[[i32; 256]; 5], w0: &mut [[i32; 256]; 6], w1: &mut [[i32; 256]; 6]) {
+    let mut yh: [[i32; 256]; 5] = [[0; 256]; 5];
+    for s in 0..5 {
+        for i in 0..256 {
+            yh[s][i] = y[s][i];
+        }
+        ntt(&mut yh[s]);
+    }
+    let mut a: [i32; 256] = [0; 256];
+    let mut t: [i32; 256] = [0; 256];
+    for r in 0..6 {
+        poly_zero(&mut t);
+        for s in 0..5 {
+            rej_ntt_poly(&mut a, rho, s as u8, r as u8);
+            pointwise_acc(&mut t, &a, &yh[s]);
+        }
+        poly_reduce(&mut t);
+        invntt(&mut t);
+        for i in 0..256 {
+            let v = caddq(reduce32(t[i]));
+            w1[r][i] = high_bits(v);
+            w0[r][i] = low_bits(v);
+        }
+    }
+}
+
+// c * x（x は秘密鍵の off からの n ビットの多項式） / c * x (x is the n-bit polynomial at off in the secret key)
+fn c_times(out: &mut [i32; 256], ch: &[i32; 256], sk: &[u8], off: u64, bits: u64, base: i32) {
+    let mut x: [i32; 256] = [0; 256];
+    unpack_bits(&mut x, sk, off, bits, base, -1);
+    ntt(&mut x);
+    pointwise(out, ch, &x);
+    invntt(out);
+}
+
+fn sign_internal(sk: &[u8], mode: u64, ctx: &[u8], msg: &[u8], rnd: &[u8; 32], sig: &mut [u8; 3309]) {
+    // rho と tr は公開の値（rho は公開鍵の一部、tr は公開鍵のハッシュ） / rho and tr are public (rho is part of the public
+    // key, tr is the hash of the public key)
+    let mut rho: [u8; 32] = [0; 32];
+    let mut tr: [u8; 64] = [0; 64];
+    for i in 0..32 {
+        rho[i] = declassify(sk[i]);
+    }
+    for i in 0..64 {
+        tr[i] = declassify(sk[64 + i]);
+    }
+    let mut mu: [u8; 64] = [0; 64];
+    let mut hm = sha3::shake256_init();
+    sha3::absorb(&mut hm, &tr);
+    if mode == 1 {
+        sha3::absorb_byte(&mut hm, 0);
+        sha3::absorb_byte(&mut hm, ctx.len() as u8);
+        sha3::absorb(&mut hm, ctx);
+    }
+    sha3::absorb(&mut hm, msg);
+    sha3::squeeze(&mut hm, &mut mu);
+    let mut rho2: [u8; 64] = [0; 64];
+    let mut hr = sha3::shake256_init();
+    let mut kk: [u8; 32] = [0; 32];
+    for i in 0..32 {
+        kk[i] = sk[32 + i];
+    }
+    sha3::absorb(&mut hr, &kk);
+    sha3::absorb(&mut hr, rnd);
+    sha3::absorb(&mut hr, &mu);
+    sha3::squeeze(&mut hr, &mut rho2);
+    let mut y: [[i32; 256]; 5] = [[0; 256]; 5];
+    let mut w0: [[i32; 256]; 6] = [[0; 256]; 6];
+    let mut w1: [[i32; 256]; 6] = [[0; 256]; 6];
+    let mut h: [[i32; 256]; 6] = [[0; 256]; 6];
+    let mut ch: [i32; 256] = [0; 256];
+    let mut cs: [i32; 256] = [0; 256];
+    let mut sb: [u8; 3309] = [0; 3309];
+    let mut w1b: [u8; 768] = [0; 768];
+    let mut ctl: [u8; 48] = [0; 48];
+    let mut kappa: u16 = 0;
+    let mut done = false;
+    while !done {
+        for s in 0..5 {
+            expand_mask(&mut y[s], &rho2, kappa + (s as u16));
+        }
+        kappa += 5;
+        compute_w(&rho, &y, &mut w0, &mut w1);
+        for r in 0..6 {
+            pack_bits(&mut w1b, 128 * r, &w1[r], 4, 0, 1);
+        }
+        let mut hc = sha3::shake256_init();
+        sha3::absorb(&mut hc, &mu);
+        sha3::absorb(&mut hc, &w1b);
+        sha3::squeeze(&mut hc, &mut ctl);
+        // c~ は署名に載る（棄却されたものは捨てる）ので公開の値として扱う / c~ goes into the signature (a rejected one is
+        // thrown away), so it is treated as public
+        let mut ctp: [u8; 48] = [0; 48];
+        for i in 0..48 {
+            ctp[i] = declassify(ctl[i]);
+        }
+        sample_in_ball(&mut ch, &ctp);
+        ntt(&mut ch);
+        let mut bad: i32 = 0;
+        // z = y + c s1
+        for s in 0..5 {
+            c_times(&mut cs, &ch, sk, sk_s1(s), 4, 4);
+            for i in 0..256 {
+                y[s][i] = reduce32(y[s][i] + cs[i]);
+            }
+            bad = bad | chknorm(&y[s], 524288 - 196);
+        }
+        // w0 - c s2 の検査、c t0 の検査、ヒント / check w0 - c s2, check c t0, hints
+        let mut nh: i32 = 0;
+        for r in 0..6 {
+            c_times(&mut cs, &ch, sk, sk_s2(r), 4, 4);
+            for i in 0..256 {
+                w0[r][i] = reduce32(w0[r][i] - cs[i]);
+            }
+            bad = bad | chknorm(&w0[r], 261888 - 196);
+            c_times(&mut cs, &ch, sk, sk_t0(r), 13, 4096);
+            poly_reduce(&mut cs);
+            bad = bad | chknorm(&cs, 261888);
+            for i in 0..256 {
+                let a0 = w0[r][i] + cs[i];
+                h[r][i] = make_hint(a0, w1[r][i]);
+                nh = nh + h[r][i];
+            }
+        }
+        // 棄却の判定は全部を調べてから 1 回だけ公開する / the rejection decision is made public once, after every check
+        let reject = bad | (((55 - nh) >> 31) & 1);
+        if !declassify(reject != 0) {
+            for i in 0..48 {
+                sb[i] = ctp[i];
+            }
+            for s in 0..5 {
+                for i in 0..256 {
+                    cs[i] = y[s][i];
+                }
+                pack_bits(&mut sb, sig_z(s), &cs, 20, 524288, -1);
+            }
+            // ヒント: 1 の位置を多項式ごとに並べ、終わりの位置を最後の 6 バイトに / hints: the positions of the 1s per
+            // polynomial, and the end positions in the last 6 bytes
+            let mut idx: u64 = 0;
+            for r in 0..6 {
+                for i in 0..256 {
+                    let on = h[r][i];
+                    // 署名に載るヒントは公開の値 / the hints that go into the signature are public
+                    if declassify(on == 1) {
+                        sb[3248 + idx] = i as u8;
+                        idx += 1;
+                    }
+                }
+                sb[3248 + 55 + r] = idx as u8;
+            }
+            done = true;
+        }
+    }
+    for i in 0..3309 {
+        sig[i] = declassify(sb[i]);
+    }
+}
+
+// ───── 検証（FIPS 204 の Algorithm 8） / verification (FIPS 204 Algorithm 8) ─────
+
+fn verify_internal(pk: &[u8; 1952], mode: u64, ctx: &[u8], msg: &[u8], sig: &[u8; 3309]) -> bool {
+    // ヒントの形の検査（位置は増えていく・終わりの位置は ω 以下・残りは 0） / the shape of the hints (positions increase,
+    // end positions are at most ω, the rest is zero)
+    let mut h: [[i32; 256]; 6] = [[0; 256]; 6];
+    let mut k: u64 = 0;
+    for r in 0..6 {
+        let end = sig[3248 + 55 + r] as u64;
+        if end < k || end > 55 {
+            return false;
+        }
+        let mut first = true;
+        let mut prev: u64 = 0;
+        while k < end {
+            let p = sig[3248 + k] as u64;
+            if !first && p <= prev {
+                return false;
+            }
+            h[r][p] = 1;
+            prev = p;
+            first = false;
+            k += 1;
+        }
+    }
+    while k < 55 {
+        if sig[3248 + k] != 0 {
+            return false;
+        }
+        k += 1;
+    }
+    let mut rho: [u8; 32] = [0; 32];
+    for i in 0..32 {
+        rho[i] = pk[i];
+    }
+    let mut z: [[i32; 256]; 5] = [[0; 256]; 5];
+    for s in 0..5 {
+        unpack_bits(&mut z[s], sig, sig_z(s), 20, 524288, -1);
+        if chknorm(&z[s], 524288 - 196) != 0 {
+            return false;
+        }
+        ntt(&mut z[s]);
+    }
+    let mut tr: [u8; 64] = [0; 64];
+    let mut ht = sha3::shake256_init();
+    sha3::absorb(&mut ht, pk);
+    sha3::squeeze(&mut ht, &mut tr);
+    let mut mu: [u8; 64] = [0; 64];
+    let mut hm = sha3::shake256_init();
+    sha3::absorb(&mut hm, &tr);
+    if mode == 1 {
+        sha3::absorb_byte(&mut hm, 0);
+        sha3::absorb_byte(&mut hm, ctx.len() as u8);
+        sha3::absorb(&mut hm, ctx);
+    }
+    sha3::absorb(&mut hm, msg);
+    sha3::squeeze(&mut hm, &mut mu);
+    let mut ctl: [u8; 48] = [0; 48];
+    for i in 0..48 {
+        ctl[i] = sig[i];
+    }
+    let mut ch: [i32; 256] = [0; 256];
+    sample_in_ball(&mut ch, &ctl);
+    ntt(&mut ch);
+    let mut a: [i32; 256] = [0; 256];
+    let mut t: [i32; 256] = [0; 256];
+    let mut t1: [i32; 256] = [0; 256];
+    let mut w1: [i32; 256] = [0; 256];
+    let mut w1b: [u8; 768] = [0; 768];
+    for r in 0..6 {
+        poly_zero(&mut t);
+        for s in 0..5 {
+            rej_ntt_poly(&mut a, &rho, s as u8, r as u8);
+            pointwise_acc(&mut t, &a, &z[s]);
+        }
+        unpack_bits(&mut t1, pk, 32 + 320 * r, 10, 0, 1);
+        for i in 0..256 {
+            t1[i] = t1[i] << 13;
+        }
+        ntt(&mut t1);
+        for i in 0..256 {
+            t[i] = t[i] - mont((ch[i] as i64) * (t1[i] as i64));
+        }
+        poly_reduce(&mut t);
+        invntt(&mut t);
+        for i in 0..256 {
+            w1[i] = use_hint(caddq(reduce32(t[i])), h[r][i]);
+        }
+        pack_bits(&mut w1b, 128 * r, &w1, 4, 0, 1);
+    }
+    let mut hc = sha3::shake256_init();
+    sha3::absorb(&mut hc, &mu);
+    sha3::absorb(&mut hc, &w1b);
+    let mut c2: [u8; 48] = [0; 48];
+    sha3::squeeze(&mut hc, &mut c2);
+    let mut diff: u8 = 0;
+    for i in 0..48 {
+        diff = diff | (c2[i] ^ ctl[i]);
+    }
+    diff == 0
+}
+
+// ───── ML-DSA-65 の入口 / the ML-DSA-65 entry points ─────
+
+fn keygen65_internal(pk: &mut MlDsa65Public, sk: &mut MlDsa65Secret, xi: &[u8; 32]) {
+    keygen_internal(xi, &mut pk.pk, &mut sk.sk);
+}
+
+fn keygen65(pk: &mut MlDsa65Public, sk: &mut MlDsa65Secret) -> Result<(), FaultError> {
+    let mut xi: [u8; 32] = [0; 32];
+    random_bytes(&mut xi)?;
+    keygen_internal(&xi, &mut pk.pk, &mut sk.sk);
+    Ok(())
+}
+
+// 署名（ヘッジ付き: rnd は乱数）。ctx は 255 バイトまで（超えると EINVAL） / signing (hedged: rnd is random); ctx is at most
+// 255 bytes (EINVAL beyond)
+fn sign65(sk: &MlDsa65Secret, msg: &[u8], ctx: &[u8], sig: &mut [u8; 3309]) -> Result<(), FaultError> {
+    if ctx.len() > 255 {
+        return Err(EINVAL);
+    }
+    let mut rnd: [u8; 32] = [0; 32];
+    random_bytes(&mut rnd)?;
+    sign_internal(&sk.sk, 1, ctx, msg, &rnd, sig);
+    Ok(())
+}
+
+// 決定的な署名（rnd = 0。FIPS 204 の決定的な形） / deterministic signing (rnd = 0; the deterministic variant of FIPS 204)
+fn sign65_deterministic(sk: &MlDsa65Secret, msg: &[u8], ctx: &[u8], sig: &mut [u8; 3309]) -> Result<(), FaultError> {
+    if ctx.len() > 255 {
+        return Err(EINVAL);
+    }
+    let rnd: [u8; 32] = [0; 32];
+    sign_internal(&sk.sk, 1, ctx, msg, &rnd, sig);
+    Ok(())
+}
+
+// 外から rnd を与える署名（既知解の検査用。ふつうは sign65 を使う） / signing with a given rnd (for known-answer tests; use
+// sign65 normally)
+fn sign65_rnd(sk: &MlDsa65Secret, msg: &[u8], ctx: &[u8], rnd: &[u8; 32], sig: &mut [u8; 3309]) -> Result<(), FaultError> {
+    if ctx.len() > 255 {
+        return Err(EINVAL);
+    }
+    sign_internal(&sk.sk, 1, ctx, msg, rnd, sig);
+    Ok(())
+}
+
+// 内側の署名（M_prime をそのまま。既知解の検査用） / the internal signing (M_prime as is; for known-answer tests)
+fn sign65_internal(sk: &MlDsa65Secret, mprime: &[u8], rnd: &[u8; 32], sig: &mut [u8; 3309]) {
+    sign_internal(&sk.sk, 0, mprime, mprime, rnd, sig);
+}
+
+fn verify65(pk: &MlDsa65Public, msg: &[u8], ctx: &[u8], sig: &[u8; 3309]) -> bool {
+    if ctx.len() > 255 {
+        return false;
+    }
+    verify_internal(&pk.pk, 1, ctx, msg, sig)
+}
+
+fn verify65_internal(pk: &MlDsa65Public, mprime: &[u8], sig: &[u8; 3309]) -> bool {
+    verify_internal(&pk.pk, 0, mprime, mprime, sig)
+}

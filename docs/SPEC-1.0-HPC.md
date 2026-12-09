@@ -94,6 +94,7 @@ let w = @parts.reclaim_wait(f);            // waits; the Sleep effect
 | F2706 | a handle or ticket of another gpu_arena, an integer or a handle where a ticket is expected, `GpuBuf<@x>` for an arena that is not a gpu_arena, `for id in @g`, or an Id operation (get, contains, validate, ...) |
 | F2707 (warning) | the program has a gpu_arena and is compiled with `--gpu=off` |
 | F0382 | the handle is used after `dispatch` or `free` |
+| F0507 | the handle reaches `dispatch` or `free` through a reference: a borrowed parameter (`h: &GpuBuf<@g>`) or a binding of an Option place (`if let Some(h) = slot`); take it by value, or out of its place with `slot.take()` (item 5 of `ERRATA-1.0.md`) |
 
 ### 3.3 Platform API
 
@@ -127,6 +128,10 @@ FASCON_GPU_KERNEL(1) {
 ### 3.5 `--gpu=off`
 
 `--gpu=off` (FASCON_GPU=off) defines `FASCON2_GPU_OFF`: dispatch runs the registered kernel in place on the calling core (nothing when none is registered) and returns a completed ticket; no `fascon_plat_gpu_*` hook is called, and the program needs no thread library. The compiler warns once per gpu_arena (F2707).
+
+### 3.6 The same design for qubits
+
+The same design (one table for every core, move-only handles, copyable tickets, `fascon_plat_*` hooks, an `--*=off` stub) extended to qubits is `qpu_arena` (`Qubit<@q>`, `QReg<@q, N>`, `QpuFence<@q>`), which enforces the no-cloning theorem at compile time; see `SPEC-1.0-QPU.md`.
 
 ## 4. `--target hpc`
 

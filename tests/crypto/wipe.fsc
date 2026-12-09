@@ -1,0 +1,102 @@
+// #[secret] の自動消去の確かめ: 秘密の鍵を使った関数（利用者の関数と crypto::aead・crypto::x25519・crypto::sha3）が
+// 戻った後、スタックに鍵のバイトが残っていないことを C の探り（tests/crypto/wipe.probe.c）で調べる。消さない公開の
+// バイト列は残る（探りの対照）
+// checking the automatic wiping of #[secret]: after functions that used a secret key (a user function and crypto::aead,
+// crypto::x25519, crypto::sha3) return, a C probe (tests/crypto/wipe.probe.c) checks that no key bytes are left on the
+// stack. Public bytes, which are not wiped, are left (the control for the probe)
+
+import crypto::aead;
+import crypto::x25519;
+import crypto::sha3;
+
+extern "C" fn probe_init() -> u32;
+extern "C" fn probe_scan(which: u32) -> u32;
+
+// 公開のバイト列（消さない。salt は実行時の値なので、C コンパイラは p を定数の領域へ移せない） / public bytes (not wiped;
+// salt is a run-time value, so the C compiler cannot move p into constant data)
+fn public_inner(salt: u8) -> u64 {
+    let mut p: [u8; 64] = [
+        0x2b, 0x51, 0x85, 0xc7, 0x17, 0x75, 0xe1, 0x5b, 0xe3, 0x79, 0x1d, 0xcf, 0x8f, 0x5d, 0x39, 0x23,
+        0x1b, 0x21, 0x35, 0x57, 0x87, 0xc5, 0x11, 0x6b, 0xd3, 0x49, 0xcd, 0x5f, 0xff, 0xad, 0x69, 0x33,
+        0x0b, 0xf1, 0xe5, 0xe7, 0xf7, 0x15, 0x41, 0x7b, 0xc3, 0x19, 0x7d, 0xef, 0x6f, 0xfd, 0x99, 0x43,
+        0xfb, 0xc1, 0x95, 0x77, 0x67, 0x65, 0x71, 0x8b, 0xb3, 0xe9, 0x2d, 0x7f, 0xdf, 0x4d, 0xc9, 0x53,
+    ];
+    p[63] = p[63] ^ salt;
+    let mut h: [u8; 32] = [0; 32];
+    sha3::sha3_256(&p, &mut h);
+    h[0] as u64
+}
+
+// 詰め物のバイトを足し合わせる（crypto:: を呼ばない利用者の関数） / add up padding bytes (a user function that does not
+// call crypto::)
+fn fold(b: &[u8]) -> u64 {
+    let mut acc: u64 = 0;
+    for i in 0..b.len() {
+        acc = acc + (b[i] as u64);
+    }
+    acc
+}
+
+// 内側の関数を深いフレームで呼ぶ（この関数は crypto:: を直接呼ばないので、出口でスタックを掃除しない）
+// call the inner function from a deeper frame (this function does not call crypto:: directly, so it does not scrub the
+// stack on exit)
+fn public_work(salt: u8) -> u64 {
+    let mut pad: [u8; 256] = [0x33; 256];
+    pad[0] = salt;
+    public_inner(salt) + fold(&pad)
+}
+
+// 秘密の鍵: ChaCha20-Poly1305 で封をし、X25519 で共有の秘密を作り、鍵から作った値をハッシュする
+// secret keys: seal with ChaCha20-Poly1305, make an X25519 shared secret, and hash values made from the key
+fn secret_inner() -> u64 {
+    let k = aead::ChaChaKey { k: [
+        0x98, 0xbe, 0xf2, 0x34, 0x84, 0xe2, 0x4e, 0xc8, 0x50, 0xe6, 0x8a, 0x3c, 0xfc, 0xca, 0xa6, 0x90,
+        0x88, 0x8e, 0xa2, 0xc4, 0xf4, 0x32, 0x7e, 0xd8, 0x40, 0xb6, 0x3a, 0xcc, 0x6c, 0x1a, 0xd6, 0xa0,
+    ] };
+    let xs = x25519::X25519Secret { k: [
+        0x78, 0x5e, 0x52, 0x54, 0x64, 0x82, 0xae, 0xe8, 0x30, 0x86, 0xea, 0x5c, 0xdc, 0x6a, 0x06, 0xb0,
+        0x68, 0x2e, 0x02, 0xe4, 0xd4, 0xd2, 0xde, 0xf8, 0x20, 0x56, 0x9a, 0xec, 0x4c, 0xba, 0x36, 0xc0,
+    ] };
+    let nonce: [u8; 12] = [0; 12];
+    let aad: [u8; 4] = [1, 2, 3, 4];
+    let msg: [u8; 100] = [0x55; 100];
+    let mut ct: [u8; 100] = [0; 100];
+    let mut tag: [u8; 16] = [0; 16];
+    let r = aead::chacha20_poly1305_seal(&k, &nonce, &aad, &msg, &mut ct, &mut tag);
+    let mut pk: [u8; 32] = [0; 32];
+    x25519::public_key(&mut pk, &xs);
+    let mut ss: [u8; 32] = [0; 32];
+    let r2 = x25519::shared(&mut ss, &xs, &pk);
+    let mut mix: [u8; 64] = [0; 64];
+    for i in 0..32 {
+        mix[i] = k.k[i] ^ ss[i];
+        mix[32 + i] = xs.k[i];
+    }
+    let mut h: [u8; 32] = [0; 32];
+    sha3::sha3_256(&mix, &mut h);
+    let ok = r.is_ok() && r2.is_ok();
+    if ok {
+        (ct[0] as u64) + (declassify(h[0]) as u64)
+    } else {
+        0
+    }
+}
+
+fn secret_work(salt: u8) -> u64 {
+    let mut pad: [u8; 256] = [0x33; 256];
+    pad[0] = salt;
+    secret_inner() + fold(&pad)
+}
+
+fn main() {
+    let salt = probe_init();
+    let a = public_work((salt & 0xff) as u8);
+    let pub_left = probe_scan(0);
+    let b = secret_work((salt & 0xff) as u8);
+    let sec_left = probe_scan(1);
+    print_str("public bytes found on the stack (the control)");
+    print_int(if pub_left > 0 { 1 } else { 0 });
+    print_str("secret key bytes found on the stack");
+    print_int(sec_left as i64);
+    print_int(((a + b) & 0) as i64);
+}

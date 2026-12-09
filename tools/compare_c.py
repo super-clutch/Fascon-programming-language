@@ -11,12 +11,12 @@
 
 基準（tests/golden_c.json）は、examples/*.fsc・examples/*.rs・tests/**/*.fsc のすべてを既定・--columns mirrored・
 --columns off の 3 通りでビルドした C（注釈と空白を除いて正規化）の SHA-256 と、ビルドできないファイルのエラー番号を持つ。
-新しい機能（f32 / f64 の列・gpu_arena・--target hpc など）を足しても、それを使わない既存のプログラムの生成 C は 1 バイトも
-変わらないことを、この基準との照合で確かめる。基準にないファイル（新しい機能のテスト）は NEW と表示して数えない。
+新しい機能（f32 / f64 の列・gpu_arena・--target hpc・qpu_arena など）を足しても、それを使わない既存のプログラムの生成 C は
+1 バイトも変わらないことを、この基準との照合で確かめる。基準にないファイル（新しい機能のテスト）は NEW と表示して数えない。
 The baseline (tests/golden_c.json) holds, for every examples/*.fsc, examples/*.rs and tests/**/*.fsc, the SHA-256 of the C
 built with the default flags, --columns mirrored and --columns off (normalized without comments and whitespace), and the
 error codes of files that do not build. Comparing against it confirms that new features (f32 / f64 columns, gpu_arena,
---target hpc, ...) leave the generated C of existing programs unchanged to the byte. Files missing from the baseline (tests
+--target hpc, qpu_arena, ...) leave the generated C of existing programs unchanged to the byte. Files missing from the baseline (tests
 of the new features) are shown as NEW and not counted.
 
 gc_arena を使うプログラム（fascon-gc）は、ローカルの own の根（SPEC-1.0-UNIVERSAL §5.7、2026-11）で生成 C が変わってよいので、
@@ -61,7 +61,7 @@ def build(fascon, rel, extra):
     the normalized C or "ERROR <codes>" """
     d = tempfile.mkdtemp(prefix="fascon-cmp-")
     env = dict(os.environ)
-    for k in ("FASCON_COLUMNS", "FASCON_NONTEMPORAL", "FASCON_GC", "FASCON_GPU", "FASCON_FAST_MATH"):
+    for k in ("FASCON_COLUMNS", "FASCON_NONTEMPORAL", "FASCON_GC", "FASCON_GPU", "FASCON_QPU", "FASCON_FAST_MATH"):
         env.pop(k, None)
     r = subprocess.run([fascon, "build", rel, "--engine", "1", "--out-dir", d, "--lang", "en"] + extra, capture_output=True, text=True, cwd=ROOT, env=env)
     p = os.path.join(d, stem_of(rel) + ".fascon.c")

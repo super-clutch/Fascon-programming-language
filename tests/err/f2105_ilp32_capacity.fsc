@@ -1,0 +1,14 @@
+// expect: F2105
+// fascon-target: i686
+// 32 ビットのターゲットでは Id の添字は 20 ビットまで（世代に 12 ビット以上を残す）: 容量 2^20 + 1 はエラー
+// on 32-bit targets an Id index has at most 20 bits (leaving at least 12 generation bits): a capacity of 2^20 + 1 is an error
+struct Cell {
+    v: u32,
+}
+
+arena @cells: Cell[1048577];
+
+fn main() {
+    let c = @cells.alloc(Cell { v: 1 });
+    print_int(if c.is_some() { 1 } else { 0 });
+}

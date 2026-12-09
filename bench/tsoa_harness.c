@@ -90,6 +90,11 @@ static uint64_t c_charge(void) {
         if (c_tasks[i].state == 1u) c_tasks[i].vruntime += 1u;
     return 0;
 }
+static uint64_t c_sparse(void) {
+    for (uint32_t i = 0; i < NT; i++)
+        if (c_tasks[i].prio == 7u) c_tasks[i].vruntime += 1u;
+    return 0;
+}
 static uint64_t c_age(void) {
     for (uint32_t i = 0; i < NT; i++) c_tasks[i].vruntime += 1u;
     return 0;
@@ -108,6 +113,7 @@ static uint64_t f_count(void) { return fsc_nr_running(); }
 static uint64_t f_pick(void) { return fsc_pick_next_pid(); }
 static uint64_t f_charge(void) { fsc_charge_running(); return 0; }
 static uint64_t f_age(void) { fsc_age_all(); return 0; }
+static uint64_t f_sparse(void) { fsc_charge_sparse(); return 0; }
 static uint64_t f_reset(void) { fsc_reset_vruntime(c_reset_x); return 0; }
 
 /* ───── 計測 / timing ───── */
@@ -149,13 +155,23 @@ static double measure(fn_t f0) {
 /* コアのクロック: 依存のある 64 ビット乗算の鎖（IMUL の待ち時間 3 クロック） / the core clock: a chain of dependent 64-bit
  * multiplies (IMUL latency: 3 cycles) */
 static double measure_ghz(void) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
     double best = 0.0;
     for (int r = 0; r < 5; r++) {
+#if defined(__i386__)
+        /* 32 ビットの x86: 鎖も数えるのも 32 ビットのレジスタ 1 本（uint64_t だとレジスタ 2 本と退避が鎖に入り、GCC で
+         * 時計が半分ほどに見えた） / 32-bit x86: the chain and the counter in one 32-bit register each (with uint64_t,
+         * register pairs and spills entered the chain and GCC builds saw about half the clock) */
+        uint32_t x = 3u;
+        const uint32_t n = 100000000u;
+        double t0 = now_ns();
+        for (uint32_t i = 0; i < n; i++) __asm__ volatile("imul %0, %0" : "+r"(x));
+#else
         uint64_t x = 3u;
         const uint64_t n = 100000000u;
         double t0 = now_ns();
         for (uint64_t i = 0; i < n; i++) __asm__ volatile("imul %0, %0" : "+r"(x));
+#endif
         double g = 3.0 * (double)n / (now_ns() - t0);
         sink += x;
         if (g > best) best = g;
@@ -202,11 +218,11 @@ int main(int argc, char **argv) {
     c_build();
     if (check("build")) return 1;
     const double ghz = measure_ghz();
-    static const char *names[7] = {"read: sum of vruntime (vruntime_scan)", "read: vruntime sum of runnable tasks", "read: count of runnable tasks", "read: pick_next (min vruntime, runnable)", "write: vruntime += 1, runnable tasks", "write: vruntime += 1, every task", "write: vruntime = x, every task"};
-    const fn_t fs[7] = {f_total, f_load, f_count, f_pick, f_charge, f_age, f_reset};
-    const fn_t cs[7] = {c_total, c_load, c_count, c_pick, c_charge, c_age, c_reset};
+    static const char *names[8] = {"read: sum of vruntime (vruntime_scan)", "read: vruntime sum of runnable tasks", "read: count of runnable tasks", "read: pick_next (min vruntime, runnable)", "write: vruntime += 1, runnable tasks", "write: vruntime += 1, every task", "write: vruntime = x, every task", "write: vruntime += 1, sparse (prio == 7, 1 in 40)"};
+    const fn_t fs[8] = {f_total, f_load, f_count, f_pick, f_charge, f_age, f_reset, f_sparse};
+    const fn_t cs[8] = {c_total, c_load, c_count, c_pick, c_charge, c_age, c_reset, c_sparse};
     printf("# %u tasks, pages %s, core clock %.2f GHz (IMUL chain), Fascon table %zu B\n", (unsigned)NT, hp, ghz, sizeof arena_task);
-    for (int k = 0; k < 7; k++) {
+    for (int k = 0; k < 8; k++) {
         const double fv = measure(fs[k]);
         const double cv = measure(cs[k]);
         printf("%s\t%s\t%.3f\t%.3f\t%.2f\t%.2f\n", label, names[k], fv, cv, fv * ghz, cv * ghz);

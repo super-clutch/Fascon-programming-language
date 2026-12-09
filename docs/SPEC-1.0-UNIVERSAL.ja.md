@@ -35,6 +35,10 @@
 選び方（強い順）: ファイル先頭の `// fascon-target: generic-os` → `--target` / `--profile` → 環境変数 `FASCON_PROFILE` → board.toml の
 `board.profile` → classic。
 
+**32 ビットの CPU（2026-12）。** `--target i686 | armv7 | armv7m | armv6m | riscv32` は、classic と rtos に組み合わせられます
+（`--target rtos+armv7m`・`// fascon-target: rtos+riscv32`）。generic-os と hpc は 64 ビットの Id と 64 ビットの仮想番地の予約が
+前提なので、32 ビットの CPU とは組み合わせられません（**F2107**）。詳しくは 3.1 と SPEC-1.0.ja.md の「32 ビットのターゲット」。
+
 ---
 
 ## 2. 言語に足したもの（ジェネリクスなし・型名が先・1 行のプリミティブ）
@@ -50,6 +54,7 @@
 | `atomic { 表[id].f op= v; }` | 1 回の不可分な読み書き（列は自動で使わない＝ fascon regions に理由） | F3201 |
 | `rcu_read { .. }` | ロックフリーの読み手（書き込み・確保・解放・眠りは不可） | F3202・F3203 |
 | `#[secret]` | 0 埋め・秘密による分岐の禁止・定数時間の `ct_eq` | F3301〜F3304 |
+| `select(c, a, b)`・`declassify(v)`・`random_bytes(&mut buf)?` | 分岐のない選択・公開の宣言・暗号論的乱数（`fascon_plat_csprng_fill`）。`crypto::` を取り込むと暗号モード（値の流れで秘密を追い、秘密どうしの `==` は定数時間、すべての出口で 0 埋め。SPEC-1.0.ja.md の「定数時間の暗号」） | F3302・F3304・**F3305**（添字）・**F3306**（/ と %）・**F3307**（宣言のない公開） |
 | `#[on_drop(f)]`・`#[no_column]`・`#[stable_abi]` | 破棄の前処理・列を作らない・ABI の固定 | F3505・F3502・**F3501**（Id の直接配置） |
 | `#[asm(..)]`・`extern "C"` | 効果つきの安全なアセンブリの境界・C との境界 | F3503・F3601（#[secret] はオペランドに入れない: F3303） |
 | `import net::tcp;` | 名前空間のモジュール（ライフタイムもジェネリクスもなし） | F3701〜F3703 |
@@ -72,6 +77,53 @@ $ fascon stack tests/ok/universal_lang.fsc
   worst case: 800 B / limit: 16384 B
   OK: proven to fit the limit
 ```
+
+### 3.1 32 ビットの CPU（ILP32、2026-12）
+
+マイコンの RTOS の多くは 32 ビットの CPU（Cortex-M・RV32）で動きます。`--target armv6m | armv7m | riscv32`（とその
+`rtos+` の組み合わせ）と、PC 向けの `--target i686 | armv7` は、usize・isize・ポインタが 4 バイトの C を作ります。
+
+| CPU | `--target` の値（別名） | ベクトル | popcount / ctz | `fascon stack` の C コンパイラ |
+|---|---|---|---|---|
+| IA-32（Pentium 4 以降） | `i686`（`i386`・`i586`・`ia32`・`x86-32`） | SSE2 の 128 ビット（`-mno-sse` なら SWAR） | POPCNT があれば命令、BSF | `gcc -m32 -msse2 -mfpmath=sse` |
+| ARMv7-A（Cortex-A7 / A9 / A15） | `armv7`（`armv7a`・`armhf`・`cortex-a9` …） | NEON の 128 ビット（浮動小数点の加算は VFP のスカラ）、NEON がなければ SWAR | RBIT + CLZ、popcount は SWAR | `arm-none-eabi-gcc -march=armv7-a` |
+| ARMv7-M（Cortex-M3 / M4 / M7） | `armv7m`（`thumbv7em`・`cortex-m4` …） | SWAR | RBIT + CLZ、popcount は SWAR | `arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb` |
+| ARMv6-M（Cortex-M0 / M0+） | `armv6m`（`thumbv6m`・`cortex-m0` …） | SWAR | SWAR（CLZ も RBIT もない） | `arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb` |
+| RV32（I / IMAC / GC） | `riscv32`（`rv32i`・`rv32imac`・`rv32gc` …） | SWAR（V 拡張は使わない） | Zbb があれば命令、なければ SWAR | `riscv32-unknown-elf-gcc` か `riscv64-unknown-elf-gcc -march=rv32imac -mabi=ilp32` |
+
+- **アリーナと Id。** Id は 64 ビットのターゲットと同じ uint32_t「世代 32-K | 添字 K」で、32 ビットでは K ≤ 20（世代 12 ビット
+  以上）。容量が 2^20 を超えると **F2105**、1 つの表が PTRDIFF_MAX（2^31 − 1 バイト）を超えるか表の合計が 2 GiB を超えると
+  **F2106**（どちらもコンパイル時）。
+- **ビット列と走査関数。** 64 スロットの語を uint32_t の半語 2 つで扱い、64 ビットのシフトを使いません。条件付き一括更新は
+  半語ごとに「0 → 飛ばす／全部 1 → マスクなし／1〜3 ビット → 疎（ctz と h & (h − 1)）／4 ビット以上 → 密」を選びます。SIMD の
+  ない CPU の密の道は、レーンのマスクを `0 - ((h >> j) & 1)` で作る分岐なしのスカラです。i686 は汎用レジスタが 8 本なので、
+  総和と選択の走査関数の展開を 4 本から 2 本の累算器に減らして退避を避けます。
+- **あふれとラッチ。** 32 ビットの `__builtin_add_overflow` のフラグがそのままラッチ `_flt` に入り、コミット点で止まります。
+  u64 / i64 の値だけがレジスタ 2 本（総和は 32 ビットの半分ずつの和を最後に組み直す既存の形）。
+- **`fascon stack`。** その CPU の 32 ビットの ABI の GCC でフレームを測り、報告に `ABI:` の行を出します。
+
+```
+$ fascon stack tests/ok/basic.fsc --target armv7m --lang en
+proof of the maximum stack use: build/basic.fascon.c (/usr/bin/arm-none-eabi-gcc, -O2)
+  ABI: 32-bit ILP32, 4-byte pointers (armv7m: arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -ffreestanding)
+  main: 648 B
+    fascon2_main (48 B) → fascon_print_u64 (88 B) → fascon_plat_print (512 B)
+  worst case: 648 B / limit: 16384 B
+  OK: proven to fit the limit
+```
+
+（単位の外の関数 — プラットフォーム層と、`__aeabi_uldivmod` や `__atomic_load_8` のような libgcc / libatomic の入口 — には予算
+（既定 512 B）を置きます。）
+
+- **C ライブラリのないマイコン。** 参照プラットフォーム層 `bsp/portable-stub/fascon2_plat_stub.c` は、`-DFASCON_STUB_LINUX_USER`
+  で Linux のシステムコールだけを使う形になり（`_start` から `fascon_stub_start()`）、qemu-arm / qemu-riscv32 の上で
+  Cortex-M0 / M3・RV32I / IMAC の ELF をそのまま動かせます（テストはこれで 34 本のプログラムの出力を 64 ビットと比べる）。
+  ランタイムの `FASCON2_FREESTANDING` の節は、32 ビットのときだけ libatomic の入口（`__atomic_load_8` など。CPU に命令の
+  ない大きさだけ）を弱い定義で置きます。割り込みを止めてふつうに読み書きするので 1 コアで不可分です。命令のない CPU を
+  複数載せたボードは、ボードの層の強い定義（ハードウェアのスピンロックなど）で置き換えてください。
+- **組み合わせられないもの。** generic-os・hpc（F2107）。マルチコア（`spawn_on`・コアごとのアリーナ）を 32 ビットの
+  ベアメタルで使うには、ボードの BSP がスレッドポインタ（ARM の `__aeabi_read_tp`、RISC-V の `tp`）を各コアに用意する
+  必要があります（参照プラットフォーム層は 1 コア）。
 
 ---
 
@@ -354,7 +406,9 @@ safety_reasons = [
 
 `#[on_drop]`・`#[no_column]`・`#[stable_abi]`・効果解析（Sleep / atomic / trap）と統合された `#[asm]` で、`lib/` に純粋な .fsc として
 `sync::spinlock`・`sync::mutex`（優先度継承）・`collections::vec`・`time::wheel`・`sched::hmp`・`net::wire / udp / tcp`・
-`fs::pagecache / cowfs`・`ipc::rpc`・`loader::elf`・`pm::power` を実装しています。
+`fs::pagecache / cowfs`・`ipc::rpc`・`loader::elf`・`pm::power` を実装しています。2026-12 から、定数時間の暗号とポスト量子暗号の
+`crypto::sha3`・`crypto::aead`・`crypto::x25519`・`crypto::ml_kem`・`crypto::ml_dsa`・`crypto::hybrid_kem`・`crypto::ffi_bridge` も
+同じく純粋な .fsc で入っています（SPEC-1.0.ja.md の「定数時間の暗号とポスト量子暗号」）。
 
 ### 6.4 標準 HAL（関数ポインタの構造体）
 
@@ -529,12 +583,14 @@ x86_64 は既存の Fascon の仮想 BIOS（`fascon qemu --target x86_64`）で�
 
 | コード | 内容 |
 |---|---|
+| F2105 / F2106 / F2107 | 32 ビットのターゲット: アリーナの容量が 2^20 を超える / 表が 32 ビットの番地空間の上限を超える / generic-os・hpc との組み合わせ（3.1） |
 | F2621〜F2625 | fascon-gc（5.6） |
 | F3001 | `--target rtos` の再帰 |
 | F3010（警告） / F3011 | generic-os の生の Id の幅 / generic-os 専用の操作 |
 | F3101〜F3106 | ユーザーメモリ・システムコール・Result と `?`・catch_fault |
 | F3201〜F3204 | atomic の形・rcu_read の中の書き込み・Sleep 効果・#[trap] の形 |
 | F3301〜F3304 | #[secret]: 出力・比較・asm のオペランド・ct_eq |
+| F3305 / F3306 / F3307 | 秘密の添字 / 秘密の / と % / declassify のない公開（暗号モード） |
 | F3401〜F3404 | DMA と MMIO |
 | F3501 / F3502 / F3505 | #[stable_abi] の Id / #[stable_abi] の型 / #[on_drop] の関数の形 |
 | F3503 / F3504（警告） | #[asm] / 知らない属性 |
@@ -563,6 +619,9 @@ x86_64 は既存の Fascon の仮想 BIOS（`fascon qemu --target x86_64`）で�
 | `bsp/qemu-virt-aarch64/genos.c`（新規）・`start.S`・`bsp.c`・`kernel.ld` | generic-os の BSP（4 章）、タスクごとのシャドウスタックの保存 |
 | `bsp/generic-aarch64/`（新規） | 汎用 BSP（7 章） |
 | `lib/hal/`（新規）・`boards/`（新規） | 標準 HAL・ボードのパッケージ |
+| `src/target.rs`・`src/driver.rs`・`src/sema.rs`・`src/codegen.rs`・`src/main.rs`・`src/qemu.rs`・`src/stack.rs`（2026-12） | 32 ビットの CPU（`Cpu32`・`--target i686 \| armv7 \| armv7m \| armv6m \| riscv32`・`// fascon-target:`）、F2105〜F2107、生成 C の `FASCON2_ILP32` / `FASCON2_CPU32_*`、`fascon regions` のターゲットの行と条件付き一括更新の道の内訳、`fascon stack` の 32 ビットの ABI、`fascon run` の `-m32` / qemu-arm |
+| `runtime/fascon2_rt.h`（2026-12） | 32 ビットの半語の走査関数・SWAR の popcount / ctz / clz・密 / 疎のハイブリッド・i686 の 2 本の累算器・ARMv7 の浮動小数点の加算の VFP・SSE2 のない i686 のフェンス・ベアメタルの `strlen` と libatomic の入口・チャネルの seq の 8 バイト境界 |
+| `bsp/portable-stub/fascon2_plat_stub.c`（2026-12） | `FASCON_STUB_LINUX_USER`（i386・ARM・AArch64・RV32 / RV64・x86_64 の Linux のシステムコールで出力と終了） |
 
 自動昇格の検査（`sema.rs`）の要点:
 
@@ -587,6 +646,8 @@ if let Some((g, opt)) = want.filter(|(g, _)| self.t.arenas[*g].gc) {
 | `tests/run_tests.py --qemu` | 全件合格（GC: gc_basic・gc_own_promote・gc_refresh・gc_shared・gc_auto_promote、エラー: F2621〜F2625・F3501・F3505、HAL: lib_hal、QEMU: genos_qemu・genos_guard・GC 3 本・ボード 3 本） |
 | generic-os の QEMU | PAN・PAC・BTI on、W^X の共有ページ 0、例外表・PAN の自己試験、SGI による TLB の撃ち落とし（served 1）、守りページでのスタック溢れの検出（終了コード 70） |
 | ボード | raspi3b（スピンテーブル・メールボックス・非一貫 DMA）と QEMU virt（PSCI）で同じアプリが 4 コアで動く |
+| 32 ビットの CPU（2026-12） | `tests/ok` を `--target i686`（`gcc -m32`）と `--target armv7`（qemu-arm）で 64 ビットと同じ出力（44 本。generic-os / hpc の F2107 と容量 2^21 の F2105 の 7 本は設計どおりのエラー）。Cortex-M0 / M3・RV32I / IMAC で C ライブラリなしの 34 本（GC・ライブラリ・ユニバーサル OS の構文を含む）が同じ出力。ラッチのハーネス・列・あふれのパニックを i686 と armv7 で。`fascon stack` を i686・armv7m・riscv32 で（ELF32）。既存のプログラムの 64 ビットの生成 C は 243 本 × 11 モードで変わらない |
+| 定数時間の暗号とポスト量子暗号（2026-12） | `tests/ok/crypto_kat.fsc`（NIST ACVP の FIPS 202 / 203 / 204、RFC 7748・8439、GCM）が x86-64・AArch64・i686・armv7・Cortex-M0 / M3・RV32 と rtos / generic-os / hpc で同じ出力。QEMU の AArch64（generic-os の `-cpu max` で RNDR）と x86_64 の仮想 BIOS（RDRAND）で乱数を使う API の往復、RNDR のない cortex-a72 では random_bytes が EIO。スタックの消去を探りで（gcc / clang、ASan + UBSan）。`fascon stack lib/crypto/ml_kem.fsc --target armv7m --limit 16384` が 5,896 バイトで証明。`crypto::` を取り込まないプログラム 246 本 × 11 モードの生成 C は変わらない |
 | ローカルの own の根（2026-11） | `tests/run_tests.py --qemu` 402 件すべて合格。`gc_local_own_roots`・`gc_shared_own`（QEMU virt AArch64 `-smp 4`・x86_64 の仮想 BIOS `-smp 4`・PC）・`gc_own_refresh`（PC）。gc のテスト 9 本を ASan + UBSan + LeakSanitizer + 別名の検査で、共有の gc_arena の 2 本を ThreadSanitizer で（データ競合なし）。gc_arena を使わないプログラム 183 本 × 3 モードの生成 C は変わらない（`tools/compare_c.py`） |
 
 ---
@@ -599,4 +660,9 @@ if let Some((g, opt)) = want.filter(|(g, _)| self.t.arenas[*g].gc) {
 - 汎用 BSP は割り込みコントローラ・タスク・EL0 を持ちません（qemu-virt-aarch64 と qemu-x86_64-bios の BSP にはある）。
 - generic-os のプロセスの表（`f20_aspace`）は所有権の表と TLB の撃ち落としまでで、実のページ表にはつながっていません。
   EL0 / Ring 3 のタスクのアドレス空間は、2026-11 から ASID / CR3 ごとの実のページ表です。
+- 32 ビットの CPU は QEMU（qemu-arm・qemu-riscv32 のユーザーモード）と x86-64 の上の `-m32` で確かめただけで、実機のマイコン・
+  ボードでは動かしていません。32 ビットのベアメタルのマルチコアと generic-os / hpc は対象外です（3.1）。
+- 暗号（2026-12）: 定数時間は生成 C を読んで確かめたもので、時間を統計的には測っていません（dudect など）。電力・電磁波の
+  サイドチャネルと故障の注入は対象外です。ハードウェアの乱数源は QEMU の RNDR / RDRAND でだけ動かし、マイコンの TRNG は
+  ボードの移植が弱いフック `fascon_plat_csprng_fill` を差し替える前提です（portable-stub の既定は -1 = EIO）。
 - macOS・Windows 用の実行ファイルはクロスコンパイルしたものです。macOS 版は実行しておらず、Windows 版は Wine でだけ動かしました（Linux x64 は実行確認、Linux arm64 は qemu-user で確認）。

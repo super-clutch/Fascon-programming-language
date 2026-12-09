@@ -1,0 +1,235 @@
+// crypto::x25519 — RFC 7748 の X25519（Curve25519 の Montgomery ラダーによる定数時間のスカラー倍算）
+// crypto::x25519 — X25519 of RFC 7748 (constant-time scalar multiplication on Curve25519 with the Montgomery ladder)
+//
+//   let mut sk = x25519::X25519Secret { k: [0; 32] };
+//   let mut pk: [u8; 32] = [0; 32];
+//   x25519::keygen(&mut sk, &mut pk)?;              // 乱数で鍵を作る / make a key pair from random bytes
+//   x25519::shared(&mut ss, &sk, &peer_pk)?;        // 共有の秘密（相手が小さな位数の点なら EINVAL）
+//                                                   // the shared secret (EINVAL for a low-order peer point)
+//
+// 体の元は 16 ビットずつ 16 本の i64（TweetNaCl と同じ表現）。ラダーは秘密のビットで分岐せず、select と同じマスクの入れ替え
+// で進む。剰余はシフトと 38 倍の折り返しだけ（除算なし）。再帰なし・スタックは固定
+// a field element is 16 i64 limbs of 16 bits (the TweetNaCl representation). The ladder never branches on secret bits; it
+// swaps with masks like select does. Reduction uses shifts and folding by 38 only (no division). No recursion, a fixed stack
+
+// 秘密のスカラー（32 バイト） / a secret scalar (32 bytes)
+#[secret]
+struct X25519Secret { k: [u8; 32] }
+
+// 基点 u = 9 / the base point u = 9
+const BASE: [u8; 32] = [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+// (A - 2) / 4 = 121665 = 0x1DB41
+const A24: [i64; 16] = [0xDB41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+// 桁上げ（2^255 を越えた分は 2^256 = 38 で折り返す） / carry propagation (the part above 2^256 folds back as 38)
+fn carry(o: &mut [i64; 16]) {
+    for i in 0..16 {
+        o[i] = o[i] + 65536;
+        let c = o[i] >> 16;
+        if i < 15 {
+            o[i + 1] = o[i + 1] + c - 1;
+        } else {
+            o[0] = o[0] + 38 * (c - 1);
+        }
+        o[i] = o[i] - c * 65536;
+    }
+}
+
+// b = 1 なら p と q を入れ替える（マスクだけ） / swap p and q when b = 1 (masks only)
+fn swap(p: &mut [i64; 16], q: &mut [i64; 16], b: i64) {
+    let c = !(b - 1);
+    for i in 0..16 {
+        let t = c & (p[i] ^ q[i]);
+        p[i] = p[i] ^ t;
+        q[i] = q[i] ^ t;
+    }
+}
+
+// 正規の 32 バイトへ（p 以上なら p を引く。どちらも計算して選ぶ） / to the canonical 32 bytes (subtract p when the value
+// is p or more; both are computed and one is chosen)
+fn pack(o: &mut [u8; 32], n: &[i64; 16]) {
+    let mut t: [i64; 16] = [0; 16];
+    let mut m: [i64; 16] = [0; 16];
+    for i in 0..16 {
+        t[i] = n[i];
+    }
+    carry(&mut t);
+    carry(&mut t);
+    carry(&mut t);
+    for _j in 0..2 {
+        m[0] = t[0] - 0xffed;
+        for i in 1..15 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+            m[i - 1] = m[i - 1] & 0xffff;
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+        let b = (m[15] >> 16) & 1;
+        m[14] = m[14] & 0xffff;
+        swap(&mut t, &mut m, 1 - b);
+    }
+    for i in 0..16 {
+        o[2 * i] = (t[i] & 0xff) as u8;
+        o[2 * i + 1] = ((t[i] >> 8) & 0xff) as u8;
+    }
+}
+
+// 32 バイトから（最上位ビットは捨てる。RFC 7748 の 5 章） / from 32 bytes (the top bit is ignored; RFC 7748 section 5)
+fn unpack(o: &mut [i64; 16], n: &[u8; 32]) {
+    for i in 0..16 {
+        o[i] = (n[2 * i] as i64) + ((n[2 * i + 1] as i64) << 8);
+    }
+    o[15] = o[15] & 0x7fff;
+}
+
+fn fadd(o: &mut [i64; 16], a: &[i64; 16], b: &[i64; 16]) {
+    for i in 0..16 {
+        o[i] = a[i] + b[i];
+    }
+}
+
+fn fsub(o: &mut [i64; 16], a: &[i64; 16], b: &[i64; 16]) {
+    for i in 0..16 {
+        o[i] = a[i] - b[i];
+    }
+}
+
+fn fmul(o: &mut [i64; 16], a: &[i64; 16], b: &[i64; 16]) {
+    let mut t: [i64; 31] = [0; 31];
+    for i in 0..16 {
+        for j in 0..16 {
+            t[i + j] = t[i + j] + a[i] * b[j];
+        }
+    }
+    for i in 0..15 {
+        t[i] = t[i] + 38 * t[i + 16];
+    }
+    for i in 0..16 {
+        o[i] = t[i];
+    }
+    carry(o);
+    carry(o);
+}
+
+// 逆元（p - 2 乗。指数は公開の定数） / the inverse (power p - 2; the exponent is a public constant)
+fn finv(o: &mut [i64; 16], x: &[i64; 16]) {
+    let mut c: [i64; 16] = [0; 16];
+    let mut t: [i64; 16] = [0; 16];
+    for i in 0..16 {
+        c[i] = x[i];
+    }
+    let mut a: i64 = 253;
+    while a >= 0 {
+        fmul(&mut t, &c, &c);
+        c = t;
+        if a != 2 && a != 4 {
+            fmul(&mut t, &c, x);
+            c = t;
+        }
+        a -= 1;
+    }
+    for i in 0..16 {
+        o[i] = c[i];
+    }
+}
+
+// q = n * p（RFC 7748 の X25519 関数。スカラーは 5 章の通りに切り詰める） / q = n * p (the X25519 function of RFC 7748;
+// the scalar is clamped as in section 5)
+fn x25519(q: &mut [u8; 32], n: &[u8; 32], p: &[u8; 32]) {
+    let mut z: [u8; 32] = [0; 32];
+    for i in 0..32 {
+        z[i] = n[i];
+    }
+    z[31] = (n[31] & 127) | 64;
+    z[0] = z[0] & 248;
+    let mut x: [i64; 16] = [0; 16];
+    unpack(&mut x, p);
+    let mut a: [i64; 16] = [0; 16];
+    let mut b: [i64; 16] = [0; 16];
+    let mut c: [i64; 16] = [0; 16];
+    let mut d: [i64; 16] = [0; 16];
+    let mut e: [i64; 16] = [0; 16];
+    let mut f: [i64; 16] = [0; 16];
+    let mut t: [i64; 16] = [0; 16];
+    for i in 0..16 {
+        b[i] = x[i];
+    }
+    a[0] = 1;
+    d[0] = 1;
+    let mut i: i64 = 254;
+    while i >= 0 {
+        let r = ((z[(i >> 3) as u64] >> ((i & 7) as u64)) & 1) as i64;
+        swap(&mut a, &mut b, r);
+        swap(&mut c, &mut d, r);
+        fadd(&mut e, &a, &c);
+        fsub(&mut t, &a, &c);
+        a = t;
+        fadd(&mut t, &b, &d);
+        c = t;
+        fsub(&mut t, &b, &d);
+        b = t;
+        fmul(&mut d, &e, &e);
+        fmul(&mut f, &a, &a);
+        fmul(&mut t, &c, &a);
+        a = t;
+        fmul(&mut t, &b, &e);
+        c = t;
+        fadd(&mut e, &a, &c);
+        fsub(&mut t, &a, &c);
+        a = t;
+        fmul(&mut b, &a, &a);
+        fsub(&mut c, &d, &f);
+        fmul(&mut a, &c, &A24);
+        fadd(&mut t, &a, &d);
+        a = t;
+        fmul(&mut t, &c, &a);
+        c = t;
+        fmul(&mut a, &d, &f);
+        fmul(&mut d, &b, &x);
+        fmul(&mut b, &e, &e);
+        swap(&mut a, &mut b, r);
+        swap(&mut c, &mut d, r);
+        i -= 1;
+    }
+    finv(&mut t, &c);
+    c = t;
+    fmul(&mut t, &a, &c);
+    pack(q, &t);
+}
+
+// q = n * 9（公開鍵の計算。結果は秘密のまま。公開するなら public_key を使う） / q = n * 9 (the public-key computation;
+// the result stays secret; use public_key to publish it)
+fn x25519_base(q: &mut [u8; 32], n: &[u8; 32]) {
+    x25519(q, n, &BASE);
+}
+
+// 秘密鍵から公開鍵（仕様上公開してよい値なので declassify する） / the public key of a secret key (public by design, so it
+// is declassified)
+fn public_key(pk: &mut [u8; 32], sk: &X25519Secret) {
+    let mut t: [u8; 32] = [0; 32];
+    x25519(&mut t, &sk.k, &BASE);
+    for i in 0..32 {
+        pk[i] = declassify(t[i]);
+    }
+}
+
+// 乱数で鍵の組を作る（エントロピー源の異常は EIO） / make a key pair from random bytes (EIO when the entropy source fails)
+fn keygen(sk: &mut X25519Secret, pk: &mut [u8; 32]) -> Result<(), FaultError> {
+    random_bytes(&mut sk.k)?;
+    public_key(pk, sk);
+    Ok(())
+}
+
+// 共有の秘密。全部 0 になったら（相手が小さな位数の点）EINVAL（RFC 7748 の 6.1、TLS 1.3 はここで止める）
+// the shared secret; all zero (a low-order peer point) gives EINVAL (RFC 7748 section 6.1; TLS 1.3 aborts here)
+fn shared(out: &mut [u8; 32], sk: &X25519Secret, peer: &[u8; 32]) -> Result<(), FaultError> {
+    x25519(out, &sk.k, peer);
+    let mut acc: u8 = 0;
+    for i in 0..32 {
+        acc = acc | out[i];
+    }
+    if declassify(acc == 0) {
+        return Err(EINVAL);
+    }
+    Ok(())
+}

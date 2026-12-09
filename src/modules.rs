@@ -335,7 +335,7 @@ pub fn rewrite(toks: &mut Vec<Token>, ex: &Expanded, main_len: u32) -> Vec<Diag>
         // フィールド名ではない / a `:` after a declared name (let, const, static, arena, ...) is not a field name
         let after_binder = k > 0
             && (matches!(out[k - 1].tok, Tok::Let | Tok::Mut | Tok::Const | Tok::Static | Tok::ArenaKw | Tok::BumpArena | Tok::Mmio | Tok::PortIo)
-                || matches!(&out[k - 1].tok, Tok::Ident(w) if matches!(w.as_str(), "chan" | "task_arena" | "gc_arena" | "gpu_arena" | "dma_arena" | "dma" | "user_mem")));
+                || matches!(&out[k - 1].tok, Tok::Ident(w) if matches!(w.as_str(), "chan" | "task_arena" | "gc_arena" | "gpu_arena" | "qpu_arena" | "dma_arena" | "dma" | "user_mem")));
         if prev_dot || (next_colon && !in_params && !after_binder) {
             continue;
         }
@@ -394,6 +394,7 @@ pub fn check_modules(ex: &Expanded, base_dir: Option<&Path>, o: &crate::driver::
                     }
                     let mut oo = *o;
                     oo.gen_c = false;
+                    oo.crypto_module = s.module == "crypto" || s.module.starts_with("crypto::");
                     let cm = crate::driver::compile_user(&s.file, &s.text, &oo, false, None);
                     // モジュールに main は要らない（F0601 は数えない） / a module needs no main (F0601 is not counted)
                     let errs: Vec<Diag> = cm.diags.iter().filter(|d| d.is_error() && d.code != "F0601").cloned().collect();

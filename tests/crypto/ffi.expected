@@ -1,0 +1,18 @@
+sha256
+1
+gcm seal
+1
+gcm open
+1
+gcm tamper
+1
+chacha seal
+1
+chacha open
+1
+x25519
+1
+x25519 zero point
+1
+rows returned
+1

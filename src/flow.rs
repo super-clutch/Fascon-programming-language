@@ -55,11 +55,17 @@ struct State {
     live: bool,
     vars: HashMap<BindId, VS>,
     proven: HashSet<(usize, BindId)>,
+    /// まだ量子ビットを持っているかもしれない `Qubit` / `QReg` のローカル（どれかの道で持っていれば入る。F2714）
+    /// `Qubit` / `QReg` locals that may still hold qubits (in when they do on some path; F2714)
+    held: HashSet<BindId>,
 }
 
 impl State {
     fn dead() -> State {
-        State { live: false, vars: HashMap::new(), proven: HashSet::new() }
+        State { live: false, vars: HashMap::new(), proven: HashSet::new(), held: HashSet::new() }
+    }
+    fn fresh() -> State {
+        State { live: true, vars: HashMap::new(), proven: HashSet::new(), held: HashSet::new() }
     }
     fn join(&self, o: &State) -> State {
         if !self.live {
@@ -77,7 +83,8 @@ impl State {
             vars.insert(*k, nv);
         }
         let proven = self.proven.intersection(&o.proven).cloned().collect();
-        State { live: true, vars, proven }
+        let held = self.held.union(&o.held).cloned().collect();
+        State { live: true, vars, proven, held }
     }
 }
 
@@ -149,6 +156,9 @@ enum Use {
 struct LoopCtx {
     breaks: Vec<State>,
     conts: Vec<State>,
+    /// ループに入ったときの量子ビットの有効範囲の深さ（break / continue で出る範囲の始まり） / the depth of the qubit scopes
+    /// at loop entry (break / continue leave the scopes from here up)
+    qdepth: usize,
 }
 
 pub struct Flow<'s, 'p> {
@@ -167,6 +177,11 @@ pub struct Flow<'s, 'p> {
     lent: HashMap<BindId, Span>,
     /// copy_from_user で消費した `user T` の束縛（以後の使用は F3101） / `user T` bindings consumed by copy_from_user (later use is F3101)
     user_consumed: HashMap<BindId, Span>,
+    /// 開いている有効範囲ごとの `Qubit` / `QReg` のローカル（束縛と宣言の位置。F2714） / the `Qubit` / `QReg` locals of each
+    /// open scope (binding and declaration span; F2714)
+    qscopes: Vec<Vec<(BindId, Span)>>,
+    /// 到達しないコードを見ている深さ（そこでは F2714 を出さない） / the depth of visits to unreachable code (no F2714 there)
+    dead_depth: u32,
 }
 
 /// 関数ごとの直接効果と呼び出し先を集め、推移閉包をとる
@@ -299,6 +314,18 @@ impl<'a, 'p> EffWalk<'a, 'p> {
                     Some(MethodKind::DmaLend(a)) | Some(MethodKind::DmaReclaim(a)) | Some(MethodKind::GpuDispatch(a)) | Some(MethodKind::GpuReclaim(a)) | Some(MethodKind::GpuReclaimWait(a)) => {
                         Effects::add(&mut self.eff.writes, *a);
                     }
+                    // qpu_arena: 確保はスロットを取り、測定・リセットはスロットを返す。ゲートと回路の実行は装置の状態を書く
+                    // qpu_arena: alloc takes a slot, measure / reset return it; gates and circuit runs write the device state
+                    Some(MethodKind::QpuAlloc(a)) | Some(MethodKind::QpuAllocReg(a, _)) => {
+                        Effects::add(&mut self.eff.allocs, *a);
+                    }
+                    Some(MethodKind::QpuMeasure(a)) | Some(MethodKind::QpuReset(a)) | Some(MethodKind::QpuMeasureReg(a, _)) | Some(MethodKind::QpuResetReg(a, _)) => {
+                        Effects::add(&mut self.eff.writes, *a);
+                        Effects::add(&mut self.eff.frees, *a);
+                    }
+                    Some(MethodKind::QpuGate(a, _)) | Some(MethodKind::QpuGateAt(a, _, _)) | Some(MethodKind::QpuDispatch(a)) | Some(MethodKind::QpuReclaim(a)) | Some(MethodKind::QpuReclaimWait(a)) => {
+                        Effects::add(&mut self.eff.writes, *a);
+                    }
                     Some(MethodKind::ProcMapPage(a)) | Some(MethodKind::ProcSharePage(a)) | Some(MethodKind::ProcUnmapPage(a)) | Some(MethodKind::ProcOnCpu(a)) | Some(MethodKind::ProcOffCpu(a)) => {
                         Effects::add(&mut self.eff.writes, *a);
                     }
@@ -406,7 +433,7 @@ impl<'s, 'p> Flow<'s, 'p> {
     pub fn new(s: &'s Sema<'p>) -> Flow<'s, 'p> {
         Flow {
             s,
-            st: State { live: true, vars: HashMap::new(), proven: HashSet::new() },
+            st: State::fresh(),
             loops: Vec::new(),
             active: Vec::new(),
             ranges: HashMap::new(),
@@ -416,6 +443,8 @@ impl<'s, 'p> Flow<'s, 'p> {
             use_errs: HashSet::new(),
             lent: HashMap::new(),
             user_consumed: HashMap::new(),
+            qscopes: Vec::new(),
+            dead_depth: 0,
         }
     }
 
@@ -437,14 +466,22 @@ impl<'s, 'p> Flow<'s, 'p> {
                 continue;
             }
             if let Item::Fn(fd) = &prog.items[f.item] {
-                self.st = State { live: true, vars: HashMap::new(), proven: HashSet::new() };
+                self.st = State::fresh();
                 self.active.clear();
                 self.ranges.clear();
+                // 引数の有効範囲は関数の本体の外側（値で受け取った量子ビットも関数の終わりで手放す） / parameters live in a
+                // scope around the body (qubits taken by value are given up at the end of the function too)
+                self.qscopes.clear();
+                self.qscopes.push(Vec::new());
                 for p in &f.params {
                     self.st.vars.insert(p.bind, VS::Init);
+                    self.q_decl(p.bind, p.span, true);
                 }
                 let tail_use = if f.ret == Ty::Unit { Use::Read } else { Use::Move };
                 self.block(&fd.body, tail_use);
+                let end = Span::new(fd.body.span.hi.saturating_sub(1), fd.body.span.hi);
+                self.q_exit(0, end);
+                self.qscopes.clear();
             }
         }
         for (id, ok) in std::mem::take(&mut self.proven_dec) {
@@ -471,9 +508,11 @@ impl<'s, 'p> Flow<'s, 'p> {
     }
 
     fn block(&mut self, b: &Block, tail: Use) {
+        self.qscopes.push(Vec::new());
         for st in &b.stmts {
             match st {
                 Stmt::Let(l) => {
+                    self.q_decl(l.bind, l.name_span, l.init.is_some());
                     if let Some(i) = &l.init {
                         self.expr(i, Use::Move);
                         self.st.vars.insert(l.bind, VS::Init);
@@ -488,11 +527,84 @@ impl<'s, 'p> Flow<'s, 'p> {
                     // 同じ名前の再束縛は新しいローカル（BindId が違う） / shadowing creates a new local
                     self.st.proven.retain(|(_, x)| *x != l.bind);
                 }
-                Stmt::Expr(e) => self.expr(e, Use::Read),
+                Stmt::Expr(e) => {
+                    self.expr(e, Use::Read);
+                    // 文の値として捨てられる量子ビット（`@q.alloc().unwrap();`）はすぐリセットされる / a qubit thrown away as
+                    // the value of a statement (`@q.alloc().unwrap();`) is reset at once
+                    if self.st.live && self.dead_depth == 0 && matches!(self.ty(e), Ty::Qubit(_) | Ty::QReg(..)) {
+                        let d = self.s.t.display(self.ty(e));
+                        self.err(
+                            Diag::warning("F2714", e.span, format!("この文の値 `{}` は measure も reset もされずに捨てられます（ここで自動的に |0> へリセットされ、スロットが返されます）", d), format!("the value `{}` of this statement is thrown away without measure or reset (it is reset to |0> here automatically and its slot returned)", d))
+                                .hint("量子ビットは `let q = ..` で受けてゲートを掛け、measure で測るか reset で手放します", "bind the qubit with `let q = ..`, apply gates, and measure it or give it up with reset"),
+                        );
+                    }
+                }
             }
         }
         if let Some(t) = &b.tail {
             self.expr(t, tail);
+        }
+        let top = self.qscopes.len().saturating_sub(1);
+        let end = Span::new(b.span.hi.saturating_sub(1), b.span.hi);
+        self.q_exit(top, end);
+        self.qscopes.pop();
+    }
+
+    /// `Qubit` / `QReg` のローカルなら、いまの有効範囲に入れる（held = 量子ビットを持っている） / put a `Qubit` / `QReg` local
+    /// into the current scope (held = it holds qubits)
+    fn q_decl(&mut self, b: BindId, sp: Span, held: bool) {
+        if !matches!(self.local(b).map(|l| &l.ty), Some(Ty::Qubit(_) | Ty::QReg(..))) {
+            return;
+        }
+        if let Some(s) = self.qscopes.last_mut() {
+            s.push((b, sp));
+        }
+        if held {
+            self.st.held.insert(b);
+        } else {
+            self.st.held.remove(&b);
+        }
+    }
+
+    /// 有効範囲 from から上を出るところ: まだ量子ビットを持っているかもしれないローカルを F2714（警告）で知らせる
+    /// leaving the scopes from `from` up: report the locals that may still hold qubits with F2714 (a warning)
+    fn q_exit(&mut self, from: usize, at: Span) {
+        if !self.st.live || self.dead_depth > 0 {
+            return;
+        }
+        let mut hits: Vec<(BindId, Span)> = Vec::new();
+        for sc in self.qscopes.iter().skip(from) {
+            for (b, dsp) in sc {
+                if self.st.held.contains(b) {
+                    hits.push((*b, *dsp));
+                }
+            }
+        }
+        for (b, dsp) in hits {
+            let (name, reg, an) = match self.local(b) {
+                Some(l) => match l.ty {
+                    Ty::QReg(a, _) => (l.name.clone(), true, self.s.t.arenas[a].name.clone()),
+                    Ty::Qubit(a) => (l.name.clone(), false, self.s.t.arenas[a].name.clone()),
+                    _ => continue,
+                },
+                None => continue,
+            };
+            let (what_ja, what_en) = if reg { ("量子レジスタ", "register") } else { ("量子ビット", "qubit") };
+            let how = format!("`@{}.{}({})`", an, if reg { "reset_reg" } else { "reset" }, name);
+            let (how_ja, how_en) = (how.clone(), how);
+            self.err(
+                Diag::warning(
+                    "F2714",
+                    dsp,
+                    format!("{} `{}` は measure も reset もされないまま有効範囲を出ます（そこで自動的に |0> へリセットされ、スロットが返されます）", what_ja, name),
+                    format!("the {} `{}` leaves its scope without measure or reset (it is reset to |0> there automatically and its slot returned)", what_en, name),
+                )
+                .note(at, format!("`{}` はここで有効範囲を出ます", name), format!("`{}` leaves its scope here", name))
+                .hint(
+                    format!("結果が要らないなら、出る前に {} と書くと意図がはっきりし、この警告も消えます。早く return する道でも同じです", how_ja),
+                    format!("when the result is not needed, write {} before leaving: the intent is explicit and the warning goes away; the same holds on early-return paths", how_en),
+                ),
+            );
         }
     }
 
@@ -718,6 +830,30 @@ impl<'s, 'p> Flow<'s, 'p> {
                 );
                 return;
             }
+            // 量子ビット: 複製はできない（複製不可能定理）。測定・リセットのあとは状態が残っていない
+            // a qubit: it cannot be cloned (the no-cloning theorem); after measure / reset no state is left
+            VS::Moved(ms) | VS::MaybeMoved(ms) if self.local(b).map_or(false, |l| matches!(l.ty, Ty::QReg(..))) => {
+                self.err(
+                    Diag::error("F0382", span, format!("移動後の量子レジスタ `{}` を使用しています（measure_reg・reset_reg・受け渡しのあとのレジスタはもう無い）", name), format!("use of the moved register `{}` (a register is gone after measure_reg, reset_reg or a hand-off)", name))
+                        .note(ms, format!("`{}` はここで移動しました（測定・リセットなら状態はここで壊れた）", name), format!("`{}` was moved here (measure_reg / reset_reg destroyed its state here)", name))
+                        .hint(
+                            "量子ビットは複製できません（複製不可能定理: `.clone()` もありません）。測ったビット列（u64）を使うか、新しいレジスタを `alloc_reg(N)` してください",
+                            "qubits cannot be cloned (the no-cloning theorem: there is no `.clone()` either); use the measured bits (u64), or `alloc_reg(N)` a new register",
+                        ),
+                );
+                return;
+            }
+            VS::Moved(ms) | VS::MaybeMoved(ms) if self.local(b).map_or(false, |l| self.s.has_qubit(&l.ty)) => {
+                self.err(
+                    Diag::error("F0382", span, format!("移動後の量子ビット `{}` を使用しています（測定・リセット・受け渡しのあとの量子ビットはもう無い）", name), format!("use of the moved qubit `{}` (a qubit is gone after measure, reset or a hand-off)", name))
+                        .note(ms, format!("`{}` はここで移動しました（測定・リセットなら状態はここで壊れた）", name), format!("`{}` was moved here (measure / reset destroyed its state here)", name))
+                        .hint(
+                            "量子ビットは複製できません（複製不可能定理: `.clone()` もありません）。測った古典ビット（u8）を使うか、新しい量子ビットを `alloc()` してください",
+                            "qubits cannot be cloned (the no-cloning theorem: there is no `.clone()` either); use the measured classical bit (u8), or `alloc()` a new qubit",
+                        ),
+                );
+                return;
+            }
             VS::Moved(ms) | VS::MaybeMoved(ms) => {
                 self.err(
                     Diag::error("F0382", span, format!("移動後の値 `{}` を使用しています（Use-After-Move）", name), format!("use of moved value `{}` (use after move)", name))
@@ -737,6 +873,7 @@ impl<'s, 'p> Flow<'s, 'p> {
                 self.check_access(&p, Acc::Move, span);
             }
             self.st.vars.insert(b, VS::Moved(span));
+            self.st.held.remove(&b);
             self.r.moved_locals.insert(b);
         }
     }
@@ -941,8 +1078,10 @@ impl<'s, 'p> Flow<'s, 'p> {
             // 到達しないコードでも子は見る（エラー検出のため状態は捨てる） / unreachable: still visit for errors
             self.st.live = true;
             self.st.vars.clear();
-            let saved = std::mem::replace(&mut self.st, State { live: true, vars: HashMap::new(), proven: HashSet::new() });
+            let saved = std::mem::replace(&mut self.st, State::fresh());
+            self.dead_depth += 1;
             self.expr_inner(e, u);
+            self.dead_depth -= 1;
             self.st = saved;
             self.st.live = false;
             return;
@@ -1002,7 +1141,25 @@ impl<'s, 'p> Flow<'s, 'p> {
             }
             ExprKind::Assign { op, lhs, rhs } => {
                 self.expr(rhs, Use::Move);
+                // 量子ビットを持っているローカルへの代入: 前の量子ビットはここでリセットされる（F2714） / assigning to a local that
+                // holds qubits: the previous ones are reset here (F2714)
+                let qlocal = match (&lhs.kind, self.s.res.get(&lhs.id)) {
+                    (ExprKind::Path(_), Some(Res::Local(b))) if matches!(self.local(*b).map(|l| &l.ty), Some(Ty::Qubit(_) | Ty::QReg(..))) => Some(*b),
+                    _ => None,
+                };
+                if let Some(b) = qlocal {
+                    if self.st.live && self.dead_depth == 0 && self.st.held.contains(&b) {
+                        let name = self.local(b).map(|l| l.name.clone()).unwrap_or_default();
+                        self.err(
+                            Diag::warning("F2714", lhs.span, format!("`{}` がまだ持っている量子ビットは、この代入で measure も reset もされずに置き換わります（自動的に |0> へリセットされます）", name), format!("the qubits `{}` still holds are replaced by this assignment without measure or reset (they are reset to |0> automatically)", name))
+                                .hint("代入の前に measure で測るか、reset で手放してください", "measure them or give them up with reset before the assignment"),
+                        );
+                    }
+                }
                 self.assign_target(lhs, op.is_some());
+                if let Some(b) = qlocal {
+                    self.st.held.insert(b);
+                }
             }
             ExprKind::If { cond, then, els } => {
                 self.expr(cond, Use::Read);
@@ -1022,12 +1179,16 @@ impl<'s, 'p> Flow<'s, 'p> {
             ExprKind::IfLet { pat, scrut, then, els } => {
                 let binds_by_ref = self.scrutinee(scrut, std::slice::from_ref(pat));
                 let base = self.st.clone();
+                self.qscopes.push(Vec::new());
                 self.enter_arm(pat, scrut, binds_by_ref);
                 let pushed = self.push_arm_borrow(pat, scrut, binds_by_ref);
                 self.block(then, u);
                 if pushed {
                     self.active.pop();
                 }
+                let top = self.qscopes.len() - 1;
+                self.q_exit(top, Span::new(then.span.hi.saturating_sub(1), then.span.hi));
+                self.qscopes.pop();
                 let after_then = std::mem::replace(&mut self.st, base);
                 if let Some(el) = els {
                     self.expr(el, u);
@@ -1041,12 +1202,16 @@ impl<'s, 'p> Flow<'s, 'p> {
                 let mut out = State::dead();
                 for arm in arms {
                     self.st = base.clone();
+                    self.qscopes.push(Vec::new());
                     self.enter_arm(&arm.pat, scrut, binds_by_ref);
                     let pushed = self.push_arm_borrow(&arm.pat, scrut, binds_by_ref);
                     self.expr(&arm.body, u);
                     if pushed {
                         self.active.pop();
                     }
+                    let top = self.qscopes.len() - 1;
+                    self.q_exit(top, Span::new(arm.body.span.hi.saturating_sub(1), arm.body.span.hi));
+                    self.qscopes.pop();
                     out = out.join(&self.st);
                 }
                 if arms.is_empty() {
@@ -1062,7 +1227,7 @@ impl<'s, 'p> Flow<'s, 'p> {
                     self.st = head.clone();
                     self.expr(cond, Use::Read);
                     let after_cond = self.st.clone();
-                    self.loops.push(LoopCtx { breaks: Vec::new(), conts: Vec::new() });
+                    self.loops.push(LoopCtx { breaks: Vec::new(), conts: Vec::new(), qdepth: self.qscopes.len() });
                     self.block(body, Use::Read);
                     let ctx = self.loops.pop().unwrap();
                     let mut end = self.st.clone();
@@ -1087,7 +1252,7 @@ impl<'s, 'p> Flow<'s, 'p> {
                 let mut exit = State::dead();
                 for _ in 0..4 {
                     self.st = head.clone();
-                    self.loops.push(LoopCtx { breaks: Vec::new(), conts: Vec::new() });
+                    self.loops.push(LoopCtx { breaks: Vec::new(), conts: Vec::new(), qdepth: self.qscopes.len() });
                     self.block(body, Use::Read);
                     let ctx = self.loops.pop().unwrap();
                     let mut end = self.st.clone();
@@ -1134,7 +1299,7 @@ impl<'s, 'p> Flow<'s, 'p> {
                         }
                     }
                     let after_head = self.st.clone();
-                    self.loops.push(LoopCtx { breaks: Vec::new(), conts: Vec::new() });
+                    self.loops.push(LoopCtx { breaks: Vec::new(), conts: Vec::new(), qdepth: self.qscopes.len() });
                     self.block(body, Use::Read);
                     let ctx = self.loops.pop().unwrap();
                     let mut end = self.st.clone();
@@ -1155,6 +1320,10 @@ impl<'s, 'p> Flow<'s, 'p> {
                 self.st = exit;
             }
             ExprKind::Break => {
+                // ループの中で宣言した量子ビットは、ここでループの外へ出る / qubits declared inside the loop leave it here
+                if let Some(d) = self.loops.last().map(|l| l.qdepth) {
+                    self.q_exit(d, e.span);
+                }
                 let s = self.st.clone();
                 if let Some(l) = self.loops.last_mut() {
                     l.breaks.push(s);
@@ -1162,6 +1331,9 @@ impl<'s, 'p> Flow<'s, 'p> {
                 self.st = State::dead();
             }
             ExprKind::Continue => {
+                if let Some(d) = self.loops.last().map(|l| l.qdepth) {
+                    self.q_exit(d, e.span);
+                }
                 let s = self.st.clone();
                 if let Some(l) = self.loops.last_mut() {
                     l.conts.push(s);
@@ -1172,6 +1344,9 @@ impl<'s, 'p> Flow<'s, 'p> {
                 if let Some(v) = v {
                     self.expr(v, Use::Move);
                 }
+                // 早い return: 開いている有効範囲（引数を含む）の量子ビットはここで手放される / an early return: the qubits of
+                // every open scope (parameters included) are given up here
+                self.q_exit(0, e.span);
                 self.st = State::dead();
             }
             ExprKind::Block(b) | ExprKind::VolatileBypass(b) => self.block(b, u),
@@ -1303,7 +1478,14 @@ impl<'s, 'p> Flow<'s, 'p> {
         }
     }
 
-    fn enter_arm(&mut self, pat: &Pattern, scrut: &Expr, _by_ref: bool) {
+    fn enter_arm(&mut self, pat: &Pattern, scrut: &Expr, by_ref: bool) {
+        // 値で束縛した量子ビット（`if let Some(q) = slot.take()`）はこのアームの有効範囲のもの / a qubit bound by value
+        // (`if let Some(q) = slot.take()`) belongs to the scope of this arm
+        if !by_ref {
+            if let Pattern::Some(Some((_, b, _)), sp) | Pattern::Ok(Some((_, b, _)), sp) | Pattern::Bind(_, b, sp) = pat {
+                self.q_decl(*b, *sp, true);
+            }
+        }
         match pat {
             Pattern::Ok(Some((_, b, _)), _) | Pattern::Err(Some((_, b, _)), _) => {
                 self.st.vars.insert(*b, VS::Init);
@@ -1576,6 +1758,11 @@ impl<'s, 'p> Flow<'s, 'p> {
                     if let Some(l) = self.local(*b) {
                         let ok = match &l.ty {
                             Ty::Ref(m, _) => *m,
+                            // 量子ビットのハンドル: ゲートが書き換えるのは装置の状態で、ハンドルの値は変わらない（bind_mmio の
+                            // ハンドルと同じ）。`&mut` は排他の印（同じ量子ビットの 2 回目は F0499）
+                            // a qubit handle: a gate changes the device state, not the handle value (as with bind_mmio
+                            // handles); `&mut` marks exclusivity (the same qubit twice is F0499)
+                            Ty::Qubit(_) | Ty::QReg(..) if p.proj.is_empty() => true,
                             _ => l.mutable,
                         };
                         if !ok {
@@ -1596,6 +1783,54 @@ impl<'s, 'p> Flow<'s, 'p> {
         }
         self.check_access(&p, if mutable { Acc::MutBorrow } else { Acc::SharedBorrow }, inner.span);
         Some((p, mutable))
+    }
+
+    /// 同じ呼び出しの引数どうしの衝突（F0499 / F0505 / F0502）。関数の呼び出しと量子ゲート（`@q.cx(&mut a, &mut b)`）で共通
+    /// conflicts between the arguments of one call (F0499 / F0505 / F0502), shared by function calls and quantum gates
+    /// (`@q.cx(&mut a, &mut b)`)
+    fn check_arg_conflicts(&mut self, accs: &[(Place, Acc, Span)], qpu_gate: bool) {
+        for i in 0..accs.len() {
+            for j in 0..i {
+                let (pa, aa, sa) = &accs[j];
+                let (pb, ab, sb) = &accs[i];
+                if !overlaps(pa, pb) {
+                    continue;
+                }
+                let both_mut = *aa == Acc::MutBorrow && *ab == Acc::MutBorrow;
+                let one_mut = *aa == Acc::MutBorrow || *ab == Acc::MutBorrow;
+                let moved = *aa == Acc::Move || *ab == Acc::Move;
+                let any_borrow = matches!(aa, Acc::MutBorrow | Acc::SharedBorrow) || matches!(ab, Acc::MutBorrow | Acc::SharedBorrow);
+                let name = self.root_name(pb);
+                let arena = matches!(pb.root, PRoot::Arena(_));
+                if both_mut {
+                    let mut d = Diag::error(
+                        "F0499",
+                        *sb,
+                        format!("同じ呼び出しで `{}` を `&mut` で 2 回借用しています", name),
+                        format!("`{}` is mutably borrowed twice in the same call", name),
+                    )
+                    .note(*sa, "1 回目の可変借用", "first mutable borrow");
+                    if qpu_gate {
+                        d = d.hint(
+                            "2 量子ビットのゲートの 2 つの量子ビットが同じかもしれません。自分自身との制御ゲートは量子ビットの複製に当たり、複製不可能定理に反します。別々の量子ビットを渡してください",
+                            "the two qubits of a two-qubit gate may be the same one; a controlled gate on itself amounts to cloning a qubit, which the no-cloning theorem forbids. Pass two different qubits",
+                        );
+                    } else if arena {
+                        d = d.hint(
+                            "2 つの Id が同じスロットを指すかもしれません。片方の値を先にローカルへ写すか、呼び出しを分けてください",
+                            "the two Ids may denote the same slot; copy one side into a local first, or split the call",
+                        );
+                    } else {
+                        d = d.hint("呼び出しを分けるか、別々のフィールドを渡してください", "split the call, or pass separate fields");
+                    }
+                    self.err(d);
+                } else if moved && any_borrow {
+                    self.err(Diag::error("F0505", *sb, format!("借用中の `{}` を同じ呼び出しで移動しています", name), format!("`{}` is moved while borrowed in the same call", name)).note(*sa, "借用はここ", "borrowed here").hint("`.clone()` するか呼び出しを分けてください", "`.clone()` it or split the call"));
+                } else if one_mut {
+                    self.err(Diag::error("F0502", *sb, format!("`{}` を可変借用している呼び出しの中で、同時に読んでいます", name), format!("`{}` is read while mutably borrowed in the same call", name)).note(*sa, "可変借用はここ", "mutably borrowed here").hint("読む値を呼び出しの前に一時変数へ写してください", "copy the value into a temporary before the call"));
+                }
+            }
+        }
     }
 
     fn call(&mut self, e: &Expr, args: &[Expr]) {
@@ -1660,43 +1895,7 @@ impl<'s, 'p> Flow<'s, 'p> {
                 }
             }
         }
-        for i in 0..accs.len() {
-            for j in 0..i {
-                let (pa, aa, sa) = &accs[j];
-                let (pb, ab, sb) = &accs[i];
-                if !overlaps(pa, pb) {
-                    continue;
-                }
-                let both_mut = *aa == Acc::MutBorrow && *ab == Acc::MutBorrow;
-                let one_mut = *aa == Acc::MutBorrow || *ab == Acc::MutBorrow;
-                let moved = *aa == Acc::Move || *ab == Acc::Move;
-                let any_borrow = matches!(aa, Acc::MutBorrow | Acc::SharedBorrow) || matches!(ab, Acc::MutBorrow | Acc::SharedBorrow);
-                let name = self.root_name(pb);
-                let arena = matches!(pb.root, PRoot::Arena(_));
-                if both_mut {
-                    let mut d = Diag::error(
-                        "F0499",
-                        *sb,
-                        format!("同じ呼び出しで `{}` を `&mut` で 2 回借用しています", name),
-                        format!("`{}` is mutably borrowed twice in the same call", name),
-                    )
-                    .note(*sa, "1 回目の可変借用", "first mutable borrow");
-                    if arena {
-                        d = d.hint(
-                            "2 つの Id が同じスロットを指すかもしれません。片方の値を先にローカルへ写すか、呼び出しを分けてください",
-                            "the two Ids may denote the same slot; copy one side into a local first, or split the call",
-                        );
-                    } else {
-                        d = d.hint("呼び出しを分けるか、別々のフィールドを渡してください", "split the call, or pass separate fields");
-                    }
-                    self.err(d);
-                } else if moved && any_borrow {
-                    self.err(Diag::error("F0505", *sb, format!("借用中の `{}` を同じ呼び出しで移動しています", name), format!("`{}` is moved while borrowed in the same call", name)).note(*sa, "借用はここ", "borrowed here").hint("`.clone()` するか呼び出しを分けてください", "`.clone()` it or split the call"));
-                } else if one_mut {
-                    self.err(Diag::error("F0502", *sb, format!("`{}` を可変借用している呼び出しの中で、同時に読んでいます", name), format!("`{}` is read while mutably borrowed in the same call", name)).note(*sa, "可変借用はここ", "mutably borrowed here").hint("読む値を呼び出しの前に一時変数へ写してください", "copy the value into a temporary before the call"));
-                }
-            }
-        }
+        self.check_arg_conflicts(&accs, false);
         if let Some(CallKind::User(f)) = kind {
             self.check_call_effects(f, e.span, &arena_refs);
             // 解放の効果を持つ関数を呼ぶと、そのアリーナの生存証明は消える / calling a freeing function kills proofs
@@ -1790,6 +1989,110 @@ impl<'s, 'p> Flow<'s, 'p> {
                 self.check_access(&p, Acc::Write, e.span);
             }
             Some(MethodKind::GpuReclaim(_)) | Some(MethodKind::GpuReclaimWait(_)) => {
+                for x in args {
+                    self.expr(x, Use::Read);
+                }
+            }
+            // qpu_arena の確保: 引数なし（alloc_reg は定数を読むだけ） / qpu_arena allocation: no arguments (alloc_reg only reads a
+            // constant)
+            Some(MethodKind::QpuAlloc(a)) | Some(MethodKind::QpuAllocReg(a, _)) => {
+                for x in args {
+                    self.expr(x, Use::Read);
+                }
+                let p = Place { root: PRoot::Arena(a), proj: Vec::new() };
+                self.check_access(&p, Acc::Write, e.span);
+            }
+            // 量子ゲート: 量子ビットは呼び出しの間だけ `&mut` で借りる。同じ量子ビットを 2 回借りると F0499（自分自身との制御
+            // ゲート = 複製）。角度は読むだけ
+            // a quantum gate: qubits are borrowed `&mut` for the call only; borrowing the same qubit twice is F0499 (a
+            // controlled gate on itself = cloning). The angle is only read
+            Some(MethodKind::QpuGate(a, op)) => {
+                let nq = crate::sema::qpu_gate(op).map_or(0, |g| g.1 as usize);
+                let mut accs: Vec<(Place, Acc, Span)> = Vec::new();
+                for (i, x) in args.iter().enumerate() {
+                    if i >= nq {
+                        self.expr(x, Use::Read);
+                        continue;
+                    }
+                    match &x.kind {
+                        ExprKind::Ref { mutable, inner } => {
+                            if let Some((p, m)) = self.borrow_arg(inner, *mutable) {
+                                accs.push((p, if m { Acc::MutBorrow } else { Acc::SharedBorrow }, x.span));
+                            }
+                        }
+                        // `&mut Qubit<..>` の引数をそのまま渡す（再借用） / a `&mut Qubit<..>` parameter passed on (reborrow)
+                        ExprKind::Path(_) => {
+                            if let Some(Res::Local(b)) = self.s.res.get(&x.id) {
+                                let p = Place { root: PRoot::Local(*b), proj: Vec::new() };
+                                self.check_access(&p, Acc::MutBorrow, x.span);
+                                accs.push((p, Acc::MutBorrow, x.span));
+                            } else {
+                                self.expr(x, Use::Read);
+                            }
+                        }
+                        _ => self.expr(x, Use::Read),
+                    }
+                }
+                self.check_arg_conflicts(&accs, true);
+                let p = Place { root: PRoot::Arena(a), proj: Vec::new() };
+                self.check_access(&p, Acc::Write, e.span);
+            }
+            // レジスタへのゲート: レジスタは呼び出しの間だけ `&mut` で借りる。添字は読むだけで、範囲が分かれば検査を省き、
+            // 定数で範囲外なら F0608
+            // a gate on a register: the register is borrowed `&mut` for the call only; indices are only read, their range
+            // check is elided when the range is known, and a constant out of range is F0608
+            Some(MethodKind::QpuGateAt(a, op, n)) => {
+                let nq = crate::sema::qpu_gate(op).map_or(0, |g| g.1 as usize);
+                let mut accs: Vec<(Place, Acc, Span)> = Vec::new();
+                for (i, x) in args.iter().enumerate() {
+                    if i == 0 {
+                        match &x.kind {
+                            ExprKind::Ref { mutable, inner } => {
+                                if let Some((p, m)) = self.borrow_arg(inner, *mutable) {
+                                    accs.push((p, if m { Acc::MutBorrow } else { Acc::SharedBorrow }, x.span));
+                                }
+                            }
+                            // `&mut QReg<..>` の引数をそのまま渡す（再借用） / a `&mut QReg<..>` parameter passed on (reborrow)
+                            ExprKind::Path(_) => {
+                                if let Some(Res::Local(b)) = self.s.res.get(&x.id) {
+                                    let p = Place { root: PRoot::Local(*b), proj: Vec::new() };
+                                    self.check_access(&p, Acc::MutBorrow, x.span);
+                                    accs.push((p, Acc::MutBorrow, x.span));
+                                } else {
+                                    self.expr(x, Use::Read);
+                                }
+                            }
+                            _ => self.expr(x, Use::Read),
+                        }
+                        continue;
+                    }
+                    self.expr(x, Use::Read);
+                    if i <= nq {
+                        self.bounds(x.id, x, n as u64);
+                    }
+                }
+                self.check_arg_conflicts(&accs, true);
+                let p = Place { root: PRoot::Arena(a), proj: Vec::new() };
+                self.check_access(&p, Acc::Write, e.span);
+            }
+            // 測定・リセット: 量子ビット（レジスタ）は移動して消える（以後の使用は F0382: 複製不可能定理） / measure / reset:
+            // the qubit (register) is moved away (later use is F0382: the no-cloning theorem)
+            Some(MethodKind::QpuMeasure(a)) | Some(MethodKind::QpuReset(a)) | Some(MethodKind::QpuMeasureReg(a, _)) | Some(MethodKind::QpuResetReg(a, _)) => {
+                for x in args {
+                    self.expr(x, Use::Move);
+                }
+                let p = Place { root: PRoot::Arena(a), proj: Vec::new() };
+                self.check_access(&p, Acc::Write, e.span);
+                self.st.proven.retain(|(x, _)| *x != a);
+            }
+            Some(MethodKind::QpuDispatch(a)) => {
+                for x in args {
+                    self.expr(x, Use::Read);
+                }
+                let p = Place { root: PRoot::Arena(a), proj: Vec::new() };
+                self.check_access(&p, Acc::Write, e.span);
+            }
+            Some(MethodKind::QpuReclaim(_)) | Some(MethodKind::QpuReclaimWait(_)) => {
                 for x in args {
                     self.expr(x, Use::Read);
                 }

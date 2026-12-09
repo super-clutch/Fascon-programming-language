@@ -24,6 +24,7 @@ mod reframe;
 mod resolve;
 #[allow(dead_code)]
 mod sema;
+mod secret;
 mod span;
 mod strict;
 mod target;
@@ -89,6 +90,9 @@ struct Opts {
     /// `--target rtos | generic-os`（`--profile` でも可）: OS のプロファイル / the OS profile (`--profile` works too)
     profile: target::Profile,
     topology: Option<target::Topology>,
+    /// `--target i686 | armv7 | armv7m | armv6m | riscv32`: 32 ビット（ILP32）の CPU（ポインタは 32 ビット）
+    /// a 32-bit (ILP32) CPU (32-bit pointers)
+    cpu32: Option<target::Cpu32>,
     /// `--board board.toml`: 宣言的なボード定義 / a declarative board definition
     board: Option<String>,
     /// 読んだボード定義 / the parsed board definition
@@ -136,6 +140,7 @@ fn parse_opts(args: &[String]) -> Opts {
         target: driver::target_default(),
         profile: driver::profile_default(),
         topology: None,
+        cpu32: driver::cpu32_default(),
         board: None,
         board_def: None,
         reframing: None,
@@ -199,9 +204,14 @@ fn parse_opts(args: &[String]) -> Opts {
                         if let Some(p) = p {
                             o.profile = p;
                         }
+                        // 32 ビットの CPU: ポインタは 32 ビット / a 32-bit CPU: 32-bit pointers
+                        if let Some(c) = target::cpu32_of_spec(&v) {
+                            o.cpu32 = Some(c);
+                            o.ptr_bits = 32;
+                        }
                     }
                     None => {
-                        eprintln!("--target: x86_64 | aarch64 | portable | rtos | generic-os | hpc | generic-os+aarch64 ({})", v);
+                        eprintln!("--target: x86_64 | aarch64 | portable | i686 | armv7 | armv7m | armv6m | riscv32 | rtos | generic-os | hpc | generic-os+aarch64 | rtos+armv7m ({})", v);
                         exit(2);
                     }
                 }
@@ -224,6 +234,14 @@ fn parse_opts(args: &[String]) -> Opts {
             "--gpu" => {
                 let v = val();
                 universal::GPU_OFF.store(matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no" | "stub"), std::sync::atomic::Ordering::Relaxed);
+            }
+            // `--qpu=off`: qpu_arena をスタブで動かす（シミュレータも QPU も使わず fascon_plat_qpu_* を呼ばない。F2713 の警告）
+            // `--qpu=off`: run qpu_arena on a stub (neither the simulator nor a QPU; no fascon_plat_qpu_* call; the F2713 warning)
+            "--qpu=off" => universal::QPU_OFF.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--qpu=on" => universal::QPU_OFF.store(false, std::sync::atomic::Ordering::Relaxed),
+            "--qpu" => {
+                let v = val();
+                universal::QPU_OFF.store(matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no" | "stub"), std::sync::atomic::Ordering::Relaxed);
             }
             "--reframing" => {
                 let v = val();
@@ -366,9 +384,17 @@ fn help(lang: Lang) {
                            変わる。環境変数 FASCON_FAST_MATH=1 でも同じ。既定: 書いた順のループでビット一致）
   --gpu=off                gpu_arena の dispatch を CPU のスタブで同期に実行する（fascon_plat_gpu_* を呼ばない。F2707 の警告。
                            FASCON_GPU=off でも同じ）
+  --qpu=off                qpu_arena をスタブで動かす（状態ベクトルのシミュレータも QPU も使わず fascon_plat_qpu_* を呼ばない。
+                           ゲートは何もせず、測定はいつも 0。F2713 の警告。FASCON_QPU=off でも同じ）。fascon run の実行時:
+                           FASCON_QPU_SEED = 測定の乱数の種、FASCON_QPU_LIB = 計算を任せる共有ライブラリ（.so / .dylib / .dll）
   --cpu <native|baseline>  fascon run: この PC の CPU 向けに C をコンパイルする（-march=native / -mcpu=native、既定: native）
   --target <x86_64|aarch64|portable>
                            I/O ポート（port_io）の形: x86_64 = in / out 命令、aarch64 = コンパイラが MMIO へ写す（既定: portable = 両方を #if で）
+  --target <i686|armv7|armv7m|armv6m|riscv32>
+                           32 ビット（ILP32）の CPU: usize / isize / ポインタは 4 バイト、Id は 32 ビット（添字 ≤ 20 ビット・世代
+                           ≥ 12 ビット: 容量は 2^20 まで = F2105）、表は 32 ビットの番地空間へ（F2106）。生成 C は移植可能な C の
+                           まま。fascon run: i686 は cc -m32、armv7 は clang + qemu-arm。rtos と組み合わせられる（rtos+armv7m）。
+                           64 ビットのターゲットの生成 C は 1 バイトも変わらない。`// fascon-target: i686` でも
   --target <rtos|generic-os|hpc>
                            OS のプロファイル。hpc: 64 ビット Id・2 MiB 境界のアリーナ・コアの物理コアへのピン留めと NUMA ローカルな
                            固定・計算コアの検査（F3901〜F3903）。ファイルの先頭の `// fascon-target: hpc` でも
@@ -429,10 +455,20 @@ Common options:
                            the association order; FASCON_FAST_MATH=1 does the same; default: loops in written order, bit for bit)
   --gpu=off                run gpu_arena dispatches synchronously on the CPU stub (no fascon_plat_gpu_* call; the F2707
                            warning; FASCON_GPU=off does the same)
+  --qpu=off                run qpu_arena on a stub (neither the state-vector simulator nor a QPU, no fascon_plat_qpu_* call;
+                           gates do nothing and measurements always give 0; the F2713 warning; FASCON_QPU=off does the same).
+                           At run time of fascon run: FASCON_QPU_SEED = the seed of measurements, FASCON_QPU_LIB = a shared
+                           library (.so / .dylib / .dll) that takes over the work
   --cpu <native|baseline>  fascon run: compile the C for this PC's CPU (-march=native / -mcpu=native, default: native)
   --target <x86_64|aarch64|portable>
                            the form of I/O ports (port_io): x86_64 = in / out instructions, aarch64 = remapped to MMIO by the
                            compiler (default: portable = both, selected by #if)
+  --target <i686|armv7|armv7m|armv6m|riscv32>
+                           a 32-bit (ILP32) CPU: usize / isize / pointers are 4 bytes, an Id is 32 bits (index <= 20 bits,
+                           generation >= 12 bits: capacities up to 2^20 = F2105), tables fit the 32-bit address space (F2106). The
+                           C stays portable C. fascon run: i686 uses cc -m32, armv7 uses clang + qemu-arm. Combines with rtos
+                           (rtos+armv7m). The generated C of 64-bit targets does not change by a single byte; `// fascon-target:
+                           i686` works too
   --target <rtos|generic-os|hpc>
                            the OS profile. hpc: 64-bit Ids, 2 MiB-aligned arenas, cores pinned to physical cores with NUMA-local
                            binding, compute-core checks (F3901-F3903); `// fascon-target: hpc` at the top of the file works too
@@ -652,6 +688,10 @@ fn driver_opts(o: &Opts, gen_c: bool) -> driver::Opts {
     d.profile = o.profile;
     d.emit_strict = o.emit_strict;
     d.topology = o.topology;
+    d.cpu32 = o.cpu32;
+    if o.cpu32.is_some() {
+        d.ptr_bits = 32;
+    }
     d
 }
 
@@ -853,6 +893,10 @@ fn main() {
     if std::env::var("FASCON_GPU").map_or(false, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no" | "stub")) {
         universal::GPU_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    // FASCON_QPU=off は --qpu=off と同じ / FASCON_QPU=off equals --qpu=off
+    if std::env::var("FASCON_QPU").map_or(false, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no" | "stub")) {
+        universal::QPU_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if std::env::var("FASCON_FAST_MATH").map_or(false, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")) {
         universal::FAST_MATH.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -870,7 +914,15 @@ fn main() {
         // a proof of the maximum stack use for rtos
         "stack" => {
             let path = need_file(&o, &cmd);
-            let text = read_source(&path, lang);
+            let mut text = read_source(&path, lang);
+            // main のないモジュール（lib/crypto/ml_kem.fsc など）: 空の main を足して C を作り、使われない関数も GCC に
+            // 残させて（-fkeep-static-functions）、すべての関数を入口として測る
+            // a module without main (lib/crypto/ml_kem.fsc ...): add an empty main to make the C, keep unused functions in
+            // GCC (-fkeep-static-functions) and measure every function as an entry point
+            let library = !text.lines().any(|l| l.trim_start().starts_with("fn main("));
+            if library {
+                text.push_str("\nfn main() {}\n");
+            }
             let num = |k: &str, d: u64| -> u64 { rest.iter().position(|a| a == k).and_then(|i| rest.get(i + 1)).and_then(|v| v.replace('_', "").parse().ok()).unwrap_or(d) };
             let mut o2 = o.clone();
             if o2.profile == target::Profile::Classic && driver::target_directive(&text).map_or(true, |(_, p)| p.is_none()) {
@@ -881,9 +933,41 @@ fn main() {
             let rep = cm.report.as_ref();
             let cbs = rep.map(|r| r.callback_fns.clone()).unwrap_or_default();
             let irqs = rep.map(|r| r.irq_fns.clone()).unwrap_or_default();
-            let cc = o.cc.clone().unwrap_or_else(|| "gcc".into());
-            let extra = vec!["-DFASCON2_HOSTED_MMIO".to_string()];
-            match stack::analyse(&c_file, &cc, &extra, &cbs, &irqs, num("--ext-budget", 512), num("--limit", 16384), lang) {
+            // 32 ビットの CPU: その CPU の 32 ビットの ABI の GCC（-fcallgraph-info は GCC だけ）でフレームを測る
+            // a 32-bit CPU: frames are measured with a GCC for that CPU's 32-bit ABI (-fcallgraph-info is GCC-only)
+            let (cc, mut extra, abi) = match cm.cpu32 {
+                Some(c) => {
+                    let (names, flags) = c.stack_cc();
+                    let cc = o.cc.clone().or_else(|| qemu::find_tool(names).map(|p| p.to_string_lossy().to_string())).unwrap_or_else(|| {
+                        eprintln!(
+                            "fascon stack: {}",
+                            lang.pick(
+                                &format!("--target {} のスタックを測るには {} のどれか（GCC: -fcallgraph-info を使う）が要ります。--cc で指定もできます", c.name(), names.join(" / ")),
+                                &format!("measuring the stack for --target {} needs one of {} (GCC: -fcallgraph-info is used); --cc picks one too", c.name(), names.join(" / "))
+                            )
+                        );
+                        exit(2);
+                    });
+                    let abi = format!(
+                        "{} ({}: {} {})",
+                        lang.pick("32 ビット ILP32・ポインタ 4 バイト", "32-bit ILP32, 4-byte pointers"),
+                        c.name(),
+                        std::path::Path::new(&cc).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| cc.clone()),
+                        flags.join(" ")
+                    );
+                    (cc, flags.iter().map(|f| f.to_string()).collect::<Vec<_>>(), abi)
+                }
+                None => {
+                    let cc = o.cc.clone().unwrap_or_else(|| "gcc".into());
+                    let abi = if cm.ptr_bits == 32 { lang.pick("32 ビットのポインタ（--ptr-bits 32。フレームはこの C コンパイラの ABI）", "32-bit pointers (--ptr-bits 32; frames follow this C compiler's ABI)").to_string() } else { lang.pick("64 ビット（LP64 / LLP64: ポインタ 8 バイト）", "64-bit (LP64 / LLP64: 8-byte pointers)").to_string() };
+                    (cc, Vec::new(), abi)
+                }
+            };
+            extra.push("-DFASCON2_HOSTED_MMIO".to_string());
+            if library {
+                extra.push("-fkeep-static-functions".to_string());
+            }
+            match stack::analyse_roots(&c_file, &cc, &extra, &cbs, &irqs, num("--ext-budget", 512), num("--limit", 16384), &abi, lang, library) {
                 Ok(r) => {
                     print!("{}", r.text);
                     let _ = r.worst;
@@ -1106,7 +1190,28 @@ fn main() {
                 if kern.is_file() && cm.c.as_deref().map_or(false, |c| c.contains("#define FASCON2_GPU 1")) {
                     extra.push(kern);
                 }
-                let exe = match qemu::build_host(&c_file, &dir, &name, lang, o.native, &extra) {
+                // QPU の回路: ソースの隣の `<名前>.qpu.c`（FASCON_QPU_CIRCUIT(番号) で登録）を一緒にビルドする（--qpu=off でも:
+                // スタブの上で走り、回路のファイルの extern "C" の関数も使える）
+                // QPU circuits: `<name>.qpu.c` next to the source (registered with FASCON_QPU_CIRCUIT(id)) is built along (with
+                // --qpu=off too: they run on the stub, and the extern "C" functions of the circuit file stay available)
+                let circ = std::path::Path::new(&path).with_extension("qpu.c");
+                if circ.is_file() && cm.c.as_deref().map_or(false, |c| c.contains("#define FASCON2_QPU 1")) {
+                    extra.push(circ);
+                }
+                // 32 ビットの CPU（--target i686 / armv7）: その CPU の C コンパイラ（cc -m32 / ARM のクロス）で作り、必要なら
+                // qemu-arm の上で動かす / a 32-bit CPU (--target i686 / armv7): built with that CPU's C compiler (cc -m32 /
+                // an ARM cross compiler) and run under qemu-arm when needed
+                let cpu32 = match cm.cpu32 {
+                    Some(c) => match qemu::host_cpu32(c, lang, o.cc.as_deref()) {
+                        Ok(x) => Some(x),
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            exit(3);
+                        }
+                    },
+                    None => None,
+                };
+                let (exe, runner) = match qemu::build_host_as(&c_file, &dir, &name, lang, o.native, &extra, cpu32) {
                     Ok(e) => e,
                     Err(e) => {
                         eprintln!("{}", e);
@@ -1115,7 +1220,10 @@ fn main() {
                 };
                 let ppm = dir.join(format!("{}.ppm", name));
                 let _ = std::fs::remove_file(&ppm);
-                let st = std::process::Command::new(&exe).env("FASCON_SCREENSHOT", &ppm).status();
+                let st = match runner.split_first() {
+                    Some((r, rest)) => std::process::Command::new(r).args(rest).arg(&exe).env("FASCON_SCREENSHOT", &ppm).status(),
+                    None => std::process::Command::new(&exe).env("FASCON_SCREENSHOT", &ppm).status(),
+                };
                 let code = st.map(|s| s.code().unwrap_or(1)).unwrap_or(1);
                 if ppm.is_file() {
                     let png_path = o.screenshot.clone().map(PathBuf::from).unwrap_or_else(|| dir.join(format!("{}.png", name)));
@@ -1127,6 +1235,18 @@ fn main() {
                     }
                 }
                 exit(code);
+            }
+            // fascon qemu は AArch64 / x86_64 の像を起動する。32 ビットの CPU は fascon run（i686 / armv7）か BSP で
+            // fascon qemu boots AArch64 / x86_64 images; 32-bit CPUs go through fascon run (i686 / armv7) or a BSP
+            if let Some(c) = cm.cpu32 {
+                eprintln!(
+                    "{}",
+                    lang.pick(
+                        &format!("fascon qemu は AArch64 / x86_64 の像を起動します。--target {} は fascon run（i686 / armv7）か、fascon build の C をボードの BSP（bsp/portable-stub が雛形）と一緒にビルドしてください", c.name()),
+                        &format!("fascon qemu boots AArch64 / x86_64 images; for --target {} use fascon run (i686 / armv7) or build the C from fascon build with your board's BSP (bsp/portable-stub is the template)", c.name())
+                    )
+                );
+                exit(2);
             }
             // 起動のしかた: 既定は AArch64 に ELF を -kernel で（BIOS なし）。--target を付けると Fascon の仮想 BIOS（-bios）
             // how to boot: by default the ELF goes to AArch64 with -kernel (no BIOS); with --target, the Fascon virtual BIOS (-bios)

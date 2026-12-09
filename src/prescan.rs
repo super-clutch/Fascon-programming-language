@@ -92,7 +92,7 @@ pub fn prescan(toks: &[Token]) -> SymTab {
                 }
             }
             // 文脈依存キーワードの項目 / items introduced by contextual keywords
-            Tok::Ident(w) if w == "task_arena" || w == "gc_arena" || w == "gpu_arena" || w == "irq" || w == "dma_arena" || w == "dma" || w == "syscall" || w == "trap" || w == "user_mem" || w == "chan" => {
+            Tok::Ident(w) if w == "task_arena" || w == "gc_arena" || w == "gpu_arena" || w == "qpu_arena" || w == "irq" || w == "dma_arena" || w == "dma" || w == "syscall" || w == "trap" || w == "user_mem" || w == "chan" => {
                 let kind = if w == "irq" || w == "syscall" || w == "trap" { SymKind::Fn } else { SymKind::Arena };
                 let ok = match w.as_str() {
                     "irq" | "syscall" => matches!(toks.get(i + 2).map(|x| &x.tok), Some(Tok::Ident(a)) if a == "at"),
@@ -100,6 +100,7 @@ pub fn prescan(toks: &[Token]) -> SymTab {
                     "user_mem" => matches!(toks.get(i + 2).map(|x| &x.tok), Some(Tok::For)),
                     "chan" => matches!(toks.get(i + 2).map(|x| &x.tok), Some(Tok::Colon)),
                     "dma" => matches!(toks.get(i + 2).map(|x| &x.tok), Some(Tok::Colon)),
+                    "qpu_arena" => matches!(toks.get(i + 2).map(|x| &x.tok), Some(Tok::Colon)),
                     _ => true,
                 };
                 if ok {

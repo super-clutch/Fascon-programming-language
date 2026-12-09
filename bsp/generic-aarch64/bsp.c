@@ -354,3 +354,28 @@ void bsp_main(void) {
     fascon2_main();
     fascon_plat_exit(0);
 }
+
+#if defined(FASCON2_CRYPTO)
+/* ───── 暗号論的な乱数（random_bytes の入口）: FEAT_RNG の RNDR（ID_AA64ISAR0_EL1.RNDR を確かめる）。無い CPU
+ * （QEMU の cortex-a72 など）では -1 → EIO / cryptographic random bytes (behind random_bytes): RNDR of FEAT_RNG (checking
+ * ID_AA64ISAR0_EL1.RNDR); on CPUs without it (QEMU's cortex-a72 and the like) -1 → EIO ───── */
+int fascon_plat_csprng_fill(uint8_t *buf, size_t len) {
+    uint64_t isar0;
+    __asm__ __volatile__("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
+    if (((isar0 >> 60) & 0xFu) == 0u) return -1;
+    while (len > 0u) {
+        uint64_t v = 0u, ok = 0u;
+        for (int t = 0; t < 32 && !ok; t++) {
+            __asm__ __volatile__("mrs %0, s3_3_c2_c4_0\n\tcset %1, ne" : "=r"(v), "=r"(ok) : : "cc");
+        }
+        if (!ok) return -1;
+        const size_t n = len < 8u ? len : 8u;
+        for (size_t i = 0; i < n; i++) buf[i] = (uint8_t)(v >> (8u * i));
+        buf += n;
+        len -= n;
+        v = 0u;
+        __asm__ __volatile__("" : "+r"(v));
+    }
+    return 0;
+}
+#endif /* FASCON2_CRYPTO */

@@ -58,6 +58,19 @@ extern "C" {
 #endif
 #endif
 
+/* 32 ビットのターゲットでは、64 ビットのアトミック（RCU のエポック・チャネルの番号・atomic u64）は CPU に命令がなければ
+ * libatomic の入口を通る（ベアメタルでは下の FASCON2_FREESTANDING の弱い定義）。それは設計どおりなので、clang の
+ * 「大きなアトミックは遅い」という注意（-Watomic-alignment、-Werror で止まる）を 32 ビットのときだけ黙らせる
+ * on 32-bit targets, 64-bit atomics (the RCU epoch, channel sequence numbers, atomic u64) go through the libatomic entry
+ * points when the CPU has no instruction for them (on bare metal the weak definitions under FASCON2_FREESTANDING below).
+ * That is by design, so clang's "large atomic operations are slow" note (-Watomic-alignment, fatal under -Werror) is
+ * silenced on 32-bit targets only */
+#if defined(__clang__) && defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 4
+#if __has_warning("-Watomic-alignment")
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+#endif
+
 /* Id の型（下の「32 ビット Id と世代タグ付きアリーナ」の節を参照）。--target generic-os が生成した C は
  * FASCON2_ID64 を定義して 64 ビット [上位 32 = 世代 | 下位 32 = 添字] にする（0ULL = None）。プラットフォーム層の
  * 関数もこの型で Id を受け渡すので、BSP は生成 C と同じ定義でコンパイルする（fascon qemu / run が -D を揃える）
@@ -74,7 +87,13 @@ typedef uint32_t f20_id_t; /* AArch64 の W レジスタ 1 本 / one AArch64 W r
 #ifndef FASCON_RT_H
 #define FASCON_COMPILER_BARRIER() __asm__ __volatile__("" ::: "memory")
 #if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__SSE2__)
 #define FASCON_HW_FENCE() __asm__ __volatile__("mfence" ::: "memory")
+#else
+/* SSE2 のない i686（MFENCE がない）: スタックの先頭へのロック付きの加算は、どの IA-32 の CPU でも完全なバリア
+ * i686 without SSE2 (no MFENCE): a locked add to the top of the stack is a full barrier on every IA-32 CPU */
+#define FASCON_HW_FENCE() __asm__ __volatile__("lock; addl $0, 0(%%esp)" ::: "memory", "cc")
+#endif
 #define FASCON_IO_WMB() __asm__ __volatile__("" ::: "memory")
 #define FASCON_IO_RMB() __asm__ __volatile__("" ::: "memory")
 #define FASCON_CPU_RELAX() __asm__ __volatile__("pause" ::: "memory")
@@ -443,6 +462,345 @@ static inline FASCON_MAYBE_UNUSED void f20_gpu_wait(uint64_t fence) {
 }
 #endif
 
+/* ───── qpu_arena: 量子ビットの確保・コマンドの列（自動のバッチ化）・測定・回路のバッチ実行（FASCON2_QPU のときだけ）
+ *       qpu_arena: qubit allocation, the command queue (automatic batching), measurement and batch circuit runs (only
+ *       under FASCON2_QPU)
+ *
+ *   生成 C が呼ぶのはプラットフォーム層の次の 6 つだけ（量子 SDK・アセンブリは BSP の中に閉じ込める）
+ *   the generated C calls only these six platform hooks (quantum SDKs and assembly stay inside the BSP):
+ *     fascon_plat_qpu_alloc(qpu_id, count)                     装置の連続した count 本の量子ビットを |0> で割り当て、先頭の番号を
+ *                                                               返す。空きが無ければ FASCON_QPU_NONE / assign count contiguous
+ *                                                               device qubits in |0> and return the first number;
+ *                                                               FASCON_QPU_NONE when there is no room
+ *     fascon_plat_qpu_flush_batch(qpu_id, cmds, len, out_meas) コマンドを順に実行する。MEASURE の結果（0 / 1）は同じ位置の
+ *                                                               out_meas[k] へ。RESET はその量子ビットを |0> へ戻して装置へ
+ *                                                               返す / run the commands in order; the result (0 / 1) of a
+ *                                                               MEASURE goes to out_meas[k] at the same position, and RESET
+ *                                                               puts the qubit back to |0> and gives it back to the device
+ *     fascon_plat_qpu_reset_range(qpu_id, base, count)          [base, base + count) を |0> へ戻して装置へ返す（列は先に送って
+ *                                                               ある） / put [base, base + count) back to |0> and give it back
+ *                                                               (the queue has been sent first)
+ *     fascon_plat_qpu_dispatch(qpu_id, circuit_id, shots, &fence)  FASCON_QPU_CIRCUIT(番号) の回路を shots 回走らせる仕事を
+ *                                                               出す。0 = 成功 / queue `shots` runs of the circuit registered
+ *                                                               with FASCON_QPU_CIRCUIT(id); 0 = success
+ *     fascon_plat_qpu_poll(fence)                              終わっていれば 0 以外（待たない） / nonzero when done (no waiting)
+ *     fascon_plat_qpu_wait(fence)                              終わるまで待つ / wait until done
+ *   ゲートはすぐには装置へ出ず、qpu_arena ごとのコマンドの列（F20QpuQueue、FASCON2_QPU_QUEUE 個。flush で先頭に戻る輪）に
+ *   積まれる。列は measure・measure_reg・reclaim_wait のとき、列が満杯のとき、レジスタのリセットの前（順序を保つため）に
+ *   fascon_plat_qpu_flush_batch で 1 回にまとめて送る（装置との往復を減らし、if による古典の分岐はそのまま書ける）。1 本の
+ *   量子ビットのリセットと測定のあとの返却は RESET として列に積み、次の送信で一緒に送る
+ *   gates do not reach the device at once: they go into a command queue per qpu_arena (F20QpuQueue, FASCON2_QPU_QUEUE
+ *   entries; a ring that restarts at each flush), which is sent in one fascon_plat_qpu_flush_batch call at measure,
+ *   measure_reg and reclaim_wait, when it is full, and before a register reset (to keep the order). This cuts the round
+ *   trips to the device while classical if-branches stay plain code. The reset of one qubit and the return after a
+ *   measurement are queued as RESET and go with the next batch
+ *   PC の実行層（bsp/host）は最大 16 量子ビットの状態ベクトルのシミュレータ（2^16 個の複素数、約 1 MiB、最初の alloc で
+ *   確保）で真似る。乱数は環境変数 FASCON_QPU_SEED（10 進か 0x の 16 進）で固定できる。環境変数 FASCON_QPU_LIB に共有
+ *   ライブラリ（.so / .dylib / .dll）を指すと、上の 6 つと同じ名前の関数をそこから読み込み、処理をそちらへ任せる（大きな
+ *   シミュレータ・GPU・クラウドの装置）。--qpu=off（FASCON2_QPU_OFF）と、QPU の層を持たないベアメタル（FASCON2_QPU_STUB）は
+ *   スタブ: 上の 6 つを呼ばず、ゲートは何もせず、測定はいつも 0、dispatch は登録した回路を呼んだコアでその場で走らせる
+ *   The PC layer (bsp/host) emulates it with a state-vector simulator of at most 16 qubits (2^16 complex amplitudes,
+ *   about 1 MiB, allocated at the first alloc); its randomness can be fixed with FASCON_QPU_SEED (decimal or 0x hex).
+ *   When the environment variable FASCON_QPU_LIB names a shared library (.so / .dylib / .dll), the functions with the
+ *   six names above are loaded from it and the work goes there (a larger simulator, a GPU, a cloud device). With
+ *   --qpu=off (FASCON2_QPU_OFF) and on bare metal without a QPU layer (FASCON2_QPU_STUB) a stub runs: none of the six
+ *   hooks is called, gates do nothing, measurements always give 0, and dispatch runs the registered circuit in place on
+ *   the calling core */
+#if defined(FASCON2_QPU)
+#define FASCON_PANIC_QPU 0x0015u      /* 古い量子ビット・回路を出せない / a stale qubit, or a circuit run that cannot be queued */
+#define FASCON_PANIC_QPU_SELF 0x0014u /* レジスタの 2 量子ビットのゲートで制御 = 標的（gpu_arena の失敗と同じ番号） / a two-qubit
+                                       * gate of a register with control = target (the same number as gpu_arena failures) */
+#define FASCON_QPU_NONE 0xFFFFFFFFu   /* 装置の量子ビットに空きが無い / no free device qubit */
+/* ゲートの番号（Fascon のメソッド名と同じ。src/sema.rs の QPU_GATES） / gate numbers (named as the Fascon methods;
+ * QPU_GATES in src/sema.rs) */
+#define FASCON_QPU_H 1u     /* アダマール / Hadamard */
+#define FASCON_QPU_X 2u     /* パウリ X / Pauli X */
+#define FASCON_QPU_Y 3u     /* パウリ Y / Pauli Y */
+#define FASCON_QPU_Z 4u     /* パウリ Z / Pauli Z */
+#define FASCON_QPU_S 5u     /* 位相 S = diag(1, i) / phase S */
+#define FASCON_QPU_SDG 6u   /* S の逆 / S dagger */
+#define FASCON_QPU_T 7u     /* T = diag(1, e^(iπ/4)) */
+#define FASCON_QPU_TDG 8u   /* T の逆 / T dagger */
+#define FASCON_QPU_RX 9u    /* X 軸の回転（param = 角度） / rotation about X (param = angle) */
+#define FASCON_QPU_RY 10u   /* Y 軸の回転 / rotation about Y */
+#define FASCON_QPU_RZ 11u   /* Z 軸の回転 diag(e^(-iθ/2), e^(iθ/2)) / rotation about Z */
+#define FASCON_QPU_P 12u    /* 位相 diag(1, e^(iθ)) / phase diag(1, e^(iθ)) */
+#define FASCON_QPU_CX 32u   /* 制御 NOT（q0 = 制御、q1 = 標的） / controlled NOT (q0 = control, q1 = target) */
+#define FASCON_QPU_CY 33u   /* 制御 Y / controlled Y */
+#define FASCON_QPU_CZ 34u   /* 制御 Z / controlled Z */
+#define FASCON_QPU_SWAP 35u /* 入れ替え / swap */
+#define FASCON_QPU_CP 36u   /* 制御位相 diag(1, 1, 1, e^(iθ)) / controlled phase */
+#define FASCON_QPU_CRZ 37u  /* 制御 RZ / controlled RZ */
+/* コマンド: op の上の 8 ビットが種類、下の 8 ビットがゲートの番号。量子ビットは装置の番号（16 ビット） / a command: the upper
+ * 8 bits of op are the kind, the lower 8 bits the gate number; qubits are device numbers (16 bits) */
+#define FASCON_QPU_OP_GATE1 0x0100u   /* 1 量子ビットのゲート（q0、param） / a one-qubit gate (q0, param) */
+#define FASCON_QPU_OP_GATE2 0x0200u   /* 2 量子ビットのゲート（q0 = 制御、q1 = 標的。SWAP は対称） / a two-qubit gate (q0 = control,
+                                       * q1 = target; SWAP is symmetric) */
+#define FASCON_QPU_OP_MEASURE 0x0300u /* 計算基底で q0 を測る（状態はその結果へ崩れる） / measure q0 in the computational basis
+                                       * (the state collapses) */
+#define FASCON_QPU_OP_RESET 0x0400u   /* q0 を |0> へ戻して装置へ返す（もつれていれば測ってから戻す） / put q0 back to |0> and give
+                                       * it back to the device (measured first if entangled) */
+#define FASCON_QPU_OP_KIND(op) ((uint32_t)(op) & 0xFF00u)
+#define FASCON_QPU_OP_GATE(op) ((uint32_t)(op) & 0x00FFu)
+typedef struct {
+    uint16_t op;  /* FASCON_QPU_OP_* | ゲートの番号 / FASCON_QPU_OP_* | gate number */
+    uint16_t q0;  /* 装置の量子ビット（2 量子ビットのゲートの制御） / a device qubit (the control of a two-qubit gate) */
+    uint16_t q1;  /* 2 量子ビットのゲートの標的（ほかは 0） / the target of a two-qubit gate (0 otherwise) */
+    double param; /* 角度（使わないゲートは 0.0） / the angle (0.0 for gates without one) */
+} f20_qpu_cmd_t;
+#ifndef FASCON2_QPU_QUEUE
+#define FASCON2_QPU_QUEUE 256u /* コマンドの列の長さ（measure_reg の 64 本が 1 回に入るよう 64 以上） / the queue length (at least 64,
+                                * so the 64 qubits of a measure_reg fit in one batch) */
+#endif
+_Static_assert(FASCON2_QPU_QUEUE >= 64u, "FASCON2_QPU_QUEUE must hold the 64 commands of one measure_reg");
+#ifndef FASCON2_QPU_CIRCUITS_MAX
+#define FASCON2_QPU_CIRCUITS_MAX 64u
+#endif
+#if !defined(FASCON2_QPU_OFF) && !defined(FASCON2_HOSTED_MMIO) && !defined(FASCON2_BOARD_QPU)
+#define FASCON2_QPU_STUB 1 /* ベアメタルで、ボードが QPU の層を持たない / bare metal, and the board has no QPU layer */
+#endif
+/* 回路のバッチ実行の 1 ショット: 回路の C の関数はこれを受け取り、fascon_qpu_job_* でゲートと測定を行う（コマンドの配列を
+ * fascon_qpu_job_batch でまとめて走らせてもよい）。結果は回路のファイルが自分の変数に持ち（extern "C" の関数で Fascon へ
+ * 渡せる）、ワーカーが終えた数を release で書くので、reclaim が true を返したあとの CPU から見える
+ * one shot of a batch circuit run: the C function of a circuit receives it and applies gates and measurements through
+ * fascon_qpu_job_* (or runs an array of commands at once with fascon_qpu_job_batch). Results stay in variables of the
+ * circuit file (an extern "C" function can hand them to Fascon); the worker publishes its progress with release, so
+ * they are visible to the CPU once reclaim gives true */
+typedef struct FasconQpuJob {
+    uint32_t qpu_id;     /* qpu_arena の番号（ARENA_<名前>_QPU_ID） / the qpu_arena number (ARENA_<name>_QPU_ID) */
+    uint32_t circuit_id; /* 回路の番号 / the circuit number */
+    uint32_t shots;      /* ショット数 / the number of shots */
+    uint32_t shot;       /* このショットの番号（0 から） / the number of this shot (from 0) */
+    void *reg;           /* プラットフォーム層のレジスタ（スタブでは NULL） / the register of the platform layer (NULL on the stub) */
+} FasconQpuJob;
+typedef void (*fascon_qpu_circuit_fn)(FasconQpuJob *job);
+void fascon_qpu_circuit_register(uint32_t circuit_id, fascon_qpu_circuit_fn fn);
+fascon_qpu_circuit_fn fascon_qpu_circuit_lookup(uint32_t circuit_id);
+/* 回路の定義と登録（main の前に登録される）。`<名前>.qpu.c` に書くと `fascon run` が一緒にビルドする。1 ショットごとに
+ * 呼ばれ、レジスタはショットごとに |0..0> から始まる（量子ビットは 0〜15 の番号で指す）
+ * defining and registering a circuit (registered before main); written in `<name>.qpu.c`, `fascon run` builds it along.
+ * It is called once per shot, and the register starts from |0..0> on every shot (qubits are numbered 0 to 15)
+ *   FASCON_QPU_CIRCUIT(1) { fascon_qpu_job_gate1(job, FASCON_QPU_H, 0, 0.0); ... fascon_qpu_job_measure(job, 0); } */
+#define FASCON_QPU_CIRCUIT(id)                                                                                         \
+    static void fsc_qpu_circuit_##id(FasconQpuJob *job);                                                                \
+    __attribute__((constructor)) static void fsc_qpu_circuit_reg_##id(void) { fascon_qpu_circuit_register((uint32_t)(id), fsc_qpu_circuit_##id); } \
+    static void fsc_qpu_circuit_##id(FasconQpuJob *job)
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+/* スタブのコマンドの列: 何も積まない / the stub command queue: nothing is kept */
+typedef struct {
+    uint32_t len;
+} F20QpuQueue;
+/* スタブのレジスタ: ゲートは何もせず、測定はいつも 0 / the stub register: gates do nothing, measurements always give 0 */
+static inline FASCON_MAYBE_UNUSED void fascon_qpu_job_gate1(FasconQpuJob *job, uint32_t gate_op, uint32_t q, double param) {
+    (void)job;
+    (void)gate_op;
+    (void)q;
+    (void)param;
+}
+static inline FASCON_MAYBE_UNUSED void fascon_qpu_job_gate2(FasconQpuJob *job, uint32_t gate_op, uint32_t q0, uint32_t q1, double param) {
+    (void)job;
+    (void)gate_op;
+    (void)q0;
+    (void)q1;
+    (void)param;
+}
+static inline FASCON_MAYBE_UNUSED uint8_t fascon_qpu_job_measure(FasconQpuJob *job, uint32_t q) {
+    (void)job;
+    (void)q;
+    return 0u;
+}
+static inline FASCON_MAYBE_UNUSED void fascon_qpu_job_batch(FasconQpuJob *job, const f20_qpu_cmd_t *cmds, uint32_t len, uint8_t *out_meas) {
+    (void)job;
+    for (uint32_t k = 0u; k < len; k++) {
+        if (FASCON_QPU_OP_KIND(cmds[k].op) == FASCON_QPU_OP_MEASURE) out_meas[k] = 0u;
+    }
+}
+#else
+/* コマンドの列（qpu_arena ごとに 1 つ）。releases は列の中の RESET の数（その量子ビットは送ったあとで空く）
+ * the command queue (one per qpu_arena); releases counts the RESETs in it (those qubits are free once it is sent) */
+typedef struct {
+    uint32_t len;
+    uint32_t releases;
+    f20_qpu_cmd_t cmd[FASCON2_QPU_QUEUE];
+    uint8_t meas[FASCON2_QPU_QUEUE];
+} F20QpuQueue;
+uint32_t fascon_plat_qpu_alloc(uint32_t qpu_id, uint32_t count);
+void fascon_plat_qpu_flush_batch(uint32_t qpu_id, const f20_qpu_cmd_t *cmds, uint32_t len, uint8_t *out_meas);
+void fascon_plat_qpu_reset_range(uint32_t qpu_id, uint32_t base_idx, uint32_t count);
+int fascon_plat_qpu_dispatch(uint32_t qpu_id, uint32_t circuit_id, uint32_t shots, uint64_t *out_fence);
+int fascon_plat_qpu_poll(uint64_t fence);
+void fascon_plat_qpu_wait(uint64_t fence);
+/* 回路の中で使うレジスタの操作（プラットフォーム層が持つ。生成 C は呼ばない） / register operations used inside circuits
+ * (provided by the platform layer; the generated C never calls them) */
+void fascon_qpu_job_gate1(FasconQpuJob *job, uint32_t gate_op, uint32_t q, double param);
+void fascon_qpu_job_gate2(FasconQpuJob *job, uint32_t gate_op, uint32_t q0, uint32_t q1, double param);
+uint8_t fascon_qpu_job_measure(FasconQpuJob *job, uint32_t q);
+void fascon_qpu_job_batch(FasconQpuJob *job, const f20_qpu_cmd_t *cmds, uint32_t len, uint8_t *out_meas);
+#endif
+/* 列を装置へ送る（空なら何もしない） / send the queue to the device (nothing when it is empty) */
+static inline FASCON_MAYBE_UNUSED void f20_qpu_flush(uint32_t qpu_id, F20QpuQueue *q) {
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+    (void)qpu_id;
+    q->len = 0u;
+#else
+    if (q->len != 0u) {
+        fascon_plat_qpu_flush_batch(qpu_id, q->cmd, q->len, q->meas);
+        q->len = 0u;
+        q->releases = 0u;
+    }
+#endif
+}
+#if !defined(FASCON2_QPU_OFF) && !defined(FASCON2_QPU_STUB)
+/* コマンドを 1 つ積む（満杯ならまず送る）。積んだ位置を返す / put one command in the queue (sending it first when full);
+ * returns its position */
+static inline FASCON_MAYBE_UNUSED uint32_t f20_qpu_push(uint32_t qpu_id, F20QpuQueue *q, uint32_t op, uint32_t q0, uint32_t q1, double param) {
+    if (q->len >= FASCON2_QPU_QUEUE) f20_qpu_flush(qpu_id, q);
+    const uint32_t k = q->len++;
+    q->cmd[k].op = (uint16_t)op;
+    q->cmd[k].q0 = (uint16_t)q0;
+    q->cmd[k].q1 = (uint16_t)q1;
+    q->cmd[k].param = param;
+    q->meas[k] = 0u;
+    return k;
+}
+#endif
+/* count 本を確保して装置の先頭の番号を返す（無ければ FASCON_QPU_NONE）。列の RESET で返す量子ビットは送ったあとで空くので、
+ * 足りなければ列を送ってからもう一度頼む。コマンドは 16 ビットで量子ビットを指すので、65536 を超える番号は使わない
+ * allocate count qubits and return the first device number (FASCON_QPU_NONE when there is no room). Qubits given back
+ * by queued RESETs are free only once the queue is sent, so on a shortage the queue is sent and the request repeated.
+ * Commands name qubits with 16 bits, so numbers past 65536 are not used */
+static inline FASCON_MAYBE_UNUSED uint32_t f20_qpu_alloc(uint32_t qpu_id, F20QpuQueue *q, uint32_t count, uint32_t slot) {
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+    (void)qpu_id;
+    (void)q;
+    (void)count;
+    return slot; /* スタブ: スロットの番号をそのまま装置の番号に / the stub: the slot number doubles as the device number */
+#else
+    (void)slot;
+    uint32_t dev = fascon_plat_qpu_alloc(qpu_id, count);
+    if (dev == FASCON_QPU_NONE && q->releases != 0u) {
+        f20_qpu_flush(qpu_id, q);
+        dev = fascon_plat_qpu_alloc(qpu_id, count);
+    }
+    if (dev != FASCON_QPU_NONE && (uint64_t)dev + count > 65536u) {
+        f20_qpu_flush(qpu_id, q);
+        fascon_plat_qpu_reset_range(qpu_id, dev, count);
+        return FASCON_QPU_NONE;
+    }
+    return dev;
+#endif
+}
+/* ゲート: 列に積むだけ / gates: only queued */
+static inline FASCON_MAYBE_UNUSED void f20_qpu_gate1(uint32_t qpu_id, F20QpuQueue *q, uint32_t op, uint32_t q0, double param) {
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+    (void)qpu_id;
+    (void)q;
+    (void)op;
+    (void)q0;
+    (void)param;
+#else
+    (void)f20_qpu_push(qpu_id, q, FASCON_QPU_OP_GATE1 | op, q0, 0u, param);
+#endif
+}
+static inline FASCON_MAYBE_UNUSED void f20_qpu_gate2(uint32_t qpu_id, F20QpuQueue *q, uint32_t op, uint32_t q0, uint32_t q1, double param) {
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+    (void)qpu_id;
+    (void)q;
+    (void)op;
+    (void)q0;
+    (void)q1;
+    (void)param;
+#else
+    (void)f20_qpu_push(qpu_id, q, FASCON_QPU_OP_GATE2 | op, q0, q1, param);
+#endif
+}
+/* 1 本の測定: MEASURE を積んで列を送り、結果を読む。量子ビットの返却（RESET）は次の送信で / measuring one qubit: queue a
+ * MEASURE, send the queue and read the result; the qubit goes back (RESET) with the next batch */
+static inline FASCON_MAYBE_UNUSED uint8_t f20_qpu_measure(uint32_t qpu_id, F20QpuQueue *q, uint32_t q0) {
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+    (void)qpu_id;
+    (void)q;
+    (void)q0;
+    return 0u;
+#else
+    const uint32_t k = f20_qpu_push(qpu_id, q, FASCON_QPU_OP_MEASURE, q0, 0u, 0.0);
+    f20_qpu_flush(qpu_id, q);
+    const uint8_t m = (uint8_t)(q->meas[k] != 0u);
+    (void)f20_qpu_push(qpu_id, q, FASCON_QPU_OP_RESET, q0, 0u, 0.0);
+    q->releases++;
+    return m;
+#endif
+}
+/* レジスタの測定（count は 64 本まで）: count 個の MEASURE を 1 回の送信に入れ、量子ビット i の結果をビット i に。そのあと
+ * レジスタを返す（列はもう空なので順序は保たれる） / measuring a register (count is at most 64): count MEASUREs go into one
+ * batch, and the result of qubit i lands in bit i; then the register is given back (the queue is empty, so the order holds) */
+static inline FASCON_MAYBE_UNUSED uint64_t f20_qpu_measure_reg(uint32_t qpu_id, F20QpuQueue *q, uint32_t base, uint32_t count) {
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+    (void)qpu_id;
+    (void)q;
+    (void)base;
+    (void)count;
+    return 0u;
+#else
+    if (q->len + count > FASCON2_QPU_QUEUE) f20_qpu_flush(qpu_id, q);
+    const uint32_t k0 = q->len;
+    for (uint32_t i = 0u; i < count; i++) (void)f20_qpu_push(qpu_id, q, FASCON_QPU_OP_MEASURE, base + i, 0u, 0.0);
+    f20_qpu_flush(qpu_id, q);
+    uint64_t bits = 0u;
+    for (uint32_t i = 0u; i < count && i < 64u; i++) bits |= (uint64_t)(q->meas[k0 + i] != 0u) << i;
+    fascon_plat_qpu_reset_range(qpu_id, base, count);
+    return bits;
+#endif
+}
+/* リセット（返却）: 1 本なら RESET を積むだけ、レジスタなら列を送ってから reset_range / reset (giving back): one qubit only
+ * queues a RESET; a register sends the queue first, then reset_range */
+static inline FASCON_MAYBE_UNUSED void f20_qpu_reset(uint32_t qpu_id, F20QpuQueue *q, uint32_t base, uint32_t count) {
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+    (void)qpu_id;
+    (void)q;
+    (void)base;
+    (void)count;
+#else
+    if (count == 1u) {
+        (void)f20_qpu_push(qpu_id, q, FASCON_QPU_OP_RESET, base, 0u, 0.0);
+        q->releases++;
+        return;
+    }
+    f20_qpu_flush(qpu_id, q);
+    fascon_plat_qpu_reset_range(qpu_id, base, count);
+#endif
+}
+static inline FASCON_MAYBE_UNUSED uint64_t f20_qpu_dispatch(uint32_t qpu_id, uint32_t circuit, uint32_t shots) {
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+    const fascon_qpu_circuit_fn fn = fascon_qpu_circuit_lookup(circuit);
+    if (fn != NULL) {
+        FasconQpuJob job = { qpu_id, circuit, shots, 0u, NULL };
+        for (job.shot = 0u; job.shot < shots; job.shot++) fn(&job);
+    }
+    return 0u;
+#else
+    uint64_t f = 0u;
+    if (fascon_plat_qpu_dispatch(qpu_id, circuit, shots, &f) != 0) fascon_plat_kernel_panic(FASCON_PANIC_QPU, "qpu_arena: dispatch failed (no QPU, or no circuit with this id)");
+    return f;
+#endif
+}
+static inline FASCON_MAYBE_UNUSED int f20_qpu_poll(uint64_t fence) {
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+    (void)fence;
+    return 1;
+#else
+    return fascon_plat_qpu_poll(fence);
+#endif
+}
+static inline FASCON_MAYBE_UNUSED void f20_qpu_wait(uint64_t fence) {
+#if defined(FASCON2_QPU_OFF) || defined(FASCON2_QPU_STUB)
+    (void)fence;
+#else
+    fascon_plat_qpu_wait(fence);
+#endif
+}
+#endif
+
 /* ───── --target hpc: 計算ノードの形・ピン留め・NUMA の固定（FASCON2_HPC のときだけ） / --target hpc: the compute node's
  *       shape, pinning and NUMA binding (only under FASCON2_HPC)
  *
@@ -719,7 +1077,11 @@ void fascon_smp_core_init(uint32_t core);
  *   value, then advances seq with release order; a receiver claims the cell whose seq equals head + 1, reads the value,
  *   then advances seq by one lap. The value accesses are ordered by the release → acquire of the number. Numbers are
  *   stored as differences from the cell index, so an all-zero .bss is an empty channel. Head, tail and the cells live
- *   on separate 128-byte boundaries (senders and receivers never fight over one cache line). */
+ *   on separate 128-byte boundaries (senders and receivers never fight over one cache line).
+ *   セルの seq は 8 バイト境界に揃える（i386 の ABI は構造体の中の uint64_t を 4 バイトに揃えるので、そのままでは 64 ビットの
+ *   アトミックがキャッシュラインを跨ぎうる。64 ビットのターゲットでは元から 8 バイト境界で、配置は変わらない）
+ *   a cell seq is aligned to 8 bytes (the i386 ABI aligns uint64_t members to 4 bytes, so a 64-bit atomic could otherwise
+ *   straddle a cache line; on 64-bit targets it already sits on an 8-byte boundary and the layout is unchanged). */
 #define F20_DEFINE_CHAN(name, T, CAP)                                                                                   \
     static struct F20_ALIGN128 {                                                                                        \
         F20_ALIGN128 uint64_t tail;                                                                                     \
@@ -727,7 +1089,7 @@ void fascon_smp_core_init(uint32_t core);
         F20_ALIGN128 uint64_t head;                                                                                     \
         uint8_t pad1_[F20_DESTRUCTIVE_SIZE - sizeof(uint64_t)];                                                         \
         F20_ALIGN128 struct {                                                                                           \
-            uint64_t seq;                                                                                               \
+            __attribute__((aligned(8))) uint64_t seq;                                                                   \
             T v;                                                                                                        \
         } cell[CAP];                                                                                                    \
     } chan_##name;                                                                                                      \
@@ -992,9 +1354,118 @@ typedef f20_gen32_t f20_gen_t; /* いちばん広い世代 / the widest generati
  *                   (ARM's BRK is the breakpoint instruction, not a bit scan)
  *   f20_blsr64(m) : 最下位の 1 を消す。x86-64 は BLSR 1 命令、AArch64 は SUB + AND / clear the lowest set bit:
  *                   one BLSR on x86-64, SUB + AND on AArch64 */
+/* ───── 32 ビットのターゲット（ILP32: --target i686 / armv7 / armv7m / armv6m / riscv32）/ 32-bit targets (ILP32) ─────
+ *   F20_MASK32: 汎用レジスタが 32 ビット（i686・ARMv7-A・ARMv7-M・ARMv6-M・RV32）。ビット列の語（64 スロット）を 32 スロットずつ
+ *               uint32_t の半語で扱い（__builtin_ctz・h & (h - 1)）、64 ビットのビット演算をレジスタの組で真似ない。x32・arm64_32
+ *               はポインタだけが 32 ビットでレジスタは 64 ビットなので含めない
+ *   F20_SIMD  : 128 ビット以上の SIMD がある（SSE2・NEON・RVV など）。F20_SWAR = 32 ビットで SIMD なし（Cortex-M0 / M3・RV32I）:
+ *               条件付き一括更新はベクトル拡張ではなく、1 語の中のビット演算だけの分岐なしの形になる
+ *   64 ビットのターゲット（x86-64・AArch64・RV64・MIPS64）では、この節の定義はどれも今までのコードを変えない
+ *   F20_MASK32: 32-bit general registers (i686, ARMv7-A, ARMv7-M, ARMv6-M, RV32). A bit-column word (64 slots) is handled
+ *               as two uint32_t halves of 32 slots (__builtin_ctz, h & (h - 1)); no 64-bit bit operations emulated with
+ *               register pairs. x32 and arm64_32 have 32-bit pointers but 64-bit registers and are not included
+ *   F20_SIMD  : SIMD of 128 bits or more (SSE2, NEON, RVV, ...). F20_SWAR = 32-bit without SIMD (Cortex-M0 / M3, RV32I):
+ *               masked column RMW becomes a branch-free form made of bit operations inside one word instead of the
+ *               vector extension
+ *   on 64-bit targets (x86-64, AArch64, RV64, MIPS64) nothing in this section changes the code there was before
+ *   ポインタの幅はコンパイラの __SIZEOF_POINTER__ で決める（別のアーキテクチャの stdint.h を借りた環境の UINTPTR_MAX に
+ *   引きずられない）/ the pointer width comes from the compiler (__SIZEOF_POINTER__), so the UINTPTR_MAX of a stdint.h
+ *   borrowed from another architecture cannot mislead it */
+#if defined(__SIZEOF_POINTER__)
+#define F20_PTR32 (__SIZEOF_POINTER__ == 4)
+#else
+#define F20_PTR32 (UINTPTR_MAX == 0xFFFFFFFFu)
+#endif
+#if !defined(F20_MASK32)
+#if F20_PTR32 && !defined(__x86_64__) && !defined(__aarch64__) && !defined(__arm64__)
+#define F20_MASK32 1
+#else
+#define F20_MASK32 0
+#endif
+#endif
+#if !defined(F20_SIMD)
+#if defined(__SSE2__) || defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__) || defined(__riscv_vector) || defined(__ALTIVEC__) || defined(__wasm_simd128__) || defined(__mips_msa) || defined(__loongarch_sx)
+#define F20_SIMD 1
+#else
+#define F20_SIMD 0
+#endif
+#endif
+#define F20_SWAR (F20_MASK32 && !F20_SIMD)
+/* 32 ビットの 1 の数と最下位の 1 の位置。専用の命令のない 32 ビットの CPU（Cortex-M0 の ARMv6-M、Zbb のない RV32I）では SWAR:
+ * 1 語の中の 2 / 4 / 8 ビットの区切りを並列に数える（シフト・AND・加算だけ。乗算も表も libgcc の呼び出しも使わない）
+ * popcount and count-trailing-zeros on 32 bits. On 32-bit CPUs without a dedicated instruction (ARMv6-M Cortex-M0, RV32I
+ * without Zbb) this is SWAR: the 2-, 4- and 8-bit fields of one word are counted in parallel with shifts, ANDs and adds
+ * only (no multiply, no table, no libgcc call) */
+#if !defined(F20_HW_POPCNT32)
+#if defined(__POPCNT__) || defined(__riscv_zbb)
+#define F20_HW_POPCNT32 1
+#else
+#define F20_HW_POPCNT32 0
+#endif
+#endif
+#if !defined(F20_HW_CTZ32)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__riscv_zbb) || (defined(__arm__) && defined(__ARM_ARCH) && __ARM_ARCH >= 7)
+#define F20_HW_CTZ32 1 /* BSF / TZCNT・RBIT + CLZ・CTZ */
+#else
+#define F20_HW_CTZ32 0
+#endif
+#endif
+static inline FASCON_MAYBE_UNUSED uint32_t f20_popcount32(uint32_t x) {
+#if F20_HW_POPCNT32
+    return (uint32_t)__builtin_popcount(x);
+#else
+    x = x - ((x >> 1) & 0x55555555u);
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    x = (x + (x >> 4)) & 0x0F0F0F0Fu;
+    x = x + (x >> 8);
+    x = x + (x >> 16);
+    return x & 0x3Fu;
+#endif
+}
+/* h != 0 のとき / for h != 0 (SWAR: the bits below the lowest set bit, counted) */
+static inline FASCON_MAYBE_UNUSED uint32_t f20_ctz32(uint32_t h) {
+#if F20_HW_CTZ32
+    return (uint32_t)__builtin_ctz(h);
+#else
+    return f20_popcount32((h & (0u - h)) - 1u);
+#endif
+}
+/* 上位の 0 の数（h != 0）。SWAR: 最上位の 1 より下をすべて 1 にしてから数える / leading zeros (h != 0); SWAR: smear the top
+ * set bit downwards, then count */
+static inline FASCON_MAYBE_UNUSED uint32_t f20_clz32(uint32_t h) {
+#if F20_HW_CTZ32
+    return (uint32_t)__builtin_clz(h);
+#else
+    h |= h >> 1;
+    h |= h >> 2;
+    h |= h >> 4;
+    h |= h >> 8;
+    h |= h >> 16;
+    return 32u - f20_popcount32(h);
+#endif
+}
+static inline FASCON_MAYBE_UNUSED uint32_t f20_blsr32(uint32_t h) { return h & (h - 1u); }
+#if F20_MASK32
+/* 64 ビットの語を 32 ビットの半語 2 つで / a 64-bit word as two 32-bit halves */
+static inline uint32_t f20_ctz64(uint64_t m) {
+    const uint32_t lo = (uint32_t)m;
+    return lo != 0u ? f20_ctz32(lo) : 32u + f20_ctz32((uint32_t)(m >> 32));
+}
+static inline uint64_t f20_blsr64(uint64_t m) { return m & (m - 1u); } /* SUB + SBB, AND × 2 */
+static inline uint32_t f20_popcount64(uint64_t m) { return f20_popcount32((uint32_t)m) + f20_popcount32((uint32_t)(m >> 32)); }
+static inline FASCON_MAYBE_UNUSED uint32_t f20_clz64_32(uint64_t m) {
+    const uint32_t hi = (uint32_t)(m >> 32);
+    return hi != 0u ? f20_clz32(hi) : 32u + f20_clz32((uint32_t)m);
+}
+#define F20_POPCNT64(x) f20_popcount64(x)
+#define F20_CLZ64(x) f20_clz64_32(x)
+#else
 static inline uint32_t f20_ctz64(uint64_t m) { return (uint32_t)__builtin_ctzll(m); }
 static inline uint64_t f20_blsr64(uint64_t m) { return m & (m - 1u); }
 static inline uint32_t f20_popcount64(uint64_t m) { return (uint32_t)__builtin_popcountll(m); }
+#define F20_POPCNT64(x) __builtin_popcountll(x)
+#define F20_CLZ64(x) __builtin_clzll(x)
+#endif
 /* m の最下位の 1 とそれより下を消す（その次から先の 1 だけ残す） / clear the lowest set bit and everything below it */
 static inline uint64_t f20_above_lowest64(uint64_t m) { return ~(((m & (UINT64_C(0) - m)) << 1) - 1u); }
 
@@ -1367,7 +1838,13 @@ static inline FASCON_MAYBE_UNUSED f20_bid_t f20_bump_validate(const uint64_t *F2
  * code: a count with 32-byte vectors was 7x slower on SSE2). Define F20_VECTOR_BYTES to force one. Written with the
  * GCC / clang vector extension only (no intrinsics headers; plain scalar code on targets without SIMD) */
 #ifndef F20_VECTOR_BYTES
-#if defined(__AVX512F__) && defined(__AVX512VL__)
+#if defined(__i386__)
+/* i686: ベクトルレジスタは 8 本（xmm0〜7。AVX / AVX-512 でも 32 ビットのモードでは 8 本）。広いベクトルと 4 本の累計では
+ * レジスタが足りずスタックへ退避するので、AVX があっても 128 ビット（u32 なら 4 要素）に抑える
+ * i686: eight vector registers (xmm0-7, still eight with AVX / AVX-512 in 32-bit mode). Wide vectors with four
+ * accumulators would spill to the stack, so the width stays 128 bits (four u32 elements) even with AVX */
+#define F20_VECTOR_BYTES 16
+#elif defined(__AVX512F__) && defined(__AVX512VL__)
 #define F20_VECTOR_BYTES 64
 #elif defined(__AVX2__)
 #define F20_VECTOR_BYTES 32
@@ -1376,6 +1853,17 @@ static inline FASCON_MAYBE_UNUSED f20_bid_t f20_bump_validate(const uint64_t *F2
 #endif
 #endif
 #define F20_L64 (F20_VECTOR_BYTES / 8) /* u64 のレーン数 / u64 lanes */
+/* レジスタの少ないターゲット（i686: 汎用 7 本・ベクトル 8 本）: 走査の累計を 4 本から 2 本にしてスタックへの退避を防ぐ
+ * （ほかのターゲットは今までの 4 本のまま）。F20_NARROW_REGS=0 / 1 で固定できる
+ * targets with few registers (i686: 7 general-purpose, 8 vector): scans keep 2 accumulators instead of 4, so nothing
+ * spills to the stack (other targets keep their 4). F20_NARROW_REGS=0 / 1 forces either */
+#if !defined(F20_NARROW_REGS)
+#if defined(__i386__)
+#define F20_NARROW_REGS 1
+#else
+#define F20_NARROW_REGS 0
+#endif
+#endif
 typedef uint64_t f20_u64v __attribute__((vector_size(F20_VECTOR_BYTES)));
 typedef int64_t f20_i64v __attribute__((vector_size(F20_VECTOR_BYTES)));
 /* 列からの読み込み: 列は 128 B 境界から始まり、添字はベクトルの倍数なので、いつも整列した読み込み（-mstrict-align でも可）
@@ -1468,7 +1956,7 @@ typedef int64_t f20_i64v __attribute__((vector_size(F20_VECTOR_BYTES)));
 #endif
 
 /* ビット長（0 なら 1: 上界としては安全側） / bit length (1 for 0, safe as an upper bound) */
-static inline uint32_t f20_bitlen64(uint64_t x) { return 64u - (uint32_t)__builtin_clzll(x | 1u); }
+static inline uint32_t f20_bitlen64(uint64_t x) { return 64u - (uint32_t)F20_CLZ64(x | 1u); }
 
 /* 正確な u64 の総和（上位・下位 32 ビットを別々に 64 ビットで足す。2^32 個までなら回り込まない）。Σ ≥ 2^64 なら
  * F20_FAULT_ARITH（符号なしなので、逐次の検査付き加算と同じ判定）。f20_col_sum_u64 の OR の上界が足りないときだけ呼ぶ
@@ -1500,6 +1988,27 @@ static FASCON_MAYBE_UNUSED __attribute__((noinline, cold)) uint64_t f20_col_sum_
  *   four independent vector adds and ORs. Overflow checks leave the scan: with b = bit length of the OR and q = bit
  *   length of n, b + q ≤ 64 means no partial sum reaches 2^64, so the plain vector sum is exact; only otherwise is the
  *   exact pass run (rare; one predicted branch) */
+#if F20_NARROW_REGS
+/* i686: 2 本の累計と 1 本の OR（ベクトルレジスタ 8 本に収まる） / i686: 2 accumulators and 1 OR (fits 8 vector registers) */
+static inline FASCON_MAYBE_UNUSED uint64_t f20_col_sum_u64(const uint64_t *F20_RESTRICT c, const uint64_t *F20_RESTRICT live, uint32_t n, uint32_t *F20_RESTRICT flt) {
+    f20_u64v s0 = {0}, s1 = {0}, o0 = {0};
+    for (uint32_t base = 0u; base < n; base += 64u) {
+        if (live[base >> 6] == 0u) continue;
+        F20_PF_BLOCK(c + base, 8u);
+        for (const uint64_t *q = c + base, *const e = q + 64; q < e; q += 2u * F20_L64) {
+            f20_u64v a = F20_LDV(f20_u64v, q), b = F20_LDV(f20_u64v, q + F20_L64);
+            F20_KEEP(a);
+            F20_KEEP(b);
+            s0 += a;
+            s1 += b;
+            o0 |= a | b;
+        }
+    }
+    uint64_t sum = F20_HSUM_U64V(s0 + s1);
+    if (FASCON_UNLIKELY(f20_bitlen64(F20_HOR_U64V(o0)) + f20_bitlen64(n) > 64u)) sum = f20_col_sum_u64_exact(c, n, flt);
+    return sum;
+}
+#else
 static inline FASCON_MAYBE_UNUSED uint64_t f20_col_sum_u64(const uint64_t *F20_RESTRICT c, const uint64_t *F20_RESTRICT live, uint32_t n, uint32_t *F20_RESTRICT flt) {
     f20_u64v s0 = {0}, s1 = {0}, s2 = {0}, s3 = {0}, o0 = {0}, o1 = {0};
     for (uint32_t base = 0u; base < n; base += 64u) {
@@ -1524,6 +2033,7 @@ static inline FASCON_MAYBE_UNUSED uint64_t f20_col_sum_u64(const uint64_t *F20_R
     if (FASCON_UNLIKELY(f20_bitlen64(F20_HOR_U64V(o0 | o1)) + f20_bitlen64(n) > 64u)) sum = f20_col_sum_u64_exact(c, n, flt);
     return sum;
 }
+#endif
 
 /* 32 ビットの集計の列の総和（32 ビット以下の値。u8 / u16 も 4 B の列に置く）。u64 のレーンとして読み、下位・上位 32 ビットを
  * マスクとシフトで分けて足す（x86-64: VPAND / VPSRLQ / VPADDQ、AArch64: AND / USHR / ADD）。2^24 スロット × 2^32 未満なので
@@ -1531,6 +2041,23 @@ static inline FASCON_MAYBE_UNUSED uint64_t f20_col_sum_u64(const uint64_t *F20_R
  * sum of a 32-bit aggregate column (values of 32 bits or fewer; u8 / u16 also get 4-byte columns). Read as u64 lanes
  * and split into low / high 32 bits with a mask and a shift; 2^24 slots × values below 2^32 cannot wrap a 64-bit lane
  * (no overflow check needed) */
+#if F20_NARROW_REGS
+static inline FASCON_MAYBE_UNUSED uint64_t f20_col_sum_u32(const uint32_t *F20_RESTRICT c, const uint64_t *F20_RESTRICT live, uint32_t n) {
+    f20_u64v s0 = {0}, s1 = {0};
+    const f20_u64v m32 = F20_SPLAT(f20_u64v, 0xFFFFFFFFu);
+    for (uint32_t base = 0u; base < n; base += 64u) {
+        if (live[base >> 6] == 0u) continue;
+        F20_PF_BLOCK(c + base, 4u);
+        for (const uint32_t *q = c + base, *const e = q + 64; q < e; q += 2u * F20_L64) {
+            f20_u64v a = F20_LDV(f20_u64v, q);
+            F20_KEEP(a);
+            s0 += a & m32;
+            s1 += a >> 32;
+        }
+    }
+    return F20_HSUM_U64V(s0 + s1);
+}
+#else
 static inline FASCON_MAYBE_UNUSED uint64_t f20_col_sum_u32(const uint32_t *F20_RESTRICT c, const uint64_t *F20_RESTRICT live, uint32_t n) {
     f20_u64v s0 = {0}, s1 = {0}, s2 = {0}, s3 = {0};
     const f20_u64v m32 = F20_SPLAT(f20_u64v, 0xFFFFFFFFu);
@@ -1549,19 +2076,30 @@ static inline FASCON_MAYBE_UNUSED uint64_t f20_col_sum_u32(const uint32_t *F20_R
     }
     return F20_HSUM_U64V((s0 + s1) + (s2 + s3));
 }
+#endif
 
 /* ビット列の 1 の数（条件付きの個数の本体: 64 スロットに popcount 1 回。x86-64: POPCNT、AArch64: CNT + ADDV）
  * the number of set bits in a bit column (the body of filtered counts: one popcount per 64 slots) */
+#if F20_MASK32
+/* 32 ビット: 数は 2^24 スロットまでなので 32 ビットで数える（64 ビットの足し算をレジスタの組で真似ない） / 32-bit: at most
+ * 2^24 slots, so the counts are 32-bit (no 64-bit adds emulated with register pairs) */
+static inline FASCON_MAYBE_UNUSED uint64_t f20_col_count_bits(const uint64_t *F20_RESTRICT b, uint32_t nw) {
+    uint32_t c0 = 0u;
+    for (uint32_t w = 0u; w < nw; w++) c0 += f20_popcount64(b[w]);
+    return c0;
+}
+#else
 static inline FASCON_MAYBE_UNUSED uint64_t f20_col_count_bits(const uint64_t *F20_RESTRICT b, uint32_t nw) {
     uint64_t c0 = 0u, c1 = 0u;
     uint32_t w = 0u;
     for (; w + 2u <= nw; w += 2u) {
-        c0 += (uint64_t)__builtin_popcountll(b[w]);
-        c1 += (uint64_t)__builtin_popcountll(b[w + 1u]);
+        c0 += (uint64_t)F20_POPCNT64(b[w]);
+        c1 += (uint64_t)F20_POPCNT64(b[w + 1u]);
     }
-    if (w < nw) c0 += (uint64_t)__builtin_popcountll(b[w]);
+    if (w < nw) c0 += (uint64_t)F20_POPCNT64(b[w]);
     return c0 + c1;
 }
+#endif
 
 /* 鍵の列の最小（最小 / 最大の選択の本体）
  *   段 1: 64 スロットの塊ごとに鍵の最小（ベクトルの符号付き最小、4 本の独立な鎖）。塊の最小が今の最小より小さければ（last = 0:
@@ -1622,7 +2160,7 @@ static inline FASCON_MAYBE_UNUSED uint32_t f20_col_pick_key(const int64_t *F20_R
     uint64_t hit = 0u;
     for (uint32_t j = 0u; j < 64u; j++) hit |= (uint64_t)(key[blk + j] == b) << j;
     *best = b;
-    return blk + (last ? 63u - (uint32_t)__builtin_clzll(hit) : f20_ctz64(hit));
+    return blk + (last ? 63u - (uint32_t)F20_CLZ64(hit) : f20_ctz64(hit));
 }
 
 /* 鍵の列の 64 スロットの語を F20_KEY_NONE で埋める（新しい語を初めて使う alloc で 1 回: 64 回の確保に 1 回）
@@ -1958,6 +2496,17 @@ static inline FASCON_MAYBE_UNUSED uint32_t f20_col_pick64_m(const uint64_t *F20_
             any = 1;
             const uint64_t *q = v + base;
             if (w == ~UINT64_C(0)) {
+#if F20_NARROW_REGS
+                /* i686: 2 本の鎖（64 ビットの値は汎用レジスタ 2 本ずつ） / i686: two chains (each 64-bit value takes two
+                 * general registers) */
+                uint64_t u0 = q[0] ^ y, u1 = q[1] ^ y;
+                for (const uint64_t *const e = q + 64; (q += 2) < e;) {
+                    const uint64_t t0 = q[0] ^ y, t1 = q[1] ^ y;
+                    u0 = t0 < u0 ? t0 : u0;
+                    u1 = t1 < u1 ? t1 : u1;
+                }
+                u0 = u1 < u0 ? u1 : u0;
+#else
                 uint64_t u0 = q[0] ^ y, u1 = q[1] ^ y, u2 = q[2] ^ y, u3 = q[3] ^ y;
                 for (const uint64_t *const e = q + 64; (q += 4) < e;) {
                     const uint64_t t0 = q[0] ^ y, t1 = q[1] ^ y, t2 = q[2] ^ y, t3 = q[3] ^ y;
@@ -1969,6 +2518,7 @@ static inline FASCON_MAYBE_UNUSED uint32_t f20_col_pick64_m(const uint64_t *F20_
                 u0 = u1 < u0 ? u1 : u0;
                 u2 = u3 < u2 ? u3 : u2;
                 u0 = u2 < u0 ? u2 : u0;
+#endif
                 u = u0 < u ? u0 : u;
             } else {
                 for (uint64_t r = w; r != 0u; r = f20_blsr64(r)) {
@@ -1994,7 +2544,7 @@ static inline FASCON_MAYBE_UNUSED uint32_t f20_col_pick64_m(const uint64_t *F20_
         uint64_t hit = 0u;
         for (uint32_t j = 0u; j < 64u; j++) hit |= (uint64_t)(((w >> j) & 1u) & (uint64_t)((int64_t)(v[base + j] ^ x) == b)) << j;
         if (hit != 0u) {
-            found = base + (last ? 63u - (uint32_t)__builtin_clzll(hit) : f20_ctz64(hit));
+            found = base + (last ? 63u - (uint32_t)F20_CLZ64(hit) : f20_ctz64(hit));
             if (!last) break;
         }
     }
@@ -2045,6 +2595,16 @@ static inline FASCON_MAYBE_UNUSED uint32_t f20_col_pick32_m(const uint32_t *F20_
             any = 1;
             const uint32_t *q = v + base;
             if (w == ~UINT64_C(0)) {
+#if F20_NARROW_REGS
+                /* 語が全部 1: i686 は 2 本の鎖 / an all-ones word: two chains on i686 */
+                int64_t b0 = F20_KEY_NONE, b1 = F20_KEY_NONE;
+                for (const uint32_t *const e = q + 64; q < e; q += 2) {
+                    const int64_t t0 = (int64_t)(((((uint64_t)q[0]) ^ sx) - sx) ^ x), t1 = (int64_t)(((((uint64_t)q[1]) ^ sx) - sx) ^ x);
+                    b0 = t0 < b0 ? t0 : b0;
+                    b1 = t1 < b1 ? t1 : b1;
+                }
+                b0 = b1 < b0 ? b1 : b0;
+#else
                 /* 語が全部 1: 4 本の CMOV の鎖 / an all-ones word: four CMOV chains */
                 int64_t b0 = F20_KEY_NONE, b1 = F20_KEY_NONE, b2 = F20_KEY_NONE, b3 = F20_KEY_NONE;
                 for (const uint32_t *const e = q + 64; q < e; q += 4) {
@@ -2058,6 +2618,7 @@ static inline FASCON_MAYBE_UNUSED uint32_t f20_col_pick32_m(const uint32_t *F20_
                 b0 = b1 < b0 ? b1 : b0;
                 b2 = b3 < b2 ? b3 : b2;
                 b0 = b2 < b0 ? b2 : b0;
+#endif
                 bm = b0 < bm ? b0 : bm;
             } else {
                 for (uint64_t r = w; r != 0u; r = f20_blsr64(r)) {
@@ -2080,7 +2641,7 @@ static inline FASCON_MAYBE_UNUSED uint32_t f20_col_pick32_m(const uint32_t *F20_
         uint64_t hit = 0u;
         for (uint32_t j = 0u; j < 64u; j++) hit |= (uint64_t)(((w >> j) & 1u) & (uint64_t)((int64_t)(((((uint64_t)v[base + j]) ^ sx) - sx) ^ x) == b)) << j;
         if (hit != 0u) {
-            found = base + (last ? 63u - (uint32_t)__builtin_clzll(hit) : f20_ctz64(hit));
+            found = base + (last ? 63u - (uint32_t)F20_CLZ64(hit) : f20_ctz64(hit));
             if (!last) break;
         }
     }
@@ -2179,18 +2740,101 @@ typedef int32_t f20_i32v __attribute__((vector_size(F20_VECTOR_BYTES)));
  * nor unsigned compares): unsigned is the carry (v & x) | ((v | x) & ~r), signed is (v ^ r) & (x ^ r) */
 #define F20_RMW_OVF_U(v, x, r) (((v) & (x)) | (((v) | (x)) & ~(r)))
 #define F20_RMW_OVF_S(v, x, r) (((v) ^ (r)) & ((x) ^ (r)))
+/* x86 の 128 ビット（SSE2 の幅）の 64 ビットのレーン（2 本）: 密の道のマスクは、語の 2 ビットで引く表から 1 回の読み込みで
+ * 作る（ブロードキャスト・AND・比較・AND の 4 つのベクトル演算の代わり）。符号なしで x < 2^(BITS-1) のときのあふれは
+ * v & ~r の最上位ビットだけ（足す値の最上位ビットが 0 なら、繰り上がり ⟺ v の最上位ビットが 1 で r の最上位ビットが 0。
+ * 選ばれないレーンは r = v なので 0）。i686 は半語で同じことをする。AVX2・AVX-512・NEON・ほかの 32 ビットのターゲットのコードは変わらない
+ * x86 at 128 bits (the SSE2 width) with 64-bit lanes (2): the mask of the dense path is one load from a table indexed by
+ * 2 bits of the word (instead of 4 vector operations: broadcast, AND, compare, AND). For unsigned lanes with
+ * x < 2^(BITS-1) the overflow is just the top bit of v & ~r (when the top bit of the added value is 0, a carry happens
+ * exactly when the top bit of v is 1 and that of r is 0; unselected lanes have r = v and give 0). i686 uses the same in
+ * its half words. The code for AVX2, AVX-512, NEON and the other 32-bit targets does not change */
+#if (defined(__x86_64__) || defined(__i386__)) && F20_VECTOR_BYTES == 16
+#define F20_RMW_X86_128 1
+#else
+#define F20_RMW_X86_128 0
+#endif
+static const uint64_t f20_rmw_m2[4][2] __attribute__((aligned(16), unused)) = {
+    {0u, 0u}, {~UINT64_C(0), 0u}, {0u, ~UINT64_C(0)}, {~UINT64_C(0), ~UINT64_C(0)}};
+#define F20_RMW_MASKX(MASK, L, w, j, sel)                                                                     \
+    (F20_RMW_X86_128 && (L) == 2 ? (__typeof__(MASK(w, j, sel)))F20_LDV(f20_u64v, f20_rmw_m2[((w) >> (j)) & 3u]) \
+                                 : MASK(w, j, sel))
+
+/* ───── 密 / 疎のハイブリッド（フィルタ付きの RMW） / the dense / sparse hybrid (filtered RMW) ─────
+ *   0 でも全部 1 でもない語は、立っているビットの数で道を分ける:
+ *     3 個以下（popcount < 4） → 疎: ctz で選ばれたスロットを 1 つずつ取り出し、最下位の 1 を消しながら（h & (h - 1)）その
+ *                                 スロットだけを更新する。64 スロットぶんのベクトルの手順（SSE2 の u64 なら 32 回）を回さず、
+ *                                 触る列の行も選ばれたスロットの行だけ。整数の加算のあふれは CPU のフラグ（__builtin_add_overflow
+ *                                 のキャリー / オーバーフロー）をそのまま集め、あふれる語は書いた分を戻して語の先頭の添字を返す
+ *     4 個以上                 → 密: 今までの述語付きのベクトル演算（分岐なし）
+ *   AVX-512（F20_VECTOR_BYTES = 64）では疎の道を使わない（8 レーンの演算 8 回とスカラの 1〜3 回がほぼ同じ速さ）。
+ *   F20_RMW_SPARSE=0 で止められる。「3 個以下」は popcount を使わず、最下位の 1 を 3 回消して 0 かで決める（POPCNT のない基本の
+ *   x86-64 でも libgcc を呼ばない）。浮動小数点の加算（#[fast_math]）は疎の道を使わない（スカラとベクトルの丸めの違いを
+ *   持ち込まない: x87 の i686 など）。代入は浮動小数点もビットの並びのまま写す
+ *   words that are neither 0 nor all ones take a path chosen by their number of set bits:
+ *     at most 3 (popcount < 4) → sparse: ctz takes the selected slots one at a time, clearing the lowest set bit
+ *                                  (h & (h - 1)), and only those slots are updated: no vector steps over all 64 slots (32
+ *                                  of them for u64 on SSE2), and only the column lines of the selected slots are touched.
+ *                                  Integer adds collect the CPU flags directly (the carry / overflow of
+ *                                  __builtin_add_overflow); an overflowing word is undone and its first index returned
+ *     4 or more                 → dense: the predicated vector operation as before (no branch)
+ *   With AVX-512 (F20_VECTOR_BYTES = 64) the sparse path is not used (eight 8-lane operations cost about as much as one
+ *   to three scalar ones). F20_RMW_SPARSE=0 turns it off. "At most 3" is decided without popcount: the lowest set bit is
+ *   cleared three times and the rest compared with 0 (no libgcc call on baseline x86-64 without POPCNT). Float adds
+ *   (#[fast_math]) never take the sparse path (no scalar-versus-vector rounding difference is introduced, e.g. x87 on
+ *   i686); assignments copy float bit patterns as they are
+ *
+ *   32 ビットのターゲット（F20_MASK32）: 64 スロットの語を 32 スロットずつの uint32_t の半語 2 つに分け、半語ごとに 0 / 全部 1 /
+ *   疎 / 密を選ぶ（__builtin_ctz・h & (h - 1)・32 ビットのシフトだけ）。SIMD のない 32 ビット（F20_SWAR）では密の道もベクトル
+ *   拡張ではなく、レーンのマスクを 0 - ((h >> j) & 1) のビット演算で作る分岐なしのスカラの形。あふれる語は両方の半語の書いた
+ *   分を戻して語の先頭の添字を返す（呼び出し側の逐次のループは 64 スロットの語の単位で続くので、64 ビットと同じ結果）。32 ビット
+ *   のターゲットでは非時間的ストアを使わない（nt は無視）
+ *   32-bit targets (F20_MASK32): the 64-slot word is split into two uint32_t halves of 32 slots, each taking the zero /
+ *   all-ones / sparse / dense path (__builtin_ctz, h & (h - 1), 32-bit shifts only). On 32-bit targets without SIMD
+ *   (F20_SWAR) the dense path is not the vector extension either but a branch-free scalar form whose lane masks are the
+ *   bit operation 0 - ((h >> j) & 1). An overflowing word is undone in both halves and its first index returned (the
+ *   caller's sequential loop resumes at 64-slot word granularity, so the result equals the 64-bit one). 32-bit targets use
+ *   no non-temporal stores (nt is ignored) */
+#ifndef F20_RMW_SPARSE
+#if F20_VECTOR_BYTES >= 64
+#define F20_RMW_SPARSE 0
+#else
+#define F20_RMW_SPARSE 1
+#endif
+#endif
+/* 立っているビットが 3 個以下か（popcount < 4） / at most three set bits (popcount < 4) */
+static inline FASCON_MAYBE_UNUSED int f20_rmw_sparse64(uint64_t w) {
+    w &= w - 1u;
+    w &= w - 1u;
+    w &= w - 1u;
+    return w == 0u;
+}
+static inline FASCON_MAYBE_UNUSED int f20_rmw_sparse32(uint32_t h) {
+    h &= h - 1u;
+    h &= h - 1u;
+    h &= h - 1u;
+    return h == 0u;
+}
+/* 加算を 1 つ戻す（剰余の算術なので元に正確に戻る） / undo one add (modular arithmetic restores the original exactly) */
+#define F20_RMW_UNDO1(UT, p, x) (*(p) = (__typeof__(*(p)))((UT)(*(p)) - (UT)(x)))
+
+#if !F20_MASK32
+/* ───── 64 ビットのターゲット / 64-bit targets ───── */
 
 /* 整数の加算: 1 回の走査で足して書き、語の中にあふれるレーンがあれば、書いた値から x を引いて（剰余の算術なので元に正確に
  * 戻る）語の先頭の添字を返す。マスクで外したレーンは x = 0 なのであふれない。全部 1 の語を非時間的ストアで書くときは、先に
- * あふれを確かめてから書く（書いた値を読み戻さない）
+ * あふれを確かめてから書く（書いた値を読み戻さない）。疎の語は選ばれたスロットだけをフラグ付きの加算で
  * integer adds: one pass adds and stores; when a lane of the word overflows, x is subtracted from what was written
  * (modular arithmetic restores the original exactly) and the word's first index is returned. Masked-out lanes add 0, so
  * they never overflow. All-one words written with non-temporal stores are checked first and then written (nothing
- * written is read back) */
+ * written is read back). Sparse words update only the selected slots with flag-setting adds */
 #define F20_RMW_ADD_INT(NAME, T, VT, UVT, L, BITS, SEL, MASK, NTST, OVF)                                                      \
     static inline FASCON_MAYBE_UNUSED uint32_t f20_col_masked_add_##NAME(T *F20_RESTRICT c, const uint64_t *F20_RESTRICT m, uint32_t n, T x, int nt) { \
         SEL(sel);                                                                                                             \
         const UVT xv = F20_SPLAT(UVT, (__typeof__(xv[0]))x);                                                                  \
+        /* x86 の 128 ビットで符号なし・x < 2^(BITS-1): あふれは v & ~r（上の F20_RMW_MASKX の注） / x86 at 128 bits, unsigned,  \
+         * x < 2^(BITS-1): the overflow is v & ~r (see F20_RMW_MASKX above) */                                                \
+        const int fast_ = F20_RMW_X86_128 && (L) == 2 && ((T)-1 > (T)0) && (((uint64_t)(x) >> ((BITS) - 1)) == 0u);          \
         for (uint32_t base = 0u; base < n; base += 64u) {                                                                    \
             const uint64_t w = m[base >> 6];                                                                                  \
             if (w == 0u) continue;                                                                                            \
@@ -2217,10 +2861,30 @@ typedef int32_t f20_i32v __attribute__((vector_size(F20_VECTOR_BYTES)));
                 }                                                                                                             \
                 continue;                                                                                                     \
             }                                                                                                                 \
-            for (uint32_t j = 0u; j < 64u; j += (L)) {                                                                        \
-                const UVT v = (UVT)F20_LDV(VT, q + j), xm = xv & MASK(w, j, sel), r = v + xm;                                 \
-                of |= OVF(v, xm, r);                                                                                          \
-                F20_STV(VT, q + j, (VT)r);                                                                                    \
+            if (F20_RMW_SPARSE && f20_rmw_sparse64(w)) {                                                                      \
+                uint32_t so = 0u;                                                                                             \
+                for (uint64_t r = w; r != 0u; r = f20_blsr64(r)) {                                                            \
+                    T *const p = q + f20_ctz64(r);                                                                            \
+                    so |= (uint32_t)__builtin_add_overflow(*p, x, p);                                                         \
+                }                                                                                                             \
+                if (FASCON_UNLIKELY(so != 0u)) {                                                                              \
+                    for (uint64_t r = w; r != 0u; r = f20_blsr64(r)) F20_RMW_UNDO1(__typeof__(xv[0]), q + f20_ctz64(r), x);   \
+                    return base;                                                                                              \
+                }                                                                                                             \
+                continue;                                                                                                     \
+            }                                                                                                                 \
+            if (fast_) {                                                                                                      \
+                for (uint32_t j = 0u; j < 64u; j += (L)) {                                                                    \
+                    const UVT v = (UVT)F20_LDV(VT, q + j), xm = xv & F20_RMW_MASKX(MASK, L, w, j, sel), r = v + xm;           \
+                    of |= v & ~r;                                                                                             \
+                    F20_STV(VT, q + j, (VT)r);                                                                                \
+                }                                                                                                             \
+            } else {                                                                                                          \
+                for (uint32_t j = 0u; j < 64u; j += (L)) {                                                                    \
+                    const UVT v = (UVT)F20_LDV(VT, q + j), xm = xv & F20_RMW_MASKX(MASK, L, w, j, sel), r = v + xm;           \
+                    of |= OVF(v, xm, r);                                                                                      \
+                    F20_STV(VT, q + j, (VT)r);                                                                                \
+                }                                                                                                             \
             }                                                                                                                 \
             if (FASCON_UNLIKELY(F20_RMW_TOP(UVT, L, BITS, of))) {                                                             \
                 for (uint32_t j = 0u; j < 64u; j += (L)) F20_STV(VT, q + j, (VT)((UVT)F20_LDV(VT, q + j) - (xv & MASK(w, j, sel)))); \
@@ -2229,13 +2893,9 @@ typedef int32_t f20_i32v __attribute__((vector_size(F20_VECTOR_BYTES)));
         }                                                                                                                     \
         return F20_RMW_NONE;                                                                                                  \
     }
-F20_RMW_ADD_INT(u32, uint32_t, f20_u32v, f20_u32v, F20_L32F, 32, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_U32, F20_RMW_OVF_U)
-F20_RMW_ADD_INT(u64, uint64_t, f20_u64v, f20_u64v, F20_L64, 64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_U64, F20_RMW_OVF_U)
-F20_RMW_ADD_INT(i32, int32_t, f20_i32v, f20_u32v, F20_L32F, 32, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_I32, F20_RMW_OVF_S)
-F20_RMW_ADD_INT(i64, int64_t, f20_i64v, f20_u64v, F20_L64, 64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_I64, F20_RMW_OVF_S)
 
-/* 代入（整数・浮動小数点とも。浮動小数点はビットの並びのまま選ぶ） / assignment (integers and floats; floats are chosen
- * as bit patterns) */
+/* 代入（整数・浮動小数点とも。浮動小数点はビットの並びのまま選ぶ。疎の語はビットの並びを 1 スロットずつ写す） / assignment
+ * (integers and floats; floats are chosen as bit patterns; sparse words copy the bit pattern slot by slot) */
 #define F20_RMW_SET(NAME, T, VT, UVT, L, SEL, MASK, NTST)                                                                     \
     static inline FASCON_MAYBE_UNUSED void f20_col_masked_set_##NAME(T *F20_RESTRICT c, const uint64_t *F20_RESTRICT m, uint32_t n, T x, int nt) { \
         SEL(sel);                                                                                                             \
@@ -2253,18 +2913,17 @@ F20_RMW_ADD_INT(i64, int64_t, f20_i64v, f20_u64v, F20_L64, 64, F20_RMW_SEL64, F2
                 }                                                                                                             \
                 continue;                                                                                                     \
             }                                                                                                                 \
+            if (F20_RMW_SPARSE && f20_rmw_sparse64(w)) {                                                                      \
+                const __typeof__(xb[0]) xs = xb[0];                                                                           \
+                for (uint64_t r = w; r != 0u; r = f20_blsr64(r)) __builtin_memcpy(q + f20_ctz64(r), &xs, sizeof xs);        \
+                continue;                                                                                                     \
+            }                                                                                                                 \
             for (uint32_t j = 0u; j < 64u; j += (L)) {                                                                        \
                 const UVT mk = MASK(w, j, sel), v = (UVT)F20_LDV(VT, q + j);                                                  \
                 F20_STV(VT, q + j, (VT)((xb & mk) | (v & ~mk)));                                                              \
             }                                                                                                                 \
         }                                                                                                                     \
     }
-F20_RMW_SET(u32, uint32_t, f20_u32v, f20_u32v, F20_L32F, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_U32)
-F20_RMW_SET(u64, uint64_t, f20_u64v, f20_u64v, F20_L64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_U64)
-F20_RMW_SET(i32, int32_t, f20_i32v, f20_u32v, F20_L32F, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_I32)
-F20_RMW_SET(i64, int64_t, f20_i64v, f20_u64v, F20_L64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_I64)
-F20_RMW_SET(f32, float, f20_f32v, f20_u32v, F20_L32F, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_F32)
-F20_RMW_SET(f64, double, f20_f64v, f20_u64v, F20_L64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_F64)
 
 /* 浮動小数点の加算（#[fast_math] の下だけ）: 選ばれたレーンだけ v + x、ほかはビットをそのまま（-0.0 も NaN の中身も変えない）
  * float adds (only under #[fast_math]): v + x in the chosen lanes only, the others keep their bits (-0.0 and NaN payloads
@@ -2292,9 +2951,213 @@ F20_RMW_SET(f64, double, f20_f64v, f20_u64v, F20_L64, F20_RMW_SEL64, F20_RMW_MAS
             }                                                                                                                 \
         }                                                                                                                     \
     }
+
+#else /* F20_MASK32 */
+/* ───── 32 ビットのターゲット（ILP32）/ 32-bit targets (ILP32) ───── */
+#define F20_RMW_ET(UVT) __typeof__(((UVT){0})[0]) /* レーンの符号なしの型 / the unsigned lane type */
+#if F20_SIMD
+/* 半語（32 スロット、h != 0）の加算。xv・sel・of・so・x を使う / the add of one half (32 slots, h != 0); uses xv, sel,
+ * of, so and x */
+#define F20_RMW_HALF_ADD(T, VT, UVT, L, MASK, OVF, qh, h)                                                                     \
+    do {                                                                                                                      \
+        if ((h) == 0xFFFFFFFFu) {                                                                                             \
+            for (uint32_t j = 0u; j < 32u; j += (L)) {                                                                        \
+                const UVT v = (UVT)F20_LDV(VT, (qh) + j), r = v + xv;                                                         \
+                of |= OVF(v, xv, r);                                                                                          \
+                F20_STV(VT, (qh) + j, (VT)r);                                                                                 \
+            }                                                                                                                 \
+        } else if (F20_RMW_SPARSE && f20_rmw_sparse32(h)) {                                                                   \
+            for (uint32_t r_ = (h); r_ != 0u; r_ = f20_blsr32(r_)) {                                                          \
+                T *const p_ = (qh) + f20_ctz32(r_);                                                                           \
+                so |= (uint32_t)__builtin_add_overflow(*p_, x, p_);                                                           \
+            }                                                                                                                 \
+        } else if (F20_RMW_X86_128 && (L) == 2 && ((T)-1 > (T)0) && (((uint64_t)(x) >> (sizeof(T) * 8u - 1u)) == 0u)) {      \
+            for (uint32_t j = 0u; j < 32u; j += (L)) {                                                                        \
+                const UVT v = (UVT)F20_LDV(VT, (qh) + j), xm = xv & F20_RMW_MASKX(MASK, L, h, j, sel), r = v + xm;            \
+                of |= v & ~r;                                                                                                 \
+                F20_STV(VT, (qh) + j, (VT)r);                                                                                 \
+            }                                                                                                                 \
+        } else {                                                                                                              \
+            for (uint32_t j = 0u; j < 32u; j += (L)) {                                                                        \
+                const UVT v = (UVT)F20_LDV(VT, (qh) + j), xm = xv & F20_RMW_MASKX(MASK, L, h, j, sel), r = v + xm;            \
+                of |= OVF(v, xm, r);                                                                                          \
+                F20_STV(VT, (qh) + j, (VT)r);                                                                                 \
+            }                                                                                                                 \
+        }                                                                                                                     \
+    } while (0)
+#define F20_RMW_ADD_DECL(SEL, UVT) \
+    SEL(sel);                      \
+    const UVT xv = F20_SPLAT(UVT, (__typeof__(xv[0]))x)
+#define F20_RMW_OF_DECL(UVT) UVT of = {0}
+#define F20_RMW_OF_ANY(UVT, L, BITS) F20_RMW_TOP(UVT, L, BITS, of)
+#else /* F20_SWAR: SIMD なし / no SIMD */
+/* マスクはビット演算で作り（比較なし）、加算は CPU のフラグ付き（__builtin_add_overflow）。疎の語は選ばれたスロットだけ
+ * masks come from bit operations (no compare) and adds set the CPU flags (__builtin_add_overflow); sparse words touch the
+ * selected slots only */
+#define F20_RMW_HALF_ADD(T, VT, UVT, L, MASK, OVF, qh, h)                                                                     \
+    do {                                                                                                                      \
+        if (F20_RMW_SPARSE && f20_rmw_sparse32(h)) {                                                                          \
+            for (uint32_t r_ = (h); r_ != 0u; r_ = f20_blsr32(r_)) {                                                          \
+                T *const p_ = (qh) + f20_ctz32(r_);                                                                           \
+                so |= (uint32_t)__builtin_add_overflow(*p_, x, p_);                                                           \
+            }                                                                                                                 \
+        } else {                                                                                                              \
+            for (uint32_t j = 0u; j < 32u; j++) {                                                                             \
+                const F20_RMW_ET(UVT) mk_ = (F20_RMW_ET(UVT))0 - (F20_RMW_ET(UVT))(((h) >> j) & 1u);                          \
+                so |= (uint32_t)__builtin_add_overflow((qh)[j], (T)((F20_RMW_ET(UVT))x & mk_), &(qh)[j]);                     \
+            }                                                                                                                 \
+        }                                                                                                                     \
+    } while (0)
+#define F20_RMW_ADD_DECL(SEL, UVT) ((void)0)
+#define F20_RMW_OF_DECL(UVT) ((void)0)
+#define F20_RMW_OF_ANY(UVT, L, BITS) 0
+#endif
+
+#define F20_RMW_ADD_INT(NAME, T, VT, UVT, L, BITS, SEL, MASK, NTST, OVF)                                                      \
+    static inline FASCON_MAYBE_UNUSED uint32_t f20_col_masked_add_##NAME(T *F20_RESTRICT c, const uint64_t *F20_RESTRICT m, uint32_t n, T x, int nt) { \
+        F20_RMW_ADD_DECL(SEL, UVT);                                                                                           \
+        (void)nt;                                                                                                             \
+        for (uint32_t base = 0u; base < n; base += 64u) {                                                                    \
+            const uint64_t w = m[base >> 6];                                                                                  \
+            const uint32_t h0 = (uint32_t)w, h1 = (uint32_t)(w >> 32);                                                        \
+            if ((h0 | h1) == 0u) continue;                                                                                    \
+            T *const q = c + base;                                                                                            \
+            uint32_t so = 0u;                                                                                                 \
+            F20_RMW_OF_DECL(UVT);                                                                                             \
+            if (h0 != 0u) F20_RMW_HALF_ADD(T, VT, UVT, L, MASK, OVF, q, h0);                                                  \
+            if (h1 != 0u) F20_RMW_HALF_ADD(T, VT, UVT, L, MASK, OVF, q + 32, h1);                                             \
+            if (FASCON_UNLIKELY(so != 0u || F20_RMW_OF_ANY(UVT, L, BITS))) {                                                  \
+                for (uint32_t r = h0; r != 0u; r = f20_blsr32(r)) F20_RMW_UNDO1(F20_RMW_ET(UVT), q + f20_ctz32(r), x);        \
+                for (uint32_t r = h1; r != 0u; r = f20_blsr32(r)) F20_RMW_UNDO1(F20_RMW_ET(UVT), q + 32 + f20_ctz32(r), x);   \
+                return base;                                                                                                  \
+            }                                                                                                                 \
+        }                                                                                                                     \
+        return F20_RMW_NONE;                                                                                                  \
+    }
+
+/* 代入: どの道もビットの並びを写す（浮動小数点も x87 を通さない） / assignment: every path copies bit patterns (floats never
+ * pass through the x87) */
+#if F20_SIMD
+#define F20_RMW_HALF_SET(T, VT, UVT, L, MASK, qh, h)                                                                          \
+    do {                                                                                                                      \
+        if ((h) == 0xFFFFFFFFu) {                                                                                             \
+            for (uint32_t j = 0u; j < 32u; j += (L)) F20_STV(VT, (qh) + j, (VT)xb);                                           \
+        } else if (F20_RMW_SPARSE && f20_rmw_sparse32(h)) {                                                                   \
+            for (uint32_t r_ = (h); r_ != 0u; r_ = f20_blsr32(r_)) __builtin_memcpy((qh) + f20_ctz32(r_), &xs, sizeof xs);   \
+        } else {                                                                                                              \
+            for (uint32_t j = 0u; j < 32u; j += (L)) {                                                                        \
+                const UVT mk = MASK(h, j, sel), v = (UVT)F20_LDV(VT, (qh) + j);                                               \
+                F20_STV(VT, (qh) + j, (VT)((xb & mk) | (v & ~mk)));                                                           \
+            }                                                                                                                 \
+        }                                                                                                                     \
+    } while (0)
+#define F20_RMW_SET_DECL(SEL, UVT) \
+    SEL(sel);                      \
+    const UVT xb = F20_SPLAT(UVT, xs)
+#else
+#define F20_RMW_HALF_SET(T, VT, UVT, L, MASK, qh, h)                                                                          \
+    do {                                                                                                                      \
+        if (F20_RMW_SPARSE && f20_rmw_sparse32(h)) {                                                                          \
+            for (uint32_t r_ = (h); r_ != 0u; r_ = f20_blsr32(r_)) __builtin_memcpy((qh) + f20_ctz32(r_), &xs, sizeof xs);   \
+        } else {                                                                                                              \
+            for (uint32_t j = 0u; j < 32u; j++) {                                                                             \
+                F20_RMW_ET(UVT) v_;                                                                                           \
+                const F20_RMW_ET(UVT) mk_ = (F20_RMW_ET(UVT))0 - (F20_RMW_ET(UVT))(((h) >> j) & 1u);                          \
+                __builtin_memcpy(&v_, (qh) + j, sizeof v_);                                                                   \
+                v_ = (xs & mk_) | (v_ & ~mk_);                                                                                \
+                __builtin_memcpy((qh) + j, &v_, sizeof v_);                                                                   \
+            }                                                                                                                 \
+        }                                                                                                                     \
+    } while (0)
+#define F20_RMW_SET_DECL(SEL, UVT) ((void)0)
+#endif
+#define F20_RMW_SET(NAME, T, VT, UVT, L, SEL, MASK, NTST)                                                                     \
+    static inline FASCON_MAYBE_UNUSED void f20_col_masked_set_##NAME(T *F20_RESTRICT c, const uint64_t *F20_RESTRICT m, uint32_t n, T x, int nt) { \
+        F20_RMW_ET(UVT) xs;                                                                                                   \
+        __builtin_memcpy(&xs, &x, sizeof xs);                                                                                 \
+        F20_RMW_SET_DECL(SEL, UVT);                                                                                           \
+        (void)nt;                                                                                                             \
+        for (uint32_t base = 0u; base < n; base += 64u) {                                                                    \
+            const uint64_t w = m[base >> 6];                                                                                  \
+            const uint32_t h0 = (uint32_t)w, h1 = (uint32_t)(w >> 32);                                                        \
+            T *const q = c + base;                                                                                            \
+            if (h0 != 0u) F20_RMW_HALF_SET(T, VT, UVT, L, MASK, q, h0);                                                       \
+            if (h1 != 0u) F20_RMW_HALF_SET(T, VT, UVT, L, MASK, q + 32, h1);                                                  \
+        }                                                                                                                     \
+    }
+
+/* 浮動小数点の加算（#[fast_math]）: 疎の道は使わない。選ばれなかったスロットは読んだビットをそのまま（整数の読み書き）。
+ * ARMv7 の NEON（AArch32 の Advanced SIMD）の浮動小数点は非正規化数を 0 にし、NaN の中身を既定の NaN に替える（IEEE-754 の
+ * 演算ではない）ので、32 ビットの ARM ではベクトルの加算を使わず、VFP のスカラの加算をレーンごとに選ぶ（F20_VEC_FLT_IEEE = 0）
+ * float adds (#[fast_math]): no sparse path; unselected slots keep the bits that were read (integer loads and stores).
+ * Floating point on ARMv7 NEON (AArch32 Advanced SIMD) flushes subnormals to zero and replaces NaN payloads with the
+ * default NaN (not the IEEE-754 operations), so 32-bit ARM uses no vector add: the scalar VFP add is selected per lane
+ * (F20_VEC_FLT_IEEE = 0) */
+#if !defined(F20_VEC_FLT_IEEE)
+#if defined(__arm__)
+#define F20_VEC_FLT_IEEE 0
+#else
+#define F20_VEC_FLT_IEEE 1
+#endif
+#endif
+#if F20_SIMD && F20_VEC_FLT_IEEE
+#define F20_RMW_HALF_ADDF(T, VT, UVT, L, MASK, qh, h)                                                                         \
+    do {                                                                                                                      \
+        if ((h) == 0xFFFFFFFFu) {                                                                                             \
+            for (uint32_t j = 0u; j < 32u; j += (L)) F20_STV(VT, (qh) + j, F20_LDV(VT, (qh) + j) + xv);                       \
+        } else {                                                                                                              \
+            for (uint32_t j = 0u; j < 32u; j += (L)) {                                                                        \
+                const VT v = F20_LDV(VT, (qh) + j);                                                                           \
+                const UVT mk = MASK(h, j, sel);                                                                               \
+                F20_STV(VT, (qh) + j, (VT)(((UVT)(v + xv) & mk) | ((UVT)v & ~mk)));                                           \
+            }                                                                                                                 \
+        }                                                                                                                     \
+    } while (0)
+#define F20_RMW_ADDF_DECL(SEL, VT, L) \
+    SEL(sel);                         \
+    const VT xv = F20_BCAST(VT, L, x)
+#else
+#define F20_RMW_HALF_ADDF(T, VT, UVT, L, MASK, qh, h)                                                                         \
+    do {                                                                                                                      \
+        for (uint32_t j = 0u; j < 32u; j++) {                                                                                 \
+            F20_RMW_ET(UVT) v_, s_;                                                                                           \
+            const F20_RMW_ET(UVT) mk_ = (F20_RMW_ET(UVT))0 - (F20_RMW_ET(UVT))(((h) >> j) & 1u);                              \
+            const T sum_ = (qh)[j] + x;                                                                                       \
+            __builtin_memcpy(&v_, (qh) + j, sizeof v_);                                                                       \
+            __builtin_memcpy(&s_, &sum_, sizeof s_);                                                                          \
+            v_ = (s_ & mk_) | (v_ & ~mk_);                                                                                    \
+            __builtin_memcpy((qh) + j, &v_, sizeof v_);                                                                       \
+        }                                                                                                                     \
+    } while (0)
+#define F20_RMW_ADDF_DECL(SEL, VT, L) ((void)0)
+#endif
+#define F20_RMW_ADD_FLT(NAME, T, VT, UVT, L, SEL, MASK, NTST)                                                                 \
+    static inline FASCON_MAYBE_UNUSED void f20_col_masked_add_##NAME(T *F20_RESTRICT c, const uint64_t *F20_RESTRICT m, uint32_t n, T x, int nt) { \
+        F20_RMW_ADDF_DECL(SEL, VT, L);                                                                                        \
+        (void)nt;                                                                                                             \
+        for (uint32_t base = 0u; base < n; base += 64u) {                                                                    \
+            const uint64_t w = m[base >> 6];                                                                                  \
+            const uint32_t h0 = (uint32_t)w, h1 = (uint32_t)(w >> 32);                                                        \
+            T *const q = c + base;                                                                                            \
+            if (h0 != 0u) F20_RMW_HALF_ADDF(T, VT, UVT, L, MASK, q, h0);                                                      \
+            if (h1 != 0u) F20_RMW_HALF_ADDF(T, VT, UVT, L, MASK, q + 32, h1);                                                 \
+        }                                                                                                                     \
+    }
+#endif /* F20_MASK32 */
+
+F20_RMW_ADD_INT(u32, uint32_t, f20_u32v, f20_u32v, F20_L32F, 32, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_U32, F20_RMW_OVF_U)
+F20_RMW_ADD_INT(u64, uint64_t, f20_u64v, f20_u64v, F20_L64, 64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_U64, F20_RMW_OVF_U)
+F20_RMW_ADD_INT(i32, int32_t, f20_i32v, f20_u32v, F20_L32F, 32, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_I32, F20_RMW_OVF_S)
+F20_RMW_ADD_INT(i64, int64_t, f20_i64v, f20_u64v, F20_L64, 64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_I64, F20_RMW_OVF_S)
+F20_RMW_SET(u32, uint32_t, f20_u32v, f20_u32v, F20_L32F, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_U32)
+F20_RMW_SET(u64, uint64_t, f20_u64v, f20_u64v, F20_L64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_U64)
+F20_RMW_SET(i32, int32_t, f20_i32v, f20_u32v, F20_L32F, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_I32)
+F20_RMW_SET(i64, int64_t, f20_i64v, f20_u64v, F20_L64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_I64)
+F20_RMW_SET(f32, float, f20_f32v, f20_u32v, F20_L32F, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_F32)
+F20_RMW_SET(f64, double, f20_f64v, f20_u64v, F20_L64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_F64)
 F20_RMW_ADD_FLT(f32, float, f20_f32v, f20_u32v, F20_L32F, F20_RMW_SEL32, F20_RMW_MASK32, F20_NT_STORE_F32)
 F20_RMW_ADD_FLT(f64, double, f20_f64v, f20_u64v, F20_L64, F20_RMW_SEL64, F20_RMW_MASK64, F20_NT_STORE_F64)
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || (defined(__i386__) && defined(__SSE__))
 #define F20_SFENCE() __asm__ __volatile__("sfence" ::: "memory")
 #else
 #define F20_SFENCE() __atomic_thread_fence(__ATOMIC_RELEASE)
@@ -2588,6 +3451,75 @@ static inline FASCON_MAYBE_UNUSED void fascon_secure_zero(void *p, size_t n) {
     __asm__ __volatile__("" : : "r"(p) : "memory");
     FASCON_HW_FENCE();
 }
+/* 分岐しない選択（select）: マスクは 32 ビットのレジスタで asm の値の壁を通す（C コンパイラは c の出どころを見失い、分岐や
+ * 条件付きの命令へ戻せない。32 ビットの CPU でも同じ形） / a branch-free selection (select): the mask passes an asm value
+ * barrier in a 32-bit register (the C compiler loses track of where c came from and cannot turn it back into a branch or a
+ * conditional instruction; the same form on 32-bit CPUs) */
+static inline FASCON_MAYBE_UNUSED uint64_t fascon_ct_select_u64(bool c, uint64_t a, uint64_t b) {
+    uint32_t m32 = 0u - (uint32_t)c;
+    __asm__ __volatile__("" : "+r"(m32));
+    const uint64_t m = ((uint64_t)m32 << 32) | (uint64_t)m32;
+    return (a & m) | (b & ~m);
+}
+/* 秘密のスカラーの後始末: 0 を入れて asm に読ませる（レジスタ・スタックの置き場を 0 で上書きする。最適化でできた写しまでは
+ * 消せない） / clearing a secret scalar: store 0 and make an asm read it (overwrites its register or stack slot with 0;
+ * copies the optimizer made elsewhere cannot be reached) */
+#define FASCON_WIPE(x) do { (x) = 0; __asm__ __volatile__("" : "+r"(x)); } while (0)
+#if defined(FASCON2_CRYPTO)
+/* 暗号論的な乱数（エントロピーの取得）。0 = 成功、負の値 = エントロピー源の異常。プラットフォーム層が用意する
+ * cryptographic random bytes (entropy). 0 = success, negative = the entropy source failed; provided by the platform layer */
+int fascon_plat_csprng_fill(uint8_t *buf, size_t len);
+/* random_bytes の本体: 失敗したら途中まで埋めた分も 0 に戻す / the body of random_bytes: on failure, whatever was filled is
+ * zeroed again */
+static inline FASCON_MAYBE_UNUSED bool fascon_random_bytes(uint8_t *p, uint64_t n) {
+    if (n > (uint64_t)SIZE_MAX) return false;
+    if (n == 0u || fascon_plat_csprng_fill(p, (size_t)n) == 0) return true;
+    fascon_secure_zero(p, (size_t)n);
+    return false;
+}
+/* crypto:: の境界で呼ばれる関数は C で展開しない（自分のフレームを保ち、呼び出し元のスタックの掃除の範囲に入る）
+ * functions called across the crypto:: boundary are not inlined (they keep their own frame, inside the caller's stack
+ * scrub) */
+#define FASCON_CT_NOINLINE __attribute__((noinline))
+/* スタックの掃除の大きさ: コンパイラの見積もり est（ライブラリのフレームの和）からの倍率。-DFASCON_SCRUB_BYTES(e)=...
+ * で変えられる。ASan はフレームに赤い帯を足し、-O0 は一時値をすべてスタックに置くので大きく取る。rtos / ベアメタルは
+ * スタックの証明（fascon stack）を崩さないよう見積もりに近い大きさにする
+ * the stack scrub size: a multiple of the compiler estimate est (the sum of library frames); -DFASCON_SCRUB_BYTES(e)=...
+ * changes it. ASan adds redzones to frames and -O0 keeps every temporary on the stack, so both get more room. rtos / bare
+ * metal stays close to the estimate so the stack proof (fascon stack) still holds */
+#if defined(__SANITIZE_ADDRESS__)
+#define FASCON_SCRUB_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define FASCON_SCRUB_ASAN 1
+#endif
+#endif
+#if !defined(FASCON_SCRUB_BYTES)
+#if defined(FASCON_SCRUB_ASAN) || !defined(__OPTIMIZE__)
+#define FASCON_SCRUB_BYTES(est) ((est) * 4u + 4096u)
+#elif defined(FASCON2_FREESTANDING) || defined(FASCON2_RTOS)
+#define FASCON_SCRUB_BYTES(est) ((est) + 256u)
+#else
+#define FASCON_SCRUB_BYTES(est) ((est) * 2u + 1024u)
+#endif
+#endif
+#if defined(FASCON_SCRUB_ASAN)
+#define FASCON_SCRUB_RAW __attribute__((no_sanitize_address))
+#else
+#define FASCON_SCRUB_RAW
+#endif
+/* 掃除の関数（大きさごとに 1 つ）: 自分のフレームの配列を 0 で埋める = 呼び出し元のスタックポインタの下を消す。asm に
+ * 配列を読ませるので memset は消されない。最後にメモリバリア（FASCON_HW_FENCE） / a scrub function (one per size): filling
+ * its own frame array with zero clears the stack below the caller's stack pointer; the asm reads the array, so the memset
+ * is not removed; a memory barrier (FASCON_HW_FENCE) comes last */
+#define FASCON_STACK_SCRUB_FN(est) \
+    static FASCON_MAYBE_UNUSED FASCON_CT_NOINLINE FASCON_SCRUB_RAW void fascon_stack_scrub_##est(void) { \
+        uint8_t fascon_scrub_area[FASCON_SCRUB_BYTES(est##u)]; \
+        __builtin_memset(fascon_scrub_area, 0, sizeof fascon_scrub_area); \
+        __asm__ __volatile__("" : : "r"(fascon_scrub_area) : "memory"); \
+        FASCON_HW_FENCE(); \
+    }
+#endif
 
 /* ───── Spectre v1: 外から来た添字のマスク（AArch64: CMP + SBC + CSDB、x86-64: CMP + SBB）─────
  * Spectre v1: masking of indices that came from outside (AArch64: CMP + SBC + CSDB, x86-64: CMP + SBB) */
@@ -4640,6 +5572,114 @@ __attribute__((weak)) int memcmp(const void *a, const void *b, size_t n) {
     }
     return 0;
 }
+/* パニックの文言の長さ（ランタイムが C の文字列を出すときに使う） / the length of panic messages (the runtime prints C strings
+ * with it) */
+__attribute__((weak)) size_t strlen(const char *s) {
+    size_t n = 0;
+    while (s[n]) {
+        n++;
+        FASCON__NO_IDIOM();
+    }
+    return n;
+}
+#if F20_PTR32
+/* 32 ビットの素のハードウェアで、CPU に命令のないアトミック（ARMv7-M と RV32IMAC の 64 ビット、ARMv6-M と A 拡張のない
+ * RV32I のすべて）: GCC / clang は libatomic の入口（__atomic_load_8 など）を呼ぶ。C ライブラリのない環境のために、
+ * 割り込みを止めてふつうに読み書きする弱い定義をここに置く（命令のある大きさには作らない。__GCC_ATOMIC_*_LOCK_FREE で
+ * 判定）。1 コアでは不可分（間に割り込みも例外も入らない）。命令のない CPU を複数載せたボードは、ボードの層が強い定義
+ * （ハードウェアのスピンロックなど）で置き換える。型は GCC の組み込みの宣言と同じ（I1 / I2 / I4 / I8）
+ * 32-bit bare metal, atomics the CPU has no instruction for (64 bits on ARMv7-M and RV32IMAC, every size on ARMv6-M and
+ * RV32I without the A extension): GCC / clang call the libatomic entry points (__atomic_load_8 and so on). Without a C
+ * library, weak definitions here mask interrupts around a plain access (none for sizes the CPU has instructions for,
+ * decided by __GCC_ATOMIC_*_LOCK_FREE). Indivisible on one core (no interrupt or exception can come between); a board
+ * with several such cores replaces them with strong definitions (a hardware spinlock and the like) in its board layer.
+ * The types are those of the GCC built-in declarations (I1 / I2 / I4 / I8) */
+#define F20_LIBAT_BEGIN()                                    \
+    const uint64_t im_ = fascon_plat_irq_save();             \
+    __atomic_signal_fence(__ATOMIC_SEQ_CST)
+#define F20_LIBAT_END()                                      \
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);                 \
+    fascon_plat_irq_restore(im_)
+#define F20_LIBAT_FETCH_OP(N, T, name, op)                                                                      \
+    __attribute__((weak)) T __atomic_fetch_##name##_##N(volatile void *p, T v, int mo) {                        \
+        volatile T *const q = (volatile T *)p;                                                                  \
+        (void)mo;                                                                                               \
+        F20_LIBAT_BEGIN();                                                                                      \
+        const T old = *q;                                                                                       \
+        *q = (T)(old op v);                                                                                     \
+        F20_LIBAT_END();                                                                                        \
+        return old;                                                                                             \
+    }                                                                                                           \
+    __attribute__((weak)) T __atomic_##name##_fetch_##N(volatile void *p, T v, int mo) {                        \
+        volatile T *const q = (volatile T *)p;                                                                  \
+        (void)mo;                                                                                               \
+        F20_LIBAT_BEGIN();                                                                                      \
+        const T now = (T)(*q op v);                                                                             \
+        *q = now;                                                                                               \
+        F20_LIBAT_END();                                                                                        \
+        return now;                                                                                             \
+    }
+#define F20_LIBAT(N, T)                                                                                         \
+    __attribute__((weak)) T __atomic_load_##N(const volatile void *p, int mo) {                                 \
+        const volatile T *const q = (const volatile T *)p;                                                      \
+        (void)mo;                                                                                               \
+        F20_LIBAT_BEGIN();                                                                                      \
+        const T v = *q;                                                                                         \
+        F20_LIBAT_END();                                                                                        \
+        return v;                                                                                               \
+    }                                                                                                           \
+    __attribute__((weak)) void __atomic_store_##N(volatile void *p, T v, int mo) {                              \
+        volatile T *const q = (volatile T *)p;                                                                  \
+        (void)mo;                                                                                               \
+        F20_LIBAT_BEGIN();                                                                                      \
+        *q = v;                                                                                                 \
+        F20_LIBAT_END();                                                                                        \
+    }                                                                                                           \
+    __attribute__((weak)) T __atomic_exchange_##N(volatile void *p, T v, int mo) {                              \
+        volatile T *const q = (volatile T *)p;                                                                  \
+        (void)mo;                                                                                               \
+        F20_LIBAT_BEGIN();                                                                                      \
+        const T old = *q;                                                                                       \
+        *q = v;                                                                                                 \
+        F20_LIBAT_END();                                                                                        \
+        return old;                                                                                             \
+    }                                                                                                           \
+    __attribute__((weak)) bool __atomic_compare_exchange_##N(volatile void *p, void *e, T d, bool w, int s, int f) { \
+        volatile T *const q = (volatile T *)p;                                                                  \
+        T *const want = (T *)e;                                                                                 \
+        (void)w;                                                                                                \
+        (void)s;                                                                                                \
+        (void)f;                                                                                                \
+        F20_LIBAT_BEGIN();                                                                                      \
+        const T cur = *q;                                                                                       \
+        const bool hit = cur == *want;                                                                          \
+        if (hit) *q = d;                                                                                        \
+        F20_LIBAT_END();                                                                                        \
+        if (!hit) *want = cur;                                                                                  \
+        return hit;                                                                                             \
+    }                                                                                                           \
+    F20_LIBAT_FETCH_OP(N, T, add, +)                                                                            \
+    F20_LIBAT_FETCH_OP(N, T, sub, -)                                                                            \
+    F20_LIBAT_FETCH_OP(N, T, and, &)                                                                            \
+    F20_LIBAT_FETCH_OP(N, T, or, |)                                                                             \
+    F20_LIBAT_FETCH_OP(N, T, xor, ^)
+#if !defined(__GCC_ATOMIC_CHAR_LOCK_FREE) || __GCC_ATOMIC_CHAR_LOCK_FREE < 2
+F20_LIBAT(1, unsigned char)
+#endif
+#if !defined(__GCC_ATOMIC_SHORT_LOCK_FREE) || __GCC_ATOMIC_SHORT_LOCK_FREE < 2
+F20_LIBAT(2, unsigned short)
+#endif
+#if !defined(__GCC_ATOMIC_INT_LOCK_FREE) || __GCC_ATOMIC_INT_LOCK_FREE < 2
+F20_LIBAT(4, unsigned int)
+#endif
+#if !defined(__GCC_ATOMIC_LLONG_LOCK_FREE) || __GCC_ATOMIC_LLONG_LOCK_FREE < 2
+F20_LIBAT(8, unsigned long long)
+#endif
+#undef F20_LIBAT
+#undef F20_LIBAT_FETCH_OP
+#undef F20_LIBAT_BEGIN
+#undef F20_LIBAT_END
+#endif /* F20_PTR32 */
 #endif /* FASCON2_FREESTANDING */
 
 #endif /* FASCON2_RT_IMPLEMENTATION */

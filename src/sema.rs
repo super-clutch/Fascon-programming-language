@@ -109,6 +109,15 @@ pub enum Builtin {
     CpuThis,
     /// `fault(code)`: 整数から FaultError を作る / make a FaultError from an integer code
     Fault,
+    /// ── 暗号の基盤（2026-12。同じ名前のユーザー関数があればそちらが優先） / the crypto foundation (2026-12; a user function
+    /// of the same name takes precedence) ──
+    /// `select(cond, a, b)`: 分岐しない選択（マスク演算）。cond が真なら a / a branch-free selection (mask arithmetic); a when cond
+    Select,
+    /// `declassify(v)`: 仕様上公開してよい値を #[secret] から外す / takes a value that may be public by design out of #[secret]
+    Declassify,
+    /// `random_bytes(&mut buf)`: 暗号論的な乱数で埋める（Result<(), FaultError>。エントロピー源の異常は EIO）
+    /// `random_bytes(&mut buf)`: fills with cryptographic random bytes (Result<(), FaultError>; a failed entropy source is EIO)
+    RandomBytes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +174,45 @@ pub fn int_op_code(m: &str) -> Option<u8> {
 }
 /// task_arena の容量の上限（プラットフォーム層のタスク表の大きさ） / the capacity limit of a task_arena (the platform task table)
 pub const TASK_CAP_MAX: u64 = 256;
+/// qpu_arena の容量の上限（論理量子ビットの数） / the capacity limit of a qpu_arena (the number of logical qubits)
+pub const QPU_CAP_MAX: u64 = 4096;
+
+/// qpu_arena のゲート: (メソッド名, 番号 FASCON_QPU_*, 量子ビットの数, 角度を取るか)。番号は runtime/fascon2_rt.h と同じ
+/// qpu_arena gates: (method name, number FASCON_QPU_*, how many qubits, whether it takes an angle); the numbers match
+/// runtime/fascon2_rt.h
+pub const QPU_GATES: [(&str, u8, u8, bool); 18] = [
+    ("h", 1, 1, false),
+    ("x", 2, 1, false),
+    ("y", 3, 1, false),
+    ("z", 4, 1, false),
+    ("s", 5, 1, false),
+    ("sdg", 6, 1, false),
+    ("t", 7, 1, false),
+    ("tdg", 8, 1, false),
+    ("rx", 9, 1, true),
+    ("ry", 10, 1, true),
+    ("rz", 11, 1, true),
+    ("p", 12, 1, true),
+    ("cx", 32, 2, false),
+    ("cy", 33, 2, false),
+    ("cz", 34, 2, false),
+    ("swap", 35, 2, false),
+    ("cp", 36, 2, true),
+    ("crz", 37, 2, true),
+];
+
+/// ゲートの番号 → (メソッド名, 量子ビットの数, 角度を取るか) / a gate number → (method name, qubits, takes an angle)
+pub fn qpu_gate(op: u8) -> Option<(&'static str, u8, bool)> {
+    QPU_GATES.iter().find(|g| g.1 == op).map(|g| (g.0, g.2, g.3))
+}
+
+/// ゲートの番号の C のマクロ名 / the C macro name of a gate number
+pub fn qpu_gate_macro(op: u8) -> String {
+    match qpu_gate(op) {
+        Some((n, _, _)) => format!("FASCON_QPU_{}", n.to_ascii_uppercase()),
+        None => format!("{}u", op),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MethodKind {
@@ -226,6 +274,27 @@ pub enum MethodKind {
     GpuDispatch(usize),
     GpuReclaim(usize),
     GpuReclaimWait(usize),
+    /// qpu_arena: `@q.alloc()`（|0> の量子ビット）・ゲート `@q.h(&mut q)` / `@q.cx(&mut a, &mut b)`（u8 はゲートの番号
+    /// FASCON_QPU_*）・`@q.measure(q)` / `@q.reset(q)`（q は消える）・`@q.dispatch(回路, ショット数)`・`@q.reclaim(f)`（待たない）・
+    /// `@q.reclaim_wait(f)`（完了まで待つ: Sleep 効果）
+    /// qpu_arena: `@q.alloc()` (a qubit in |0>), gates `@q.h(&mut q)` / `@q.cx(&mut a, &mut b)` (the u8 is the gate number
+    /// FASCON_QPU_*), `@q.measure(q)` / `@q.reset(q)` (q is consumed), `@q.dispatch(circuit, shots)`, `@q.reclaim(f)` (does
+    /// not wait), `@q.reclaim_wait(f)` (waits for completion: the Sleep effect)
+    QpuAlloc(usize),
+    QpuGate(usize, u8),
+    QpuMeasure(usize),
+    QpuReset(usize),
+    /// 量子レジスタ: `@q.alloc_reg(N)`（u32 = N）・`@q.h_at(&mut r, i)`（ゲートの番号と N）・`@q.measure_reg(r)`（u64 のビット列。
+    /// r は消える）・`@q.reset_reg(r)`
+    /// quantum registers: `@q.alloc_reg(N)` (the u32 is N), `@q.h_at(&mut r, i)` (the gate number and N),
+    /// `@q.measure_reg(r)` (a u64 of bits; r is consumed), `@q.reset_reg(r)`
+    QpuAllocReg(usize, u32),
+    QpuGateAt(usize, u8, u32),
+    QpuMeasureReg(usize, u32),
+    QpuResetReg(usize, u32),
+    QpuDispatch(usize),
+    QpuReclaim(usize),
+    QpuReclaimWait(usize),
     /// 窓とビュー: `s.len()`、`x.window(off, len)` / `window_mut`（bool = 書き込み可）、`x.view(T, off)` / `view_mut`
     /// （構造体の番号）、`x.read(T, off)`（複製）、`d.copy_from(s)`
     /// windows and views
@@ -375,6 +444,9 @@ pub struct Sema<'p> {
     pub ctx: crate::context::CtxInfo,
     /// ユーザープログラム（EL0）として翻訳する / compile as a user program (EL0)
     pub user_mode: bool,
+    /// 32 ビット（ILP32）の CPU（`--target i686` など）: アリーナの容量は 2^20 まで（世代に 12 ビット以上） / a 32-bit (ILP32)
+    /// CPU (`--target i686` and the like): arena capacities up to 2^20 (at least 12 generation bits)
+    pub ilp32: bool,
     /// `embed("..")` の相対パスの基準（ソースファイルのあるフォルダ） / the base of relative `embed("..")` paths
     pub base_dir: Option<std::path::PathBuf>,
     /// `static X: [u8; N] = embed("..");` の中身（static の番号 → バイト列） / embedded bytes by static index
@@ -421,6 +493,15 @@ pub struct Sema<'p> {
     pub catch_sites: HashSet<ExprId>,
     /// ユニバーサル OS 拡張の解析結果（Sleep 効果・再帰） / results of the universal-OS analysis (Sleep effect, recursion)
     pub universal: crate::universal::UniversalInfo,
+    /// `crypto::` のモジュールを取り込んだ（またはそのモジュールの単独の検査） / a `crypto::` module is imported (or this is the
+    /// per-module check of one)
+    pub crypto_import: bool,
+    /// 取り込んだ crypto:: のモジュールのテキストの範囲（展開後の位置。スタックの掃除の境界を決める）
+    /// the text ranges of imported crypto:: modules (positions after expansion; they decide the stack-scrub boundary)
+    pub crypto_spans: Vec<(u32, u32)>,
+    /// 暗号モードの #[secret] の解析結果（暗号モードでないプログラムでは None） / results of the crypto-mode #[secret] analysis
+    /// (None for programs that are not in crypto mode)
+    pub crypto: Option<crate::secret::SecretInfo>,
 }
 
 fn is_struct_name(s: &str) -> bool {
@@ -481,6 +562,7 @@ impl<'p> Sema<'p> {
             dma_index: HashMap::new(),
             ctx: crate::context::CtxInfo::default(),
             user_mode: false,
+            ilp32: false,
             base_dir: None,
             embeds: HashMap::new(),
             user_starts: HashSet::new(),
@@ -501,6 +583,9 @@ impl<'p> Sema<'p> {
             process_arenas: HashSet::new(),
             catch_sites: HashSet::new(),
             universal: Default::default(),
+            crypto_import: false,
+            crypto_spans: Vec::new(),
+            crypto: None,
         }
     }
 
@@ -906,7 +991,7 @@ impl<'p> Sema<'p> {
                         continue;
                     }
                     self.t.regions.insert(a.name.clone(), RegionRef::Arena(self.t.arenas.len()));
-                    self.t.arenas.push(ArenaInfo { name: a.name.clone(), elem: Ty::Err, cap: 1, span: a.span, bump: a.bump, task_stack: None, dma: a.dma, shared: a.shared, gc: a.gc, gpu: a.gpu });
+                    self.t.arenas.push(ArenaInfo { name: a.name.clone(), elem: Ty::Err, cap: 1, span: a.span, bump: a.bump, task_stack: None, dma: a.dma, shared: a.shared, gc: a.gc, gpu: a.gpu, qpu: a.qpu });
                 }
                 Item::Port(pd) => {
                     if self.t.regions.contains_key(&pd.name) {
@@ -996,8 +1081,8 @@ impl<'p> Sema<'p> {
         for item in &prog.items {
             if let Item::Arena(a) = item {
                 self.declare_arena(a);
-                if self.user_mode && (a.task_stack.is_some() || a.dma || a.gpu) {
-                    self.user_ban(a.span, if a.dma { "dma_arena" } else if a.gpu { "gpu_arena" } else { "task_arena" });
+                if self.user_mode && (a.task_stack.is_some() || a.dma || a.gpu || a.qpu) {
+                    self.user_ban(a.span, if a.dma { "dma_arena" } else if a.gpu { "gpu_arena" } else if a.qpu { "qpu_arena" } else { "task_arena" });
                 }
             }
         }
@@ -1018,6 +1103,16 @@ impl<'p> Sema<'p> {
                         continue;
                     }
                     let ty = self.resolve_type(&f.ty, false, &HashMap::new());
+                    if self.has_qubit(&ty) {
+                        let (ja, en) = if s.attrs.iter().any(|a| a.name == "wire") {
+                            (format!("ワイヤ構造体 `{}` のフィールド", s.name), format!("a field of the wire struct `{}`", s.name))
+                        } else if s.attrs.iter().any(|a| a.name == "stable_abi") {
+                            (format!("ABI を固定した構造体 `{}`（#[stable_abi]）のフィールド", s.name), format!("a field of the `#[stable_abi]` struct `{}`", s.name))
+                        } else {
+                            (format!("構造体 `{}` のフィールド", s.name), format!("a field of the struct `{}`", s.name))
+                        };
+                        self.f2712(f.ty.span(), &ja, &en);
+                    }
                     if let Ty::Ref(..) = ty {
                         self.err(
                             Diag::error(
@@ -1527,6 +1622,10 @@ impl<'p> Sema<'p> {
                 let it = self.resolve_type(inner, false, env);
                 match it {
                     Ty::Err => Ty::Err,
+                    ref t if self.has_qubit(t) => {
+                        self.f2712(*span, "own（ヒープ）", "an own (the heap)");
+                        Ty::Err
+                    }
                     ref t if Tables::ownable(t) => Ty::Own(Box::new(it)),
                     other => {
                         let d = self.t.display(&other);
@@ -1640,7 +1739,7 @@ impl<'p> Sema<'p> {
                                     }
                                     tys.push(it);
                                 }
-                                GenericArg::Arena(_, sp) => {
+                                GenericArg::Arena(_, sp) | GenericArg::Int(_, sp) => {
                                     self.err(Diag::error("F0107", *sp, "`Result` の引数は型です", "the arguments of `Result` must be types"));
                                     return Ty::Err;
                                 }
@@ -1675,7 +1774,7 @@ impl<'p> Sema<'p> {
                                 }
                                 Ty::Option(Box::new(it))
                             }
-                            GenericArg::Arena(_, sp) => {
+                            GenericArg::Arena(_, sp) | GenericArg::Int(_, sp) => {
                                 self.err(Diag::error("F0107", *sp, "`Option` の引数は型です", "the argument of `Option` must be a type"));
                                 Ty::Err
                             }
@@ -1728,6 +1827,92 @@ impl<'p> Sema<'p> {
                             None => Ty::Err,
                         }
                     }
+                    // qpu_arena の量子ビットと引換券（文脈依存: 同じ名前の構造体があればそちら） / the qubit and the ticket of a
+                    // qpu_arena (contextual: a struct of the same name wins)
+                    "Qubit" | "QpuFence" if !self.t.struct_by_name.contains_key(name.as_str()) => {
+                        let a = match args.first() {
+                            Some(GenericArg::Arena(a, sp)) if args.len() == 1 => self.resolve_arena_arg(a, *sp, env),
+                            Some(GenericArg::Type(TypeExpr::Path { name: n, args: ta, span: sp })) if args.len() == 1 && ta.is_empty() => self.resolve_arena_arg(n, *sp, env),
+                            _ => {
+                                self.err(Diag::error("F0107", *span, format!("`{}` には qpu_arena の名前が 1 つ必要です（`{}<@名前>`）", name, name), format!("`{}` takes one qpu_arena name (`{}<@name>`)", name, name)));
+                                None
+                            }
+                        };
+                        match a {
+                            Some(x) if self.t.arenas[x].qpu => {
+                                if name == "Qubit" {
+                                    Ty::Qubit(x)
+                                } else {
+                                    Ty::QpuFence(x)
+                                }
+                            }
+                            Some(x) => {
+                                let n = self.t.arenas[x].name.clone();
+                                self.err(
+                                    Diag::error("F2711", *span, format!("`{}` は qpu_arena ではありません（`{}<..>` は qpu_arena のものです）", n, name), format!("`{}` is not a qpu_arena (`{}<..>` belongs to a qpu_arena)", n, name))
+                                        .hint("量子ビットの表は `qpu_arena 名前: Qubit[容量];` で宣言します。ふつうの表のハンドルは `Id<..>` です", "declare a table of qubits with `qpu_arena name: Qubit[capacity];`; handles of an ordinary table are `Id<..>`"),
+                                );
+                                Ty::Err
+                            }
+                            None => Ty::Err,
+                        }
+                    }
+                    // 連続した N 本の量子ビットのレジスタ `QReg<@q, N>`（文脈依存: 同じ名前の構造体があればそちら）。N は 1〜4096 の
+                    // コンパイル時の整数で、表の容量を超えない（F2710）
+                    // a register of N contiguous qubits `QReg<@q, N>` (contextual: a struct of the same name wins); N is a
+                    // compile-time integer in 1..=4096 that fits in the table (F2710)
+                    "QReg" if !self.t.struct_by_name.contains_key(name.as_str()) => {
+                        let a = match args.first() {
+                            Some(GenericArg::Arena(a, sp)) if args.len() == 2 => self.resolve_arena_arg(a, *sp, env),
+                            Some(GenericArg::Type(TypeExpr::Path { name: n, args: ta, span: sp })) if args.len() == 2 && ta.is_empty() => self.resolve_arena_arg(n, *sp, env),
+                            _ => {
+                                self.err(Diag::error("F0107", *span, "`QReg` には qpu_arena の名前と量子ビットの数が要ります（`QReg<@名前, N>`）", "`QReg` takes a qpu_arena name and a number of qubits (`QReg<@name, N>`)"));
+                                return Ty::Err;
+                            }
+                        };
+                        let n = match args.get(1) {
+                            Some(GenericArg::Int(v, sp)) => Some((*v as i128, *sp)),
+                            Some(GenericArg::Type(TypeExpr::Path { name: c, args: ca, span: sp })) if ca.is_empty() => match self.t.static_by_name.get(c).copied() {
+                                Some(si) => self.eval_static_int(si).map(|v| (v, *sp)),
+                                None => None,
+                            },
+                            _ => None,
+                        };
+                        let Some((n, nsp)) = n else {
+                            self.err(Diag::error("F0107", *span, "`QReg<@名前, N>` の N は整数か整数の定数（static）です", "the N of `QReg<@name, N>` must be an integer or an integer constant (static)"));
+                            return Ty::Err;
+                        };
+                        match a {
+                            Some(x) if self.t.arenas[x].qpu => {
+                                if n < 1 || n > QPU_CAP_MAX as i128 {
+                                    self.err(
+                                        Diag::error("F2710", nsp, format!("量子レジスタ `QReg<.., {}>` の量子ビットの数は 1〜{} の範囲外です", n, QPU_CAP_MAX), format!("the qubit count of the register `QReg<.., {}>` is outside 1..={}", n, QPU_CAP_MAX))
+                                            .hint("1 本だけなら `Qubit<..>` を使います", "for a single qubit use `Qubit<..>`"),
+                                    );
+                                    return Ty::Err;
+                                }
+                                let cap = self.t.arenas[x].cap as i128;
+                                if cap > 0 && n > cap {
+                                    let an = self.t.arenas[x].name.clone();
+                                    self.err(
+                                        Diag::error("F2710", nsp, format!("量子レジスタの {} 本は qpu_arena `{}` の容量 {} を超えます（確保はいつも None になります）", n, an, cap), format!("a register of {} qubits exceeds the capacity {} of the qpu_arena `{}` (its allocation would always give None)", n, cap, an))
+                                            .hint("qpu_arena の容量（`qpu_arena 名前: Qubit[容量];`）を増やすか、レジスタを小さくしてください", "raise the capacity of the qpu_arena (`qpu_arena name: Qubit[capacity];`) or use a smaller register"),
+                                    );
+                                    return Ty::Err;
+                                }
+                                Ty::QReg(x, n as u32)
+                            }
+                            Some(x) => {
+                                let an = self.t.arenas[x].name.clone();
+                                self.err(
+                                    Diag::error("F2711", *span, format!("`{}` は qpu_arena ではありません（`QReg<..>` は qpu_arena のものです）", an), format!("`{}` is not a qpu_arena (`QReg<..>` belongs to a qpu_arena)", an))
+                                        .hint("量子ビットの表は `qpu_arena 名前: Qubit[容量];` で宣言します。ふつうの表のハンドルは `Id<..>` です", "declare a table of qubits with `qpu_arena name: Qubit[capacity];`; handles of an ordinary table are `Id<..>`"),
+                                );
+                                Ty::Err
+                            }
+                            None => Ty::Err,
+                        }
+                    }
                     "Id" => {
                         if args.len() != 1 {
                             self.err(Diag::error("F0107", *span, "`Id` にはアリーナ引数が 1 つ必要です（`Id<@名前>`）", "`Id` takes exactly one arena argument (`Id<@name>`)"));
@@ -1735,6 +1920,10 @@ impl<'p> Sema<'p> {
                         }
                         match &args[0] {
                             GenericArg::Arena(a, sp) => self.resolve_arena_arg(a, *sp, env).map(Ty::Id).unwrap_or(Ty::Err),
+                            GenericArg::Int(_, sp) => {
+                                self.err(Diag::error("F2104", *sp, "`Id` の引数はアリーナの名前です（`Id<名前>`）", "the argument of `Id` must be an arena name (`Id<name>`)"));
+                                Ty::Err
+                            }
                             GenericArg::Type(t) => {
                                 self.err(Diag::error(
                                     "F2104",
@@ -1847,6 +2036,10 @@ impl<'p> Sema<'p> {
                     self.err(Diag::error("F0107", t.span(), "ここにはアリーナの名前を書きます", "an arena name is expected here"));
                     return Ty::Err;
                 }
+                GenericArg::Int(_, sp) => {
+                    self.err(Diag::error("F0107", *sp, "ここにはアリーナの名前を書きます", "an arena name is expected here"));
+                    return Ty::Err;
+                }
             }
         }
         self.alias_depth += 1;
@@ -1862,7 +2055,48 @@ impl<'p> Sema<'p> {
             Some(RegionRef::Arena(x)) => *x,
             _ => return,
         };
+        // qpu_arena: スロットはプラットフォーム層が割り当てた装置の量子ビット番号と本数（u64 の [本数 32 | 番号 32]）。容量は
+        // 1〜4096（F2710）
+        // qpu_arena: a slot holds the device qubit number and count the platform layer assigned (a u64 [count 32 | number 32]);
+        // the capacity is 1 to 4096 (F2710)
+        if a.qpu {
+            let cap = self.const_u64(&a.cap, "qpu_arena の容量", "the qpu_arena capacity").unwrap_or(1);
+            if cap == 0 || cap > QPU_CAP_MAX {
+                self.err(
+                    Diag::error(
+                        "F2710",
+                        a.cap.span,
+                        format!("qpu_arena `{}` の容量 {} は 1〜{} の範囲外です（論理量子ビットの数）", a.name, cap, QPU_CAP_MAX),
+                        format!("the capacity {} of the qpu_arena `{}` is outside 1..={} (the number of logical qubits)", cap, a.name, QPU_CAP_MAX),
+                    )
+                    .hint("容量は同時に持てる量子ビットの数です。PC の状態ベクトルのシミュレータが同時に持てるのは 16 本までで、それを超える確保は None になります", "the capacity is how many qubits may be held at once; the state-vector simulator on the PC holds at most 16 at a time, and allocations past that give None"),
+                );
+            }
+            self.t.arenas[ai].elem = Ty::Int(IntTy::U64);
+            self.t.arenas[ai].cap = cap.clamp(1, QPU_CAP_MAX) as u32;
+            return;
+        }
         let elem = self.resolve_type(&a.elem, false, &HashMap::new());
+        if self.has_qubit(&elem) {
+            let kind = if a.gc && a.shared {
+                "shared gc_arena"
+            } else if a.gc {
+                "gc_arena"
+            } else if a.shared {
+                "shared arena"
+            } else if a.dma {
+                "dma_arena"
+            } else if a.gpu {
+                "gpu_arena"
+            } else if a.task_stack.is_some() {
+                "task_arena"
+            } else if a.bump {
+                "bump_arena"
+            } else {
+                "arena"
+            };
+            self.f2712(a.elem.span(), &format!("{} `{}` の要素", kind, a.name), &format!("an element of the {} `{}`", kind, a.name));
+        }
         match &elem {
             Ty::Ref(..) => {
                 self.err(Diag::error("F0515", a.elem.span(), "アリーナの要素に参照は置けません", "arena elements cannot be references"));
@@ -1905,6 +2139,20 @@ impl<'p> Sema<'p> {
                     format!("arena capacity {} is outside 1..={} (an Id's index has at most 24 bits)", cap, ARENA_CAP_MAX),
                 )
                 .hint("大きな表は複数のアリーナに分けてください", "split a larger table into several arenas"),
+            );
+        }
+        // 32 ビットの CPU: Id = [世代 32-K | 添字 K] を汎用レジスタ 1 本に収め、K は 20 まで（世代に 12 ビット = 1 スロット
+        // 4,095 回を残す）/ a 32-bit CPU: Id = [generation 32-K | index K] in one general register, K up to 20 (leaving 12
+        // generation bits = 4,095 reuses per slot)
+        if self.ilp32 && cap > crate::driver::ARENA_CAP_MAX_ILP32 && cap <= ARENA_CAP_MAX {
+            self.err(
+                Diag::error(
+                    "F2105",
+                    a.cap.span,
+                    format!("32 ビットのターゲットでは、アリーナの容量 {} は 1〜{} の範囲外です（Id の添字は 20 ビットまで、世代に 12 ビット以上を残す）", cap, crate::driver::ARENA_CAP_MAX_ILP32),
+                    format!("on a 32-bit target the arena capacity {} is outside 1..={} (an Id's index has at most 20 bits, leaving at least 12 generation bits)", cap, crate::driver::ARENA_CAP_MAX_ILP32),
+                )
+                .hint("大きな表は複数のアリーナに分けてください（64 ビットのターゲットの上限は 2^24）", "split a larger table into several arenas (the limit on 64-bit targets is 2^24)"),
             );
         }
         self.t.arenas[ai].elem = elem;
@@ -2247,7 +2495,9 @@ impl<'p> Sema<'p> {
             None => return,
         };
         let ty = self.resolve_type(&s.ty, false, &HashMap::new());
-        if self.t.needs_drop(&ty) {
+        if self.has_qubit(&ty) {
+            self.f2712(s.ty.span(), "static", "a static");
+        } else if self.t.needs_drop(&ty) {
             self.err(Diag::error(
                 "F2302",
                 s.ty.span(),
@@ -2476,10 +2726,46 @@ impl<'p> Sema<'p> {
             }
     }
 
+    /// `Qubit<..>`・`QReg<..>` を（推移的に、値として）含む型か / whether a type holds a `Qubit<..>` or `QReg<..>`
+    /// (transitively, by value)
+    pub fn has_qubit(&self, t: &Ty) -> bool {
+        self.has_qubit_d(t, 0)
+    }
+    fn has_qubit_d(&self, t: &Ty, d: u32) -> bool {
+        d < 32
+            && match t {
+                Ty::Qubit(_) | Ty::QReg(..) => true,
+                Ty::Option(i) | Ty::Own(i) | Ty::Array(i, _) | Ty::DmaOwn(i) | Ty::User(i) => self.has_qubit_d(i, d + 1),
+                Ty::Result(a, b) => self.has_qubit_d(a, d + 1) || self.has_qubit_d(b, d + 1),
+                Ty::Struct(s) => self.t.structs[*s].fields.iter().any(|f| self.has_qubit_d(&f.ty, d + 1)),
+                _ => false,
+            }
+    }
+
+    /// F2712: `Qubit<..>` は保存できない（ローカル・引数・戻り値と、その Option・配列だけ）。構造体（`#[wire]`・
+    /// `#[stable_abi]` を含む）・アリーナの要素（shared arena・gc_arena を含む）・own・チャネル・static には置けない
+    /// F2712: a `Qubit<..>` cannot be stored (locals, parameters, return values and Options / arrays of them only); it
+    /// cannot live in a struct (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena
+    /// included), an own, a channel or a static
+    fn f2712(&mut self, sp: Span, where_ja: &str, where_en: &str) {
+        self.err(
+            Diag::error(
+                "F2712",
+                sp,
+                format!("`Qubit<..>`・`QReg<..>` は{}に保存できません（量子ビットのハンドルは第二級の移動専用の値: ローカル・引数・戻り値と、その Option・配列だけ）", where_ja),
+                format!("a `Qubit<..>` or `QReg<..>` cannot be stored in {} (a qubit handle is a second-class move-only value: locals, parameters, return values and Options / arrays of them only)", where_en),
+            )
+            .hint(
+                "保存すると、複製不可能定理（量子ビットは 1 つの持ち主だけ）を移動検査が追えなくなり、ワイヤ・ABI・共有の表・GC を通して同じ量子ビットが 2 か所から触れてしまいます。量子ビットはローカルに持ち、測定した古典ビット（u8）を保存してください",
+                "stored, the move checker could no longer follow the no-cloning theorem (one owner per qubit), and a wire format, an ABI, a shared table or the GC would let two places reach the same qubit; keep qubits in locals and store the measured classical bits (u8)",
+            ),
+        );
+    }
+
     /// `Dma<..>` を（推移的に）含む型か / whether a type contains a `Dma<..>` (transitively)
     pub fn has_dma(&self, t: &Ty) -> bool {
         match t {
-            Ty::Dma(_) | Ty::GpuBuf(_) => true,
+            Ty::Dma(_) | Ty::GpuBuf(_) | Ty::Qubit(_) | Ty::QReg(..) => true,
             Ty::Option(i) | Ty::Own(i) | Ty::Array(i, _) => self.has_dma(i),
             Ty::Struct(s) => self.t.structs[*s].fields.iter().any(|f| self.has_dma(&f.ty)),
             _ => false,
@@ -2825,7 +3111,11 @@ impl<'p> Sema<'p> {
         if self.user_mode {
             self.user_ban(c.span, "chan");
         }
-        let elem = self.resolve_type(&c.elem, true, &HashMap::new());
+        let mut elem = self.resolve_type(&c.elem, true, &HashMap::new());
+        if self.has_qubit(&elem) {
+            self.f2712(c.elem.span(), "チャネルの要素", "a channel element");
+            elem = Ty::Err;
+        }
         let cap = self.const_u64(&c.cap, "チャネルの容量", "the channel capacity").unwrap_or(2);
         if !cap.is_power_of_two() || cap < 2 || cap > 65536 {
             self.err(
@@ -2910,6 +3200,14 @@ impl<'p> Sema<'p> {
                         .hint("CPU で走らせるカーネルは FASCON_GPU_KERNEL(番号) で登録したものです（登録が無い番号は何もしない）。装置へ出すときは `--gpu=off` を外してください", "the kernels run on the CPU are the ones registered with FASCON_GPU_KERNEL(id) (an unregistered id does nothing); drop `--gpu=off` to offload"),
                 );
             }
+            // `--qpu=off`（F2713: 状態ベクトルのシミュレータも QPU も使わず、スタブで動かす） / `--qpu=off` (F2713: neither the
+            // state-vector simulator nor a QPU; a stub runs instead)
+            if a.qpu && crate::universal::QPU_OFF.load(std::sync::atomic::Ordering::Relaxed) && !self.prog.items.iter().any(|it| matches!(it, Item::Arena(d) if d.name == a.name && d.allow_qpu_stub)) {
+                errs.push(
+                    Diag::warning("F2713", a.span, format!("`--qpu=off` なので qpu_arena `{}` は QPU にもシミュレータにも出しません（スタブ: ゲートは何もせず、測定はいつも 0 を返します）", a.name), format!("with `--qpu=off` the qpu_arena `{}` goes neither to a QPU nor to the simulator (a stub: gates do nothing and measurements always give 0)", a.name))
+                        .hint("dispatch は FASCON_QPU_CIRCUIT(番号) で登録した回路を、呼んだコアのスタブの上でその場で走らせ、すぐ完了します。量子の結果が要るときは `--qpu=off` を外してください（PC では状態ベクトルのシミュレータが動きます）", "dispatch runs the circuit registered with FASCON_QPU_CIRCUIT(id) in place on the calling core, on the stub, and completes at once; drop `--qpu=off` when you need quantum results (on the PC the state-vector simulator runs)"),
+                );
+            }
             if a.dma && !self.is_pod(&a.elem) && !a.elem.is_err() {
                 let d = self.t.display(&a.elem);
                 errs.push(
@@ -2924,6 +3222,10 @@ impl<'p> Sema<'p> {
                 errs.push(Diag::error("F2701", s.span, format!("ワイヤ構造体 `{}` に `#[repr(align(N))]` は付けられません（整列は 1 です）", s.name), format!("the wire struct `{}` cannot take `#[repr(align(N))]` (its alignment is 1)", s.name)));
             }
             for f in &s.fields {
+                // 量子ビットを含むフィールドは F2712 だけを出す / a field holding a qubit gets F2712 only
+                if self.has_qubit(&f.ty) {
+                    continue;
+                }
                 let ok = match &f.ty {
                     Ty::Int(_) | Ty::Err => true,
                     Ty::Array(e, _) => match &**e {
@@ -3936,6 +4238,13 @@ impl<'p> Sema<'p> {
                         r
                     }
                     ForIter::Arena(a, sp) => match self.t.regions.get(a) {
+                        Some(RegionRef::Arena(x)) if self.t.arenas[*x].qpu => {
+                            self.err(
+                                Diag::error("F2711", *sp, format!("qpu_arena `{}` は for で回せません（量子ビットの状態は読めず、スロットに届くのは移動専用のハンドル `Qubit<{}>` だけです）", a, a), format!("the qpu_arena `{}` cannot be iterated (qubit states cannot be read; slots are reached only through the move-only handle `Qubit<{}>`)", a, a))
+                                    .hint("量子ビットはローカル（か Option の配列）に持ち、それぞれにゲートを掛けてください。数だけなら `.len()` で分かります", "keep the qubits in locals (or an array of Options) and apply gates to each; `.len()` tells how many there are"),
+                            );
+                            Ty::Err
+                        }
                         Some(RegionRef::Arena(x)) if self.t.arenas[*x].gpu => {
                             self.err(
                                 Diag::error("F2706", *sp, format!("gpu_arena `{}` は for で回せません（装置へ貸し出し中のスロットがあり、スロットに届くのは移動専用のハンドル `GpuBuf<{}>` だけです）", a, a), format!("the gpu_arena `{}` cannot be iterated (some slots may be lent to the device; slots are reached only through the move-only handle `GpuBuf<{}>`)", a, a))
@@ -4428,6 +4737,17 @@ impl<'p> Sema<'p> {
                 // gpu_arena: 添字はハンドル `GpuBuf<名前>`（CPU が持っている間だけ。dispatch で消え、reclaim で戻る）
                 // a gpu_arena is indexed by its handle `GpuBuf<name>` (only while the CPU owns it: dispatch consumes it,
                 // reclaim gives it back)
+                // qpu_arena: 量子ビットの状態は読めない（測定でしか古典ビットにならない） / a qpu_arena cannot be indexed (a
+                // qubit state becomes a classical bit through measurement only)
+                Some(RegionRef::Arena(a)) if self.t.arenas[a].qpu => {
+                    self.check_expr_noref(idx);
+                    let an = self.t.arenas[a].name.clone();
+                    self.err(
+                        Diag::error("F2711", e.span, format!("qpu_arena `{}` のスロットは `{}[q]` で読み書きできません（量子ビットの状態は測定でしか取り出せず、スロットの値は装置の番号です）", an, an), format!("the slots of the qpu_arena `{}` cannot be read or written as `{}[q]` (a qubit state comes out only through measurement, and a slot holds a device number)", an, an))
+                            .hint(format!("ゲートは `{}.h(&mut q)`、測定は `{}.measure(q)`（u8 の 0 / 1）です", an, an), format!("apply gates with `{}.h(&mut q)` and measure with `{}.measure(q)` (a u8, 0 or 1)", an, an)),
+                    );
+                    return Ty::Err;
+                }
                 Some(RegionRef::Arena(a)) if self.t.arenas[a].gpu => {
                     let it = self.check_expr(idx, Some(&Ty::GpuBuf(a)));
                     let ir = self.resolve(&it);
@@ -4810,6 +5130,9 @@ impl<'p> Sema<'p> {
             "clock_mono_ns" => Builtin::ClockMonoNs,
             "cpu_this" => Builtin::CpuThis,
             "fault" => Builtin::Fault,
+            "select" => Builtin::Select,
+            "declassify" => Builtin::Declassify,
+            "random_bytes" => Builtin::RandomBytes,
             _ => {
                 let hint = if self.t.struct_by_name.contains_key(callee) {
                     (format!("構造体は `{} {{ フィールド: 値 }}` で作ります", callee), format!("build a struct with `{} {{ field: value }}`", callee))
@@ -5114,6 +5437,55 @@ impl<'p> Sema<'p> {
                     self.expect_ty(a.span, &Ty::Int(IntTy::I64), &t);
                 }
                 Ty::Fault
+            }
+            // `select(cond, a, b)`: cond は bool、a と b は同じ整数か bool の型（配列は要素ごとに選ぶ）
+            // `select(cond, a, b)`: cond is a bool; a and b share one integer or bool type (select arrays element by element)
+            Builtin::Select => {
+                want(3, self);
+                if let Some(c) = args.first() {
+                    let ct = self.check_expr(c, Some(&Ty::Bool));
+                    self.expect_ty(c.span, &Ty::Bool, &ct);
+                }
+                let mut t = Ty::Err;
+                if let Some(a) = args.get(1) {
+                    let at = self.check_expr(a, exp.filter(|x| x.is_int() || **x == Ty::Bool));
+                    t = self.resolve(&at);
+                    if t.is_int() {
+                        t = self.want_int(&at);
+                    }
+                }
+                if let Some(b2) = args.get(2) {
+                    let bt = self.check_expr(b2, Some(&t));
+                    self.expect_ty(b2.span, &t, &bt);
+                }
+                let rt = self.resolve(&t);
+                if !(rt.is_int() || rt == Ty::Bool || rt.is_err()) {
+                    let d = self.t.display(&rt);
+                    self.err(
+                        Diag::error("F3304", e.span, format!("`select` は整数か bool を選びます（`{}` は不可）", d), format!("`select` chooses between integers or bools (not `{}`)", d))
+                            .hint("配列は要素ごとに `out[i] = select(c, a[i], b[i]);` と書いてください", "select arrays element by element: `out[i] = select(c, a[i], b[i]);`"),
+                    );
+                }
+                rt
+            }
+            // `declassify(v)`: 値の型はそのまま（秘密の印だけを外す） / the type is unchanged (only the secret mark goes)
+            Builtin::Declassify => {
+                want(1, self);
+                match args.first() {
+                    Some(a) => {
+                        let t = self.check_expr(a, exp);
+                        self.resolve(&t)
+                    }
+                    None => Ty::Err,
+                }
+            }
+            // `random_bytes(&mut buf)`: buf は `[u8; N]` か `&mut [u8]` の窓 / buf is a `[u8; N]` or a `&mut [u8]` window
+            Builtin::RandomBytes => {
+                want(1, self);
+                if let Some(a) = args.first() {
+                    self.check_slice_arg(a, true);
+                }
+                Ty::Result(Box::new(Ty::Unit), Box::new(Ty::Fault))
             }
             Builtin::MmioRead(bits) | Builtin::MmioWrite(bits) => {
                 if self.in_bypass == 0 {
@@ -5550,6 +5922,21 @@ impl<'p> Sema<'p> {
             }
         };
         let kind_ty: Option<(MethodKind, Ty)> = match (method, &base_val) {
+            // 量子ビットは複製できない（複製不可能定理） / qubits cannot be cloned (the no-cloning theorem)
+            ("clone", t) if self.has_qubit(t) => {
+                for a in args {
+                    self.check_expr_noref(a);
+                }
+                let d = self.t.display(t);
+                self.err(
+                    Diag::error("F0599", msp, format!("`{}` は複製できません（量子ビットに `.clone()` はありません: 複製不可能定理）", d), format!("`{}` cannot be cloned (qubits have no `.clone()`: the no-cloning theorem)", d))
+                        .hint(
+                            "量子ビットの状態は写せません。同じ状態が 2 つ要るなら、同じゲートの列を 2 つの量子ビットに掛けてください（もつれさせたいなら CX）",
+                            "a qubit state cannot be copied; if you need the same state twice, apply the same gate sequence to two qubits (use CX to entangle them)",
+                        ),
+                );
+                return Ty::Err;
+            }
             ("clone", t) if !t.is_err() => {
                 nargs(0, self);
                 let out = match &rr {
@@ -5619,7 +6006,7 @@ impl<'p> Sema<'p> {
                 nargs(0, self);
                 Some((MethodKind::ArrLen, Ty::Int(IntTy::Usize)))
             }
-            ("index", Ty::Id(_)) | ("index", Ty::Dma(_)) | ("index", Ty::GpuBuf(_)) => {
+            ("index", Ty::Id(_)) | ("index", Ty::Dma(_)) | ("index", Ty::GpuBuf(_)) | ("index", Ty::Qubit(_)) | ("index", Ty::QReg(..)) => {
                 nargs(0, self);
                 Some((MethodKind::IdIndex, Ty::Int(IntTy::U32)))
             }
@@ -5795,6 +6182,43 @@ impl<'p> Sema<'p> {
         }
     }
 
+    /// 移動専用のハンドル（GpuBuf・Dma）を消す操作（gpu_arena の dispatch・free、dma_arena の lend・free）は、値で渡された
+    /// ハンドルだけを取る（F0507）。借りた引数や Option の場所の束縛（`if let Some(h) = slot`）を通して渡すと、装置へ渡した・
+    /// 解放したハンドルが持ち主の手元に残るため（量子ビットの measure と同じ規則。正誤表の 5）
+    /// operations that consume a move-only handle (dispatch and free of a gpu_arena, lend and free of a dma_arena) take it
+    /// by value only (F0507): handed on through a borrowed parameter or a binding of an Option place (`if let Some(h) =
+    /// slot`), the handle would stay with its owner after the device or the arena took it (the rule of measure for qubits;
+    /// item 5 of the errata)
+    fn handle_by_value(&mut self, x: &Expr, got: &Ty, a: usize, method: &str) {
+        // `&h` と書いた引数は、参照を作る場所の規則（F0515）がすでに止める / an argument written `&h` is already stopped
+        // by the rule on where references are made (F0515)
+        if !matches!(got, Ty::Ref(..)) || matches!(x.kind, ExprKind::Ref { .. }) {
+            return;
+        }
+        let sp = x.span;
+        let same = match got.strip_ref() {
+            Ty::GpuBuf(b) | Ty::Dma(b) => *b == a,
+            _ => false,
+        };
+        if !same {
+            return;
+        }
+        let an = self.t.arenas[a].name.clone();
+        let d = self.t.display(got.strip_ref());
+        self.err(
+            Diag::error(
+                "F0507",
+                sp,
+                format!("参照から `{}` の値を移動できません（`{}.{}` はハンドルを消すので、持ち主が値で渡します）", d, an, method),
+                format!("cannot move a `{}` value out of a reference (`{}.{}` consumes the handle, so its owner must pass it by value)", d, an, method),
+            )
+            .hint(
+                format!("引数なら `&mut {}` ではなく `{}`（値）で受け取ってください。Option の場所に入ったハンドルは `if let Some(h) = slot.take()` で取り出してから渡します（借りたまま渡すと、装置へ渡した・解放したハンドルが持ち主の手元に残ります）", d, d),
+                format!("for a parameter, take `{}` (by value) instead of `&mut {}`; a handle stored in an Option place is taken out first with `if let Some(h) = slot.take()` (handed on from a borrow, the handle would stay with its owner after the device or the arena took it)", d, d),
+            ),
+        );
+    }
+
     /// gpu_arena の引数の検査（F2706）: ハンドル `GpuBuf<@a>`（fence = false）か引換券 `GpuFence<@a>`（fence = true）で、
     /// 同じ gpu_arena のものでなければならない
     /// checks a gpu_arena argument (F2706): it must be the handle `GpuBuf<@a>` (fence = false) or the ticket
@@ -5825,6 +6249,510 @@ impl<'p> Sema<'p> {
         );
     }
 
+    /// qpu_arena の引数の検査（F2711）: 量子ビット `Qubit<@a>`（fence = false）か引換券 `QpuFence<@a>`（fence = true）で、
+    /// 同じ qpu_arena のものでなければならない
+    /// checks a qpu_arena argument (F2711): it must be the qubit `Qubit<@a>` (fence = false) or the ticket `QpuFence<@a>`
+    /// (fence = true) of this very qpu_arena
+    fn qpu_handle_ok(&mut self, sp: Span, a: usize, got: &Ty, fence: bool) {
+        let ok = match got.strip_ref() {
+            Ty::Qubit(b) => !fence && *b == a,
+            Ty::QpuFence(b) => fence && *b == a,
+            Ty::Err => true,
+            _ => false,
+        };
+        if ok {
+            return;
+        }
+        let an = self.t.arenas[a].name.clone();
+        let want = if fence { format!("QpuFence<{}>", an) } else { format!("Qubit<{}>", an) };
+        let d = self.t.display(got.strip_ref());
+        match got.strip_ref() {
+            Ty::Qubit(b) | Ty::QpuFence(b) if *b != a => {
+                let bn = self.t.arenas[*b].name.clone();
+                self.err(
+                    Diag::error("F2711", sp, format!("`{}` が要るところに、別の qpu_arena `{}` の `{}` が渡されています", want, bn, d), format!("`{}` is expected here, but `{}` of another qpu_arena, `{}`, is given", want, d, bn))
+                        .hint(
+                            "量子ビットと引換券は、出てきた qpu_arena の中だけで使えます（別の QPU の量子ビットどうしはもつれさせられません）",
+                            "qubits and tickets work only with the qpu_arena they came from (qubits of different QPUs cannot be entangled)",
+                        ),
+                );
+            }
+            Ty::QReg(..) => {
+                self.err(
+                    Diag::error("F2711", sp, format!("`{}` が要るところに量子レジスタ `{}` が渡されています", want, d), format!("`{}` is expected here, but the register `{}` is given", want, d))
+                        .hint(
+                            "レジスタの量子ビットには `_at` の付いたゲート（`h_at(&mut r, i)`・`cx_at(&mut r, 制御, 標的)`）を、レジスタ全体には measure_reg / reset_reg を使います",
+                            "for qubits of a register use the gates with `_at` (`h_at(&mut r, i)`, `cx_at(&mut r, control, target)`), and measure_reg / reset_reg for the whole register",
+                        ),
+                );
+            }
+            _ => {
+                self.err(
+                    Diag::error("F2711", sp, format!("`{}` が要るところに `{}`（型が違う）が渡されています", want, d), format!("`{}` is expected here, but `{}` (of a different type) is given", want, d))
+                        .hint(
+                            "量子ビット `Qubit<..>` は alloc が、引換券 `QpuFence<..>` は dispatch が返します。整数から作ることはできません",
+                            "qubits `Qubit<..>` come from alloc and tickets `QpuFence<..>` from dispatch; neither can be made from an integer",
+                        ),
+                );
+            }
+        }
+    }
+
+    /// ゲートの量子ビットの引数（`&mut q`、または `&mut Qubit<..>` の引数をそのまま渡す再借用） / a qubit argument of a gate
+    /// (`&mut q`, or a `&mut Qubit<..>` parameter passed on as a reborrow)
+    fn qpu_qubit_arg(&mut self, x: &Expr, a: usize, method: &str) {
+        let an = self.t.arenas[a].name.clone();
+        match &x.kind {
+            ExprKind::Ref { mutable, inner } => {
+                let it = self.check_expr(inner, None);
+                let ir = self.resolve(&it);
+                self.qpu_handle_ok(inner.span, a, &ir, false);
+                if !*mutable {
+                    self.err(Diag::error("F0596", x.span, format!("ゲート `{}.{}` は量子ビットを書き換えるので `&mut` で渡してください", an, method), format!("the gate `{}.{}` changes the qubit, so pass it with `&mut`", an, method)));
+                }
+                self.expr_ty[x.id as usize] = Ty::Ref(*mutable, Box::new(Ty::Qubit(a)));
+            }
+            ExprKind::Path(_) => {
+                let t = self.check_expr(x, None);
+                let declared = match self.res.get(&x.id) {
+                    Some(Res::Local(b)) => self.locals[*b as usize].as_ref().map(|l| l.ty.clone()),
+                    _ => None,
+                };
+                match declared {
+                    Some(Ty::Ref(m, inner)) => {
+                        let ir = self.resolve(&inner);
+                        self.qpu_handle_ok(x.span, a, &ir, false);
+                        if !m {
+                            self.err(Diag::error("F0596", x.span, "共有参照 `&Qubit<..>` ではゲートを掛けられません（`&mut` が要ります）", "a gate cannot be applied through a shared reference `&Qubit<..>` (`&mut` is needed)"));
+                        }
+                        self.expr_ty[x.id as usize] = Ty::Ref(m, Box::new(ir));
+                    }
+                    _ => {
+                        let r = self.resolve(&t);
+                        if let Ty::Qubit(_) = r {
+                            self.err(
+                                Diag::error("F0308", x.span, format!("ゲート `{}.{}` には量子ビットを `&mut` で渡します（値で渡すとその量子ビットが消えます）", an, method), format!("pass the qubit to the gate `{}.{}` with `&mut` (passing it by value would consume it)", an, method))
+                                    .hint("`&mut q` と書いてください。値で受け取って消すのは measure と reset だけです", "write `&mut q`; only measure and reset take a qubit by value and consume it"),
+                            );
+                        } else {
+                            self.qpu_handle_ok(x.span, a, &r, false);
+                        }
+                    }
+                }
+            }
+            _ => {
+                let t = self.check_expr_noref(x);
+                let r = self.resolve(&t);
+                if !r.is_err() {
+                    self.err(
+                        Diag::error("F0308", x.span, format!("ゲート `{}.{}` には量子ビットの場所（変数・配列の要素）を `&mut` で渡します", an, method), format!("pass a qubit place (a variable or an array element) to the gate `{}.{}` with `&mut`", an, method)),
+                    );
+                }
+            }
+        }
+    }
+
+    /// 量子レジスタの引数の型の食い違い（F2711） / a mismatched register argument (F2711)
+    fn qpu_reg_mismatch(&mut self, sp: Span, a: usize, got: &Ty) {
+        let an = self.t.arenas[a].name.clone();
+        let d = self.t.display(got.strip_ref());
+        match got.strip_ref() {
+            Ty::QReg(b, _) if *b != a => {
+                let bn = self.t.arenas[*b].name.clone();
+                self.err(
+                    Diag::error("F2711", sp, format!("`QReg<{}, ..>` が要るところに、別の qpu_arena `{}` の `{}` が渡されています", an, bn, d), format!("`QReg<{}, ..>` is expected here, but `{}` of another qpu_arena, `{}`, is given", an, d, bn))
+                        .hint("量子レジスタは、出てきた qpu_arena の中だけで使えます（別の QPU の量子ビットどうしはもつれさせられません）", "a register works only with the qpu_arena it came from (qubits of different QPUs cannot be entangled)"),
+                );
+            }
+            Ty::Qubit(_) => {
+                self.err(
+                    Diag::error("F2711", sp, format!("`QReg<{}, ..>` が要るところに、1 本の量子ビット `{}` が渡されています", an, d), format!("`QReg<{}, ..>` is expected here, but the single qubit `{}` is given", an, d))
+                        .hint("1 本の量子ビットには `_at` の付かないゲート（`h(&mut q)`・`cx(&mut a, &mut b)`）と measure / reset を使います", "for a single qubit use the gates without `_at` (`h(&mut q)`, `cx(&mut a, &mut b)`) and measure / reset"),
+                );
+            }
+            _ => {
+                self.err(
+                    Diag::error("F2711", sp, format!("`QReg<{}, ..>` が要るところに `{}`（型が違う）が渡されています", an, d), format!("`QReg<{}, ..>` is expected here, but `{}` (of a different type) is given", an, d))
+                        .hint("量子レジスタ `QReg<..>` は alloc_reg が返します。整数から作ることはできません", "registers `QReg<..>` come from alloc_reg; they cannot be made from an integer"),
+                );
+            }
+        }
+    }
+
+    /// `_at` のゲートのレジスタの引数（`&mut r`、または `&mut QReg<..>` の引数をそのまま渡す再借用）。N を返す
+    /// the register argument of an `_at` gate (`&mut r`, or a `&mut QReg<..>` parameter passed on as a reborrow);
+    /// returns N
+    fn qpu_reg_arg(&mut self, x: &Expr, a: usize, method: &str) -> Option<u32> {
+        let an = self.t.arenas[a].name.clone();
+        let (ty, sp, mutable) = match &x.kind {
+            ExprKind::Ref { mutable, inner } => {
+                let it = self.check_expr(inner, None);
+                (self.resolve(&it), inner.span, *mutable)
+            }
+            ExprKind::Path(_) => {
+                let t = self.check_expr(x, None);
+                let declared = match self.res.get(&x.id) {
+                    Some(Res::Local(b)) => self.locals[*b as usize].as_ref().map(|l| l.ty.clone()),
+                    _ => None,
+                };
+                match declared {
+                    Some(Ty::Ref(m, inner)) => (self.resolve(&inner), x.span, m),
+                    _ => {
+                        let r = self.resolve(&t);
+                        if let Ty::QReg(..) = r {
+                            self.err(
+                                Diag::error("F0308", x.span, format!("ゲート `{}.{}` にはレジスタを `&mut` で渡します（値で渡すとそのレジスタが消えます）", an, method), format!("pass the register to the gate `{}.{}` with `&mut` (passing it by value would consume it)", an, method))
+                                    .hint("`&mut r` と書いてください。値で受け取って消すのは measure_reg と reset_reg だけです", "write `&mut r`; only measure_reg and reset_reg take a register by value and consume it"),
+                            );
+                        } else if !r.is_err() {
+                            self.qpu_reg_mismatch(x.span, a, &r);
+                        }
+                        return None;
+                    }
+                }
+            }
+            _ => {
+                let t = self.check_expr_noref(x);
+                let r = self.resolve(&t);
+                if !r.is_err() {
+                    self.err(Diag::error("F0308", x.span, format!("ゲート `{}.{}` にはレジスタの場所（変数）を `&mut` で渡します", an, method), format!("pass a register place (a variable) to the gate `{}.{}` with `&mut`", an, method)));
+                }
+                return None;
+            }
+        };
+        match ty {
+            Ty::QReg(b, n) if b == a => {
+                if !mutable {
+                    self.err(Diag::error("F0596", x.span, format!("ゲート `{}.{}` はレジスタの量子ビットを書き換えるので `&mut` で渡してください", an, method), format!("the gate `{}.{}` changes qubits of the register, so pass it with `&mut`", an, method)));
+                }
+                self.expr_ty[x.id as usize] = Ty::Ref(mutable, Box::new(Ty::QReg(a, n)));
+                Some(n)
+            }
+            Ty::Err => None,
+            other => {
+                self.qpu_reg_mismatch(sp, a, &other);
+                None
+            }
+        }
+    }
+
+    /// measure_reg・reset_reg の引数: レジスタを値で受け取る（消える）。N を返す / the argument of measure_reg / reset_reg: the
+    /// register is taken by value (consumed); returns N
+    fn qpu_reg_value(&mut self, x: &Expr, a: usize, method: &str) -> Option<u32> {
+        let an = self.t.arenas[a].name.clone();
+        if let ExprKind::Ref { .. } = x.kind {
+            self.check_expr_noref(x);
+            self.err(
+                Diag::error("F0308", x.span, format!("`{}.{}` はレジスタを値で受け取って消します（`&` は要りません）", an, method), format!("`{}.{}` takes the register by value and consumes it (remove the `&`)", an, method))
+                    .hint("測定・リセットのあとのレジスタはもう使えません（複製不可能定理: 測定で状態は壊れます）", "the register cannot be used after measure_reg / reset_reg (no-cloning theorem: measurement destroys the state)"),
+            );
+            return None;
+        }
+        let t = self.check_expr(x, None);
+        match self.resolve(&t) {
+            Ty::QReg(b, n) if b == a => Some(n),
+            Ty::Ref(_, inner) if matches!(*inner, Ty::QReg(..)) => {
+                let d = self.t.display(&inner);
+                self.err(
+                    Diag::error("F0507", x.span, format!("参照から `{}` の値を移動できません（`{}.{}` はレジスタを消すので、持ち主が値で渡します）", d, an, method), format!("cannot move a `{}` value out of a reference (`{}.{}` consumes the register, so its owner must pass it by value)", d, an, method))
+                        .hint("引数なら `&mut QReg<..>` ではなく `QReg<..>`（値）で受け取るか、呼び出し側で測ってください", "for a parameter, take `QReg<..>` (by value) instead of `&mut QReg<..>`, or measure on the caller side"),
+                );
+                None
+            }
+            Ty::Err => None,
+            other => {
+                self.qpu_reg_mismatch(x.span, a, &other);
+                None
+            }
+        }
+    }
+
+    /// 量子ビットの添字（整数）。コンパイル時に決まる値（ローカルではない定数式）を返す / a qubit index (an integer); returns its
+    /// value when it is known at compile time (a constant expression, not a local)
+    fn qpu_index(&mut self, x: &Expr, an: &str, method: &str) -> Option<i128> {
+        let t = self.check_expr(x, None);
+        let r = self.want_int(&t);
+        if !r.is_int() && !r.is_err() {
+            let d = self.t.display(&r);
+            self.err(Diag::error("F0308", x.span, format!("`{}.{}` の量子ビットの添字は整数です（`{}` は不可）", an, method, d), format!("the qubit index of `{}.{}` must be an integer (not `{}`)", an, method, d)));
+            return None;
+        }
+        if let (ExprKind::Path(_), Some(Res::Local(_))) = (&x.kind, self.res.get(&x.id)) {
+            return None;
+        }
+        self.const_eval(x)
+    }
+
+    /// qpu_arena のメソッド: alloc / alloc_reg・量子ゲートと `_at` のゲート・measure / measure_reg・reset / reset_reg・dispatch・
+    /// reclaim・reclaim_wait・len・capacity
+    /// qpu_arena methods: alloc / alloc_reg, quantum gates and the `_at` gates, measure / measure_reg, reset / reset_reg,
+    /// dispatch, reclaim, reclaim_wait, len, capacity
+    fn check_qpu_method(&mut self, e: &Expr, a: usize, method: &str, msp: Span, args: &[Expr]) -> Ty {
+        let an = self.t.arenas[a].name.clone();
+        let nargs = |n: usize, s: &mut Sema| {
+            if args.len() != n {
+                s.err(Diag::error("F0061", e.span, format!("`{}.{}()` の引数は {} 個です", an, method, n), format!("`{}.{}()` takes {} argument(s)", an, method, n)));
+            }
+        };
+        let (k, t) = match method {
+            // 確保: |0> の量子ビット。装置の量子ビットが無ければ None / allocation: a qubit in |0>; None when the device has none left
+            "alloc" => {
+                nargs(0, self);
+                for x in args {
+                    self.check_expr_noref(x);
+                }
+                (MethodKind::QpuAlloc(a), Ty::Option(Box::new(Ty::Qubit(a))))
+            }
+            // レジスタの確保: 連続した N 本の |0..0>。N はコンパイル時の整数（1〜4096、表の容量以下: F2710）
+            // allocating a register: N contiguous qubits in |0..0>; N is a compile-time integer (1 to 4096, at most the
+            // table capacity: F2710)
+            "alloc_reg" => {
+                nargs(1, self);
+                let mut n = None;
+                if let Some(x) = args.first() {
+                    let t = self.check_expr(x, None);
+                    let r = self.want_int(&t);
+                    if r.is_int() || r.is_err() {
+                        n = self.const_u64(x, "量子レジスタの量子ビットの数", "the qubit count of a register");
+                    } else {
+                        let d = self.t.display(&r);
+                        self.err(Diag::error("F0308", x.span, format!("`{}.alloc_reg` の量子ビットの数は整数です（`{}` は不可）", an, d), format!("the qubit count of `{}.alloc_reg` must be an integer (not `{}`)", an, d)));
+                    }
+                    if let Some(v) = n {
+                        let cap = self.t.arenas[a].cap as u64;
+                        if v < 1 || v > QPU_CAP_MAX {
+                            self.err(
+                                Diag::error("F2710", x.span, format!("量子レジスタの量子ビットの数 {} は 1〜{} の範囲外です", v, QPU_CAP_MAX), format!("the qubit count {} of a register is outside 1..={}", v, QPU_CAP_MAX))
+                                    .hint("1 本だけなら `alloc()` で `Qubit<..>` を確保します", "for a single qubit allocate a `Qubit<..>` with `alloc()`"),
+                            );
+                            n = None;
+                        } else if cap > 0 && v > cap {
+                            self.err(
+                                Diag::error("F2710", x.span, format!("量子レジスタの {} 本は qpu_arena `{}` の容量 {} を超えます（確保はいつも None になります）", v, an, cap), format!("a register of {} qubits exceeds the capacity {} of the qpu_arena `{}` (the allocation would always give None)", v, cap, an))
+                                    .hint("qpu_arena の容量（`qpu_arena 名前: Qubit[容量];`）を増やすか、レジスタを小さくしてください", "raise the capacity of the qpu_arena (`qpu_arena name: Qubit[capacity];`) or use a smaller register"),
+                            );
+                            n = None;
+                        }
+                    }
+                }
+                for x in args.iter().skip(1) {
+                    self.check_expr_noref(x);
+                }
+                match n {
+                    Some(v) => (MethodKind::QpuAllocReg(a, v as u32), Ty::Option(Box::new(Ty::QReg(a, v as u32)))),
+                    None => return Ty::Err,
+                }
+            }
+            "len" => {
+                nargs(0, self);
+                (MethodKind::ArenaLen(a), Ty::Int(IntTy::Usize))
+            }
+            "capacity" => {
+                nargs(0, self);
+                (MethodKind::ArenaCapacity(a), Ty::Int(IntTy::Usize))
+            }
+            // 測定・リセット: 量子ビットを値で受け取って消す（以後の使用は F0382）。測定は古典ビット 0 / 1 を返す
+            // measure / reset: take the qubit by value and consume it (later use is F0382); measure returns the classical bit 0 / 1
+            "measure" | "reset" => {
+                nargs(1, self);
+                if let Some(x) = args.first() {
+                    if let ExprKind::Ref { .. } = x.kind {
+                        self.check_expr_noref(x);
+                        self.err(
+                            Diag::error("F0308", x.span, format!("`{}.{}` は量子ビットを値で受け取って消します（`&` は要りません）", an, method), format!("`{}.{}` takes the qubit by value and consumes it (remove the `&`)", an, method))
+                                .hint("測定・リセットのあとの量子ビットはもう使えません（複製不可能定理: 測定で状態は壊れます）", "the qubit cannot be used after measure / reset (no-cloning theorem: measurement destroys the state)"),
+                        );
+                    } else {
+                        let t = self.check_expr(x, Some(&Ty::Qubit(a)));
+                        let r = self.resolve(&t);
+                        if let Ty::Ref(..) = r {
+                            // 借りた量子ビットは持ち主のもの: 参照から取り出して消すことはできない / a borrowed qubit belongs to
+                            // its owner: it cannot be taken out of a reference and consumed
+                            let d = self.t.display(r.strip_ref());
+                            self.err(
+                                Diag::error("F0507", x.span, format!("参照から `{}` の値を移動できません（`{}.{}` は量子ビットを消すので、持ち主が値で渡します）", d, an, method), format!("cannot move a `{}` value out of a reference (`{}.{}` consumes the qubit, so its owner must pass it by value)", d, an, method))
+                                    .hint(
+                                        "引数なら `&mut Qubit<..>` ではなく `Qubit<..>`（値）で受け取るか、呼び出し側で測ってください。Option の場所に入った量子ビットは `if let Some(q) = slot.take()` で取り出してから渡します",
+                                        "for a parameter, take `Qubit<..>` (by value) instead of `&mut Qubit<..>`, or measure on the caller side; a qubit stored in an Option place is taken out first with `if let Some(q) = slot.take()`",
+                                    ),
+                            );
+                        } else if let Ty::QReg(b, _) = r {
+                            if b == a {
+                                self.err(
+                                    Diag::error("F2711", x.span, format!("`{}.{}` は 1 本の量子ビットを取ります（渡されたのはレジスタ `{}`）", an, method, self.t.display(&r)), format!("`{}.{}` takes a single qubit (a register `{}` is given)", an, method, self.t.display(&r)))
+                                        .hint("レジスタ全体は `measure_reg(r)`（u64 のビット列）・`reset_reg(r)` で手放します", "a whole register is given up with `measure_reg(r)` (a u64 of bits) or `reset_reg(r)`"),
+                                );
+                            } else {
+                                self.qpu_handle_ok(x.span, a, &r, false);
+                            }
+                        } else {
+                            self.qpu_handle_ok(x.span, a, &r, false);
+                        }
+                    }
+                }
+                if method == "measure" {
+                    (MethodKind::QpuMeasure(a), Ty::Int(IntTy::U8))
+                } else {
+                    (MethodKind::QpuReset(a), Ty::Unit)
+                }
+            }
+            // レジスタ全体の測定・リセット: 値で受け取って消す。measure_reg は量子ビット i の結果をビット i に並べた u64 を返す
+            // ので、64 本まで（F2710）
+            // measuring / resetting a whole register: taken by value and consumed; measure_reg returns a u64 with the result of
+            // qubit i in bit i, so at most 64 qubits (F2710)
+            "measure_reg" | "reset_reg" => {
+                nargs(1, self);
+                let n = match args.first() {
+                    Some(x) => self.qpu_reg_value(x, a, method),
+                    None => None,
+                };
+                for x in args.iter().skip(1) {
+                    self.check_expr_noref(x);
+                }
+                let Some(n) = n else { return Ty::Err };
+                if method == "measure_reg" {
+                    if n > 64 {
+                        self.err(
+                            Diag::error("F2710", msp, format!("`{}.measure_reg` は結果を u64 のビット列で返すので 64 本までです（このレジスタは {} 本）", an, n), format!("`{}.measure_reg` returns the bits in a u64, so it takes at most 64 qubits (this register has {})", an, n))
+                                .hint("64 本以下のレジスタに分けて測るか、結果が要らなければ `reset_reg` で手放します", "measure registers of 64 qubits or fewer, or give it up with `reset_reg` when the result is not needed"),
+                        );
+                    }
+                    (MethodKind::QpuMeasureReg(a, n), Ty::Int(IntTy::U64))
+                } else {
+                    (MethodKind::QpuResetReg(a, n), Ty::Unit)
+                }
+            }
+            // 量子回路のバッチ実行: FASCON_QPU_CIRCUIT(番号) で登録した回路を shots 回走らせる仕事を QPU へ出し、引換券を返す
+            // a batch circuit run: queue the circuit registered with FASCON_QPU_CIRCUIT(id) for `shots` shots and return a ticket
+            "dispatch" => {
+                nargs(2, self);
+                let u32t = Ty::Int(IntTy::U32);
+                for x in args.iter().take(2) {
+                    let t = self.check_expr(x, Some(&u32t));
+                    self.expect_ty(x.span, &u32t, &t);
+                }
+                for x in args.iter().skip(2) {
+                    self.check_expr_noref(x);
+                }
+                (MethodKind::QpuDispatch(a), Ty::QpuFence(a))
+            }
+            // 完了の確認: reclaim は待たない（終わっていれば true）、reclaim_wait は終わるまで待つ（Sleep 効果）
+            // completion: reclaim does not wait (true once done), reclaim_wait waits until done (the Sleep effect)
+            "reclaim" | "reclaim_wait" => {
+                nargs(1, self);
+                if let Some(x) = args.first() {
+                    let t = self.check_expr(x, Some(&Ty::QpuFence(a)));
+                    let r = self.resolve(&t);
+                    self.qpu_handle_ok(x.span, a, &r, true);
+                }
+                if method == "reclaim" {
+                    (MethodKind::QpuReclaim(a), Ty::Bool)
+                } else {
+                    (MethodKind::QpuReclaimWait(a), Ty::Unit)
+                }
+            }
+            // レジスタの量子ビットへのゲート `h_at(&mut r, i)`・`cx_at(&mut r, 制御, 標的)`・`rz_at(&mut r, i, 角度)`: レジスタは
+            // `&mut` で借りる。添字は実行時に範囲を確かめる（定数で範囲外なら F0608）。2 量子ビットのゲートで制御と標的が同じ
+            // 定数・同じ変数なら F2715（実行時に同じならパニック 0x0014）
+            // a gate on qubits of a register `h_at(&mut r, i)`, `cx_at(&mut r, control, target)`, `rz_at(&mut r, i, angle)`:
+            // the register is borrowed with `&mut`; indices are range-checked at run time (a constant out of range is
+            // F0608). A two-qubit gate whose control and target are the same constant or the same variable is F2715 (equal
+            // at run time: panic 0x0014)
+            m if m.ends_with("_at") && QPU_GATES.iter().any(|g| g.0 == &m[..m.len() - 3]) => {
+                let (_, op, nq, angle) = QPU_GATES.iter().find(|g| g.0 == &m[..m.len() - 3]).copied().unwrap_or(("h", 1, 1, false));
+                let want = 1 + nq as usize + usize::from(angle);
+                nargs(want, self);
+                let n = match args.first() {
+                    Some(x) => self.qpu_reg_arg(x, a, m),
+                    None => None,
+                };
+                let mut consts: Vec<Option<i128>> = Vec::new();
+                for x in args.iter().skip(1).take(nq as usize) {
+                    consts.push(self.qpu_index(x, &an, m));
+                }
+                if angle {
+                    if let Some(x) = args.get(1 + nq as usize) {
+                        let f64t = Ty::Float(FloatTy::F64);
+                        let t = self.check_expr(x, Some(&f64t));
+                        self.expect_ty(x.span, &f64t, &t);
+                    }
+                }
+                for x in args.iter().skip(want) {
+                    self.check_expr_noref(x);
+                }
+                if nq == 2 && args.len() >= 3 {
+                    let same_const = matches!((consts.first(), consts.get(1)), (Some(Some(x)), Some(Some(y))) if x == y);
+                    let same_local = match (&args[1].kind, &args[2].kind) {
+                        (ExprKind::Path(_), ExprKind::Path(_)) => matches!((self.res.get(&args[1].id), self.res.get(&args[2].id)), (Some(Res::Local(b1)), Some(Res::Local(b2))) if b1 == b2),
+                        _ => false,
+                    };
+                    if same_const || same_local {
+                        let what_ja = if same_const { "同じ定数" } else { "同じ変数" };
+                        let what_en = if same_const { "the same constant" } else { "the same variable" };
+                        self.err(
+                            Diag::error(
+                                "F2715",
+                                args[1].span.to(args[2].span),
+                                format!("`{}.{}` の制御と標的が{}で、同じ量子ビットを指しています（自分自身への制御ゲートは複製に当たります）", an, m, what_ja),
+                                format!("the control and the target of `{}.{}` are {} and pick the same qubit (a controlled gate on itself would amount to cloning)", an, m, what_en),
+                            )
+                            .hint("制御と標的にはレジスタの別々の量子ビット（違う添字）を渡します。実行時に同じ値になったときは、パニック 0x0014 で止まります", "pass two different qubits of the register (different indices) as control and target; equal values at run time stop with panic 0x0014"),
+                        );
+                    }
+                }
+                match n {
+                    Some(n) => (MethodKind::QpuGateAt(a, op, n), Ty::Unit),
+                    None => return Ty::Err,
+                }
+            }
+            m => match QPU_GATES.iter().find(|g| g.0 == m).copied() {
+                // 量子ゲート: 量子ビットは `&mut` で借りる（所有権は残る）。2 量子ビットのゲートで同じ量子ビットを 2 回借りると
+                // 移動検査の F0499（自分自身との制御ゲートは複製に当たる）
+                // a quantum gate: qubits are borrowed with `&mut` (ownership stays); borrowing the same qubit twice for a
+                // two-qubit gate is F0499 of the move checker (a controlled gate on itself would amount to cloning)
+                Some((_, op, nq, angle)) => {
+                    let want = nq as usize + usize::from(angle);
+                    nargs(want, self);
+                    for x in args.iter().take(nq as usize) {
+                        self.qpu_qubit_arg(x, a, m);
+                    }
+                    if angle {
+                        if let Some(x) = args.get(nq as usize) {
+                            let f64t = Ty::Float(FloatTy::F64);
+                            let t = self.check_expr(x, Some(&f64t));
+                            self.expect_ty(x.span, &f64t, &t);
+                        }
+                    }
+                    for x in args.iter().skip(want) {
+                        self.check_expr_noref(x);
+                    }
+                    (MethodKind::QpuGate(a, op), Ty::Unit)
+                }
+                None => {
+                    for x in args {
+                        self.check_expr_noref(x);
+                    }
+                    let gates: Vec<&str> = QPU_GATES.iter().map(|g| g.0).collect();
+                    self.err(
+                        Diag::error(
+                            "F2710",
+                            msp,
+                            format!("qpu_arena `{}` に量子ゲート・操作 `{}` はありません（操作: alloc / alloc_reg / measure / measure_reg / reset / reset_reg / dispatch / reclaim / reclaim_wait / len / capacity、ゲート: {}。レジスタには各ゲートに `_at` を付けたもの）", an, m, gates.join(" ")),
+                            format!("the qpu_arena `{}` has no quantum gate or operation `{}` (operations: alloc / alloc_reg / measure / measure_reg / reset / reset_reg / dispatch / reclaim / reclaim_wait / len / capacity; gates: {}; for a register, each gate with `_at`)", an, m, gates.join(" ")),
+                        )
+                        .hint(
+                            "1 量子ビットのゲートは `&mut q`、角度のあるゲートは `&mut q, 角度（f64）`、2 量子ビットのゲートは `&mut 制御, &mut 標的` を取ります。レジスタには `h_at(&mut r, i)`・`cx_at(&mut r, 制御, 標的)` のように添字で指します。量子ビットを手放すのは measure / reset（レジスタは measure_reg / reset_reg）だけです",
+                            "one-qubit gates take `&mut q`, gates with an angle `&mut q, angle (f64)`, two-qubit gates `&mut control, &mut target`; on a register, pick qubits by index, as in `h_at(&mut r, i)` and `cx_at(&mut r, control, target)`. Qubits are given up only by measure / reset (measure_reg / reset_reg for a register)",
+                        ),
+                    );
+                    return Ty::Err;
+                }
+            },
+        };
+        self.methods.insert(e.id, k);
+        t
+    }
+
     fn check_arena_method(&mut self, e: &Expr, a: usize, method: &str, msp: Span, args: &[Expr], scrut_ok: bool) -> Ty {
         if let Some(t) = self.check_process_method(e, a, method, msp, args) {
             return t;
@@ -5840,7 +6768,9 @@ impl<'p> Sema<'p> {
                 let t = s.check_expr(x, Some(&Ty::Dma(a)));
                 let r = s.resolve(&t);
                 match r.strip_ref() {
-                    Ty::Dma(b) if *b == a => {}
+                    // free と lend はハンドルを消すので値で渡す（F0507） / free and lend consume the handle, so it is passed
+                    // by value (F0507)
+                    Ty::Dma(b) if *b == a => s.handle_by_value(x, &r, a, method),
                     Ty::Err => {}
                     _ => s.mismatch(x.span, &Ty::Dma(a), &r),
                 }
@@ -5883,6 +6813,9 @@ impl<'p> Sema<'p> {
         if self.in_bypass > 0 {
             self.err(Diag::error("F0811", e.span, "volatile_bypass の中ではアリーナを操作できません", "arenas cannot be used inside volatile_bypass"));
         }
+        if self.t.arenas[a].qpu {
+            return self.check_qpu_method(e, a, method, msp, args);
+        }
         let (k, t) = match method {
             "alloc" => {
                 nargs(1, self);
@@ -5906,6 +6839,7 @@ impl<'p> Sema<'p> {
                     let t = self.check_expr(x, Some(&Ty::GpuBuf(a)));
                     let r = self.resolve(&t);
                     self.gpu_handle_ok(x.span, a, &r, false);
+                    self.handle_by_value(x, &r, a, method);
                 }
                 (MethodKind::ArenaFree(a), Ty::Bool)
             }
@@ -5924,6 +6858,7 @@ impl<'p> Sema<'p> {
                     let t = self.check_expr(x, Some(&Ty::GpuBuf(a)));
                     let r = self.resolve(&t);
                     self.gpu_handle_ok(x.span, a, &r, false);
+                    self.handle_by_value(x, &r, a, method);
                 }
                 (MethodKind::GpuDispatch(a), Ty::GpuFence(a))
             }
@@ -6786,7 +7721,7 @@ impl<'p> Sema<'p> {
             return None;
         }
         let an = self.t.arenas[a].name.clone();
-        if self.t.arenas[a].bump || self.t.arenas[a].dma || self.t.arenas[a].gpu {
+        if self.t.arenas[a].bump || self.t.arenas[a].dma || self.t.arenas[a].gpu || self.t.arenas[a].qpu {
             self.err(Diag::error("F0599", msp, format!("`{}.{}()` はふつうの表のアリーナ（プロセス表）にだけ使えます", an, method), format!("`{}.{}()` applies only to an ordinary table arena (a process table)", an, method)));
             return Some(Ty::Err);
         }

@@ -1,0 +1,14 @@
+// expect: F2106
+// fascon-target: armv7
+// 32 ビットのターゲットでは 1 つの表は PTRDIFF_MAX（2^31 - 1 バイト）まで: 4 KiB の要素 × 2^20 スロットは 4 GiB を超える
+// on 32-bit targets one table is at most PTRDIFF_MAX (2^31 - 1 bytes): 4 KiB elements times 2^20 slots exceed 4 GiB
+struct Page {
+    bytes: [u8; 4096],
+}
+
+arena @pages: Page[1048576];
+
+fn main() {
+    let p = @pages.alloc(Page { bytes: [0; 4096] });
+    print_int(if p.is_some() { 1 } else { 0 });
+}

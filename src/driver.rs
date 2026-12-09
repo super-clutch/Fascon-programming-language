@@ -10,7 +10,7 @@ use crate::reframe;
 use crate::resolve;
 use crate::sema::Sema;
 use crate::span::SourceFile;
-use crate::target::{Profile, Target};
+use crate::target::{Cpu32, Profile, Target};
 use crate::types::{Tables, Ty};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -35,6 +35,12 @@ pub struct Compiled {
     pub user_layout: Option<(u64, u64)>,
     /// --target hpc の節（fascon regions） / the --target hpc section (fascon regions)
     pub hpc_summary: String,
+    /// ポインタの幅（64 / 32）と 32 ビットの CPU（--target i686 など） / the pointer width (64 / 32) and the 32-bit CPU
+    /// (--target i686 and the like)
+    pub ptr_bits: u32,
+    pub cpu32: Option<Cpu32>,
+    /// 64 ビットの Id（generic-os / hpc） / 64-bit Ids (generic-os / hpc)
+    pub id64: bool,
 }
 
 /// コンパイルの設定 / compile settings
@@ -64,13 +70,34 @@ pub struct Opts {
     pub board: bool,
     /// `--topology`（`--target hpc` の計算ノードの形） / `--topology` (the shape of the `--target hpc` compute node)
     pub topology: Option<crate::target::Topology>,
+    /// 32 ビット（ILP32）の CPU（`--target i686 | armv7 | armv7m | armv6m | riscv32`）。Some ならポインタは 32 ビット
+    /// a 32-bit (ILP32) CPU (`--target i686 | armv7 | armv7m | armv6m | riscv32`); Some means 32-bit pointers
+    pub cpu32: Option<Cpu32>,
+    /// `crypto::` のモジュールそのものの単独の検査（暗号モードで調べる） / the per-module check of a `crypto::` module itself
+    /// (checked in crypto mode)
+    pub crypto_module: bool,
 }
 
 impl Opts {
     pub fn new(lang: Lang, ptr_bits: u32) -> Opts {
-        Opts { lang, ptr_bits, gen_c: false, columns: columns_default(), true_soa: true_soa_default(), nontemporal: nontemporal_default(), reframing: reframing_default(), target: target_default(), profile: profile_default(), emit_strict: false, nested: false, user_str_max: None, board: false, topology: None }
+        Opts { lang, ptr_bits, gen_c: false, columns: columns_default(), true_soa: true_soa_default(), nontemporal: nontemporal_default(), reframing: reframing_default(), target: target_default(), profile: profile_default(), emit_strict: false, nested: false, user_str_max: None, board: false, topology: None, cpu32: cpu32_default(), crypto_module: false }
     }
 }
+
+/// 32 ビットの CPU の既定（FASCON_TARGET=i686 など。VS Code の設定 fascon.target が言語サーバーへこれで渡す）
+/// the default 32-bit CPU (FASCON_TARGET=i686 and the like; the VS Code setting fascon.target reaches the language server
+/// this way)
+pub fn cpu32_default() -> Option<Cpu32> {
+    std::env::var("FASCON_TARGET").ok().and_then(|v| crate::target::cpu32_of_spec(&v))
+}
+
+/// 32 ビットのアリーナの容量の上限: 添字 20 ビット（世代に 12 ビット = 1 スロット 4,095 世代を残す）
+/// the arena capacity limit on 32-bit targets: 20 index bits (leaving 12 generation bits = 4,095 generations per slot)
+pub const ARENA_CAP_MAX_ILP32: u64 = 1 << 20;
+/// 32 ビットの番地空間: 1 つの表は PTRDIFF_MAX（2^31 - 1 バイト）まで、表の合計は 2 GiB まで
+/// the 32-bit address space: one table up to PTRDIFF_MAX (2^31 - 1 bytes), all tables together up to 2 GiB
+pub const ILP32_TABLE_MAX: u64 = (1 << 31) - 1;
+pub const ILP32_TABLES_TOTAL_MAX: u64 = 1 << 31;
 
 /// ターゲットの既定（環境変数 FASCON_TARGET=x86_64 / aarch64 / rtos / generic-os+aarch64 …。VS Code の設定 fascon.target が
 /// 言語サーバーへこれで渡す）
@@ -257,6 +284,17 @@ pub fn target_directive(text: &str) -> Option<(Option<Target>, Option<Profile>)>
     None
 }
 
+/// ファイルの先頭 20 行の `// fascon-target:` の 32 ビットの CPU（`// fascon-target: i686` / `rtos+armv7m`）
+/// the 32-bit CPU of the `// fascon-target:` directive in the first 20 lines (`// fascon-target: i686` / `rtos+armv7m`)
+pub fn target_cpu32_directive(text: &str) -> Option<Cpu32> {
+    for l in text.lines().take(20) {
+        if let Some(v) = l.trim().strip_prefix("// fascon-target:") {
+            return crate::target::cpu32_of_spec(v.trim());
+        }
+    }
+    None
+}
+
 /// ファイルの先頭 20 行の `// fascon-topology: cores=64 smt=2 numa=4` / the `// fascon-topology:` directive in the first
 /// 20 lines
 pub fn topology_directive(text: &str) -> Option<crate::target::Topology> {
@@ -285,6 +323,15 @@ pub fn compile_user(path: &str, text: &str, o: &Opts, user: bool, abi: Option<&s
                 o2.target = a;
             }
         }
+    }
+    // `// fascon-target: i686` など: コマンドラインが 32 ビットの CPU を選んでいなければファイルの印に従う。32 ビットの CPU
+    // ならポインタは 32 ビット / `// fascon-target: i686` and the like: the file's marker applies when the command line chose no
+    // 32-bit CPU; a 32-bit CPU means 32-bit pointers
+    if o2.cpu32.is_none() {
+        o2.cpu32 = target_cpu32_directive(text);
+    }
+    if o2.cpu32.is_some() {
+        o2.ptr_bits = 32;
     }
     let o = &o2;
     let (lang, ptr_bits, gen_c, columns) = (o.lang, o.ptr_bits, o.gen_c, o.columns);
@@ -348,6 +395,24 @@ pub fn compile_user(path: &str, text: &str, o: &Opts, user: bool, abi: Option<&s
     }
     let mut diags: Vec<Diag> = lr.diags.clone();
     diags.extend(mod_diags);
+    // 32 ビットの CPU と、64 ビットの Id・仮想番地の予約を前提にするプロファイル（generic-os / hpc）は組み合わせられない
+    // a 32-bit CPU cannot be combined with the profiles built on 64-bit Ids and virtual address reservations (generic-os / hpc)
+    if let Some(c) = o.cpu32 {
+        if o.profile.id64() {
+            diags.push(
+                Diag::error(
+                    "F2107",
+                    crate::span::Span::new(0, 1),
+                    format!("--target {} は 32 ビット（ILP32）の CPU です。--target {} は 64 ビットの Id と 64 ビットの仮想番地の予約を前提にするので組み合わせられません", c.name(), o.profile.name()),
+                    format!("--target {} is a 32-bit (ILP32) CPU; --target {} is built on 64-bit Ids and 64-bit virtual address reservations, so the two cannot be combined", c.name(), o.profile.name()),
+                )
+                .hint(
+                    format!("32 ビットでは既定の 1.0（--target {}）か --target rtos+{} を使ってください", c.name(), c.name()),
+                    format!("on 32 bits use plain 1.0 (--target {}) or --target rtos+{}", c.name(), c.name()),
+                ),
+            );
+        }
+    }
     if let Some(p) = abi_err {
         diags.push(
             Diag::error("F2803", crate::span::Span::new(0, 1), format!("ABI のカーネルのソース `{}` が読めません", p), format!("cannot read the kernel source of the ABI, `{}`", p))
@@ -374,6 +439,21 @@ pub fn compile_user(path: &str, text: &str, o: &Opts, user: bool, abi: Option<&s
     s.base_dir = base_dir;
     s.profile = o.profile;
     s.t.id64 = o.profile.id64();
+    // 32 ビットの CPU: アリーナの容量は 2^20 まで（F2105） / a 32-bit CPU: arena capacities up to 2^20 (F2105)
+    s.ilp32 = o.cpu32.is_some();
+    // 暗号モードの入口: `crypto::` のモジュールを取り込んだか、そのモジュールの単独の検査か / the entry to crypto mode: a
+    // `crypto::` module is imported, or this is the per-module check of one
+    s.crypto_import = o.crypto_module || expanded.as_ref().map_or(false, |ex| ex.segments.iter().any(|g| g.module == "crypto" || g.module.starts_with("crypto::")));
+    // スタックの掃除の境界: crypto:: のモジュールの範囲。いまのファイルが crypto:: のモジュールそのもの（単独の検査、
+    // `fascon stack lib/crypto/ml_kem.fsc` など）なら全体がライブラリなので、境界はない
+    // the stack-scrub boundary: the ranges of crypto:: modules. When this file is a crypto:: module itself (its per-module
+    // check, `fascon stack lib/crypto/ml_kem.fsc`, ...) the whole program is library code and there is no boundary
+    let crypto_file = o.crypto_module || path.starts_with("<std>/crypto/") || std::path::Path::new(path).parent().and_then(|d| d.file_name()).map_or(false, |d| d == "crypto");
+    if crypto_file {
+        s.crypto_spans = vec![(0, u32::MAX)];
+    } else if let Some(ex) = expanded.as_ref() {
+        s.crypto_spans = ex.segments.iter().filter(|g| g.module == "crypto" || g.module.starts_with("crypto::")).map(|g| (g.lo, g.hi)).collect();
+    }
     // --target hpc: 計算ノードの形（--topology > ソースの `// fascon-topology:` > 既定） / the compute node's shape
     // (--topology > `// fascon-topology:` in the source > the default)
     if o.profile == Profile::Hpc {
@@ -388,6 +468,9 @@ pub fn compile_user(path: &str, text: &str, o: &Opts, user: bool, abi: Option<&s
     // ユニバーサル OS 拡張: Sleep 効果・rtos の再帰・rcu_read / atomic / #[trap] / #[secret] の規則（F3001・F32xx・F33xx・F34xx・F35xx）
     // universal-OS extension: the Sleep effect, recursion under rtos, the rules of rcu_read / atomic / #[trap] / #[secret]
     crate::universal::analyze(&mut s);
+    // 暗号モードの #[secret]: 関数をまたぐ追跡・F3302 / F3303 / F3305 / F3306 / F3307・出口の 0 埋めの対象（2026-12）
+    // #[secret] in crypto mode: tracking across functions, F3302 / F3303 / F3305 / F3306 / F3307, and what to zero on exit
+    crate::secret::analyze(&mut s);
     // 実行ルートと文脈（割り込み・タスク・閉じた区間）: F2601 / F2603 と、切り替えうる呼び出しの効果
     // execution roots and contexts (interrupts, tasks, closed sections): F2601 / F2603 and the effects of calls that may switch
     crate::context::analyze(&mut s);
@@ -415,15 +498,25 @@ pub fn compile_user(path: &str, text: &str, o: &Opts, user: bool, abi: Option<&s
     let failed = diags.iter().any(|d| d.is_error()) || parse_failed || sema_failed;
     if !failed {
         // 報告だけほしい場合も、世代検査・境界検査の数は C 生成で数える / counts come from a codegen run even when only a report is wanted
-        let cg = Cg::new(&s, &fr, &src, CgOpts { lang, ptr_bits, version: VERSION, columns, target: o.target, profile: o.profile, board: o.board, true_soa: o.true_soa, nontemporal: o.nontemporal });
+        let cg = Cg::new(&s, &fr, &src, CgOpts { lang, ptr_bits, version: VERSION, columns, target: o.target, profile: o.profile, board: o.board, true_soa: o.true_soa, nontemporal: o.nontemporal, cpu32: o.cpu32 });
         let (code, cgrep) = cg.generate();
+        // 32 ビットの CPU: 表（スロット・生存 / 世代 / リンク・列）が 32 ビットの番地空間に収まること（F2106）
+        // a 32-bit CPU: the tables (slots, live / generation / link, columns) must fit the 32-bit address space (F2106)
+        let ilp32_failed = if o.cpu32.is_some() {
+            let d = ilp32_table_diags(&s.t, &cgrep, lang);
+            let bad = !d.is_empty();
+            diags.extend(d);
+            bad
+        } else {
+            false
+        };
         // --target hpc: 計算コアから届く `for id in @a` の中で列の写し（Mirrored-SoA）を作り直す書き込み（F3902）
         // --target hpc: writes inside `for id in @a` reachable from compute cores that rebuild column mirrors
         // (Mirrored-SoA; F3902)
         let hd = crate::hpc::mirror_diags(&s, &cgrep);
         let hpc_failed = hd.iter().any(|d| d.is_error());
         diags.extend(hd);
-        if gen_c && !hpc_failed {
+        if gen_c && !hpc_failed && !ilp32_failed {
             c = Some(code);
         }
         report = Some(cgrep);
@@ -436,7 +529,61 @@ pub fn compile_user(path: &str, text: &str, o: &Opts, user: bool, abi: Option<&s
     let summary = layout_summary(&s.t, lang, ptr_bits, &ts_layout);
     let symbols = symbol_table(&s.t, &src, lang, ptr_bits);
     let hpc_summary = hpc_summary(&s, &src, lang);
-    Compiled { src, diags, c, report, summary, apostrophes: lr.apostrophes, symbols, reframed: reframing, reframed_marks: lr.reframed_marks, reframe_report: rep, strict, user_layout, hpc_summary }
+    Compiled { src, diags, c, report, summary, apostrophes: lr.apostrophes, symbols, reframed: reframing, reframed_marks: lr.reframed_marks, reframe_report: rep, strict, user_layout, hpc_summary, ptr_bits, cpu32: o.cpu32, id64: o.profile.id64() }
+}
+
+/// 32 ビットの CPU: アリーナごとの表の大きさ（スロットの表 + 列）と合計を 32 ビットの番地空間の上限と比べる（F2106）。
+/// 表の大きさは `fascon regions` と同じ計算（完全列化の表はスロットに残る部分）、列は生成 C の列の大きさ
+/// a 32-bit CPU: compare each arena's table size (the slot table + its columns) and the total with the limits of the 32-bit
+/// address space (F2106); the table size is the computation of `fascon regions` (a True-SoA table counts the part left in
+/// the slot), the columns are the column sizes of the generated C
+fn ilp32_table_diags(t: &Tables, rep: &CgReport, lang: Lang) -> Vec<Diag> {
+    let _ = lang;
+    let mut out = Vec::new();
+    let mut total: u64 = 0;
+    for a in &t.arenas {
+        let (mut sz, mut al) = size_align(t, &a.elem, 4);
+        if let (Some((_, fs)), Ty::Struct(sid)) = (rep.tsoa_layout.iter().find(|(n, _)| *n == a.name), &a.elem) {
+            let mut off = 0u64;
+            let mut pal = 1u64;
+            for f in t.structs[*sid].fields.iter().filter(|f| !fs.contains(&f.name)) {
+                let (s1, a1) = size_align(t, &f.ty, 4);
+                off = round(off, a1) + s1;
+                pal = pal.max(a1);
+            }
+            sz = round(off.max(1), pal);
+            al = pal;
+        }
+        let natural = rep.tsoa_layout.iter().any(|(n, _)| *n == a.name);
+        let table = if a.bump { bump_layout(sz, al, a.cap).total } else { arena_layout_n(sz, al, a.cap, natural).total };
+        let cols: u64 = rep.columns.iter().filter(|c| c.arena == a.name).map(|c| c.bytes).sum();
+        let bytes = table + cols;
+        total = total.saturating_add(bytes);
+        if bytes > ILP32_TABLE_MAX {
+            out.push(
+                Diag::error(
+                    "F2106",
+                    a.span,
+                    format!("アリーナ `{}` の表は {} バイトで、32 ビットの番地空間の 1 つの物の上限（PTRDIFF_MAX = {} バイト）を超えます", a.name, group3(bytes), group3(ILP32_TABLE_MAX)),
+                    format!("the table of arena `{}` is {} bytes, more than one object may have in a 32-bit address space (PTRDIFF_MAX = {} bytes)", a.name, group3(bytes), group3(ILP32_TABLE_MAX)),
+                )
+                .hint("容量を減らすか、要素を小さくするか、表を複数のアリーナに分けてください", "lower the capacity, make the element smaller or split the table into several arenas"),
+            );
+        }
+    }
+    if total > ILP32_TABLES_TOTAL_MAX && out.is_empty() {
+        let sp = t.arenas.iter().max_by_key(|a| a.cap).map(|a| a.span).unwrap_or(crate::span::Span::new(0, 1));
+        out.push(
+            Diag::error(
+                "F2106",
+                sp,
+                format!("アリーナの表の合計が {} バイトで、32 ビットの番地空間の上限（{} バイト = 2 GiB）を超えます", group3(total), group3(ILP32_TABLES_TOTAL_MAX)),
+                format!("the arena tables add up to {} bytes, more than a 32-bit address space allows ({} bytes = 2 GiB)", group3(total), group3(ILP32_TABLES_TOTAL_MAX)),
+            )
+            .hint("容量を減らすか、要素を小さくしてください（64 ビットのターゲットにはこの上限はありません）", "lower capacities or make elements smaller (64-bit targets have no such limit)"),
+        );
+    }
+    out
 }
 
 /// --target hpc の節: 計算ノードの形・コアごとの役割と置き場所・計算コアから届く関数・I/O と確保の検査の結果
@@ -665,7 +812,7 @@ fn size_align_d(t: &Tables, ty: &Ty, ptr: u64, depth: u32) -> (u64, u64) {
         }
         Ty::IntVar(_) | Ty::Var(_) => (4, 4),
         Ty::Float(f) => ((f.bits() / 8) as u64, (f.bits() / 8) as u64),
-        Ty::FloatVar(_) | Ty::GpuFence(_) => (8, 8),
+        Ty::FloatVar(_) | Ty::GpuFence(_) | Ty::QpuFence(_) => (8, 8),
         Ty::Bool => (1, 1),
         Ty::Unit | Ty::Never | Ty::Err => (0, 1),
         Ty::Slice(_) => (16, 8),
@@ -683,7 +830,7 @@ fn size_align_d(t: &Tables, ty: &Ty, ptr: u64, depth: u32) -> (u64, u64) {
             let a = a.max(ea).max(1);
             (round(round(round(1, a) + s, ea.max(1)) + es, a), a)
         }
-        Ty::Id(a) | Ty::Dma(a) | Ty::GpuBuf(a) => {
+        Ty::Id(a) | Ty::Dma(a) | Ty::GpuBuf(a) | Ty::Qubit(a) | Ty::QReg(a, _) => {
             let b = (t.id_bits(*a) / 8) as u64;
             (b, b)
         }
@@ -830,7 +977,9 @@ fn layout_summary(t: &Tables, lang: Lang, ptr_bits: u32, ts_layout: &[(String, V
         out.push_str(&format!(
             "  arena {:<11} {}[{}]  {} = {} B × (2^{} + {}) + live/gen/link {} B → {} B{}\n",
             a.name,
-            t.display(&a.elem),
+            // qpu_arena の要素は量子ビット（スロットの中身は装置の番号と本数の u64） / a qpu_arena holds qubits (a slot stores
+            // the device number and count, a u64)
+            if a.qpu { "Qubit".to_string() } else { t.display(&a.elem) },
             a.cap,
             lang.pick("スロット", "slot"),
             l.slot,
@@ -883,6 +1032,33 @@ fn layout_summary(t: &Tables, lang: Lang, ptr_bits: u32, ts_layout: &[(String, V
                 }
             ));
         }
+        // qpu_arena: スロットの値と量子ビットの道筋 / qpu_arena: what a slot holds and how qubits are reached
+        if a.qpu {
+            let off = crate::universal::QPU_OFF.load(std::sync::atomic::Ordering::Relaxed);
+            out.push_str(&format!(
+                "  {:<17} {}\n",
+                "",
+                if off {
+                    lang.pick(
+                        "qpu_arena: スロット = 装置の量子ビット番号と本数（u64）。--qpu=off: スタブ（ゲートは何もせず、測定は 0、dispatch は登録した回路をその場で走らせる。fascon_plat_qpu_* は呼ばない）",
+                        "qpu_arena: slot = the device qubit number and count (u64); --qpu=off: a stub (gates do nothing, measurements give 0, dispatch runs the registered circuit in place; no fascon_plat_qpu_* calls)",
+                    )
+                } else {
+                    lang.pick(
+                        "qpu_arena: スロット = 装置の量子ビット番号と本数（u64）。ゲート・測定はコマンドの列に積み、measure / measure_reg / reclaim_wait・列が満杯のときにまとめて送る。装置へは fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait だけを通す",
+                        "qpu_arena: slot = the device qubit number and count (u64); gates and measurements are queued and sent in a batch at measure / measure_reg / reclaim_wait or when the queue is full; the device is reached through fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait only",
+                    )
+                }
+            ));
+            out.push_str(&format!(
+                "  {:<17} {}\n",
+                "",
+                lang.pick(
+                    "Qubit・QReg は移動専用（コピー・clone なし: 複製不可能定理）。measure / measure_reg・reset / reset_reg で消え、消えずに有効範囲を出た量子ビットは |0> へリセットして返す（警告 F2714）",
+                    "Qubit and QReg are move-only (no copy, no clone: the no-cloning theorem); measure / measure_reg and reset / reset_reg consume them, and qubits leaving their scope unconsumed are reset to |0> and returned (warning F2714)",
+                )
+            ));
+        }
     }
     for p in &t.ports {
         let shape = match p.len {
@@ -920,10 +1096,64 @@ fn layout_summary(t: &Tables, lang: Lang, ptr_bits: u32, ts_layout: &[(String, V
     out
 }
 
+/// `fascon regions` のターゲットの行（ビット幅・ABI・Id の幅） / the target line of `fascon regions` (bit width, ABI, Id width)
+fn target_line(cm: &Compiled, lang: Lang) -> String {
+    let id64 = cm.id64;
+    match cm.cpu32 {
+        Some(c) => format!(
+            "  {}\n",
+            lang.pick(
+                &format!("ターゲット: 32-bit ILP32（{}: usize / isize / ポインタは 4 バイト、Id は 32 ビット [世代 32-K | 添字 K]・K ≤ 20、表は 32 ビットの番地空間の中。{}。ビット列の語は uint32_t の半語 2 つ）", c.name(), c.simd_note(true)),
+                &format!("target: 32-bit ILP32 ({}: usize / isize / pointers are 4 bytes, an Id is 32 bits [generation 32-K | index K] with K <= 20, tables within the 32-bit address space; {}; bit-column words as two uint32_t halves)", c.name(), c.simd_note(false))
+            )
+        ),
+        None if cm.ptr_bits == 32 => format!("  {}\n", lang.pick("ターゲット: 32-bit のポインタ（--ptr-bits 32。Id は 32 ビット）", "target: 32-bit pointers (--ptr-bits 32; Ids are 32 bits)")),
+        None => format!(
+            "  {}\n",
+            lang.pick(
+                if id64 { "ターゲット: 64-bit（LP64 / LLP64: usize / isize / ポインタは 8 バイト、Id は 64 ビット）" } else { "ターゲット: 64-bit（LP64 / LLP64: usize / isize / ポインタは 8 バイト、Id は 32 ビット）" },
+                if id64 { "target: 64-bit (LP64 / LLP64: usize / isize / pointers are 8 bytes, Ids are 64 bits)" } else { "target: 64-bit (LP64 / LLP64: usize / isize / pointers are 8 bytes, Ids are 32 bits)" }
+            )
+        ),
+    }
+}
+
+/// 条件付き一括更新 1 本の道の内訳（ランタイムの f20_col_masked_* が語ごとに選ぶ） / the paths of one masked column RMW (chosen
+/// word by word by the runtime's f20_col_masked_*)
+fn rmw_breakdown(kernel: &str, field: &str, bits32: bool, lang: Lang) -> String {
+    let float_add = kernel.starts_with("f20_col_masked_add_f");
+    let int_add = kernel.starts_with("f20_col_masked_add_") && !float_add;
+    let sparse = if float_add {
+        lang.pick("1 ビット以上 → 述語付きのベクトル（浮動小数点の加算は疎の道を使わない）", "1+ bits → predicated vector (float adds take no sparse path)").to_string()
+    } else {
+        // 32 ビットのターゲットのランタイムは 128 ビットのベクトルまで（i686 も F20_VECTOR_BYTES = 16）で AVX-512 を使わないので、
+        // その注は付けない / the runtime of 32-bit targets stays at 128-bit vectors (F20_VECTOR_BYTES = 16 on i686 too) and never
+        // uses AVX-512, so that note is left out
+        lang.pick(
+            &format!("1〜3 ビット → 疎（ctz + h & (h - 1) で選ばれたスロットだけ{}）／ 4 ビット以上 → 述語付きのベクトル{}", if int_add { "、あふれは CPU のフラグ" } else { "、ビットの並びを写す" }, if bits32 { "" } else { "（AVX-512 では常にベクトル）" }),
+            &format!("1-3 bits → sparse (only the selected slots via ctz + h & (h - 1){}) / 4+ bits → predicated vector{}", if int_add { ", overflow from the CPU flags" } else { ", bit patterns copied" }, if bits32 { "" } else { " (always vector with AVX-512)" }),
+        )
+        .to_string()
+    };
+    let half = if bits32 {
+        lang.pick("。32 ビット: 32 スロットの半語ごとに uint32_t のマスクで選び、SIMD がなければ SWAR（マスクはビット演算）", "; 32-bit: chosen per 32-slot half with uint32_t masks, SWAR without SIMD (masks from bit operations)")
+    } else {
+        ""
+    };
+    format!(
+        "      {}\n",
+        lang.pick(
+            &format!("語ごと: 0 → 飛ばす（ts_{} を読みも書きもしない）／ 全部 1 → マスクなしのベクトル ／ {}{}", field, sparse, half),
+            &format!("per word: 0 → skipped (ts_{} neither loaded nor stored) / all ones → unmasked vector / {}{}", field, sparse, half)
+        )
+    )
+}
+
 /// `fascon regions` の本文 / the body of `fascon regions`
 pub fn regions_text(cm: &Compiled, lang: Lang) -> String {
     let mut out = String::new();
     out.push_str(&format!("{}: {}\n", lang.pick("1.0 エンジン（リージョン・アリーナ・own・MMIO の確定結果）", "1.0 engine (regions, arenas, own, MMIO)"), cm.src.path));
+    out.push_str(&target_line(cm, lang));
     out.push_str(&cm.summary);
     out.push_str(&cm.hpc_summary);
     if let Some(r) = &cm.report {
@@ -1036,7 +1266,16 @@ pub fn regions_text(cm: &Compiled, lang: Lang) -> String {
             for (a, f, line, k, m, nt) in &r.rmw_loops {
                 let how = if *nt { lang.pick("全部 1 の語は非時間的ストア", "all-one words use non-temporal stores") } else { lang.pick("普通のストア", "plain stores") };
                 out.push_str(&format!("    {}.{} {} {}: {}{}ts_{} & {}{} — {}\n", a, f, lang.pick("行", "line"), line, k, lang.pick("（", " ("), f, m, lang.pick("）", ")"), how));
+                out.push_str(&rmw_breakdown(k, f, cm.cpu32.is_some() || cm.ptr_bits == 32, lang));
             }
+            let fl = r.rmw_loops.iter().filter(|x| x.3.starts_with("f20_col_masked_add_f")).count();
+            out.push_str(&format!(
+                "    {}\n",
+                lang.pick(
+                    &format!("Filtered RMW の内訳: {} 本（疎の道あり {} 本: 整数の加算・代入。密の道だけ {} 本: 浮動小数点の加算）。どの本も 0 の語は列に触れない（マスクスキップ）", r.rmw_loops.len(), r.rmw_loops.len() - fl, fl),
+                    &format!("filtered RMW breakdown: {} loop(s) ({} with the sparse path: integer adds and assignments; {} dense only: float adds); in every loop zero words never touch the column (mask skip)", r.rmw_loops.len(), r.rmw_loops.len() - fl, fl)
+                )
+            ));
         }
         if r.bitmap_loops > 0 {
             out.push_str(&format!(
@@ -1168,14 +1407,18 @@ pub fn strip_lifetimes(text: &str) -> String {
 }
 
 pub fn explain(cm: &Compiled, line: Option<usize>, code: Option<&str>, lang: Lang) -> Option<(String, Vec<Fix>)> {
+    let want = |d: &&Diag| {
+        let l = cm.src.line_of(d.span.lo) + 1;
+        line.map_or(true, |x| x == l || x == l - 1) && code.map_or(true, |c| c == d.code)
+    };
+    // エラーが先。行か番号で指した警告（F2714 など）は、当てはまるエラーが無ければそれを説明する / errors first; a warning
+    // picked by line or code (F2714, say) is explained when no error matches
     let d = cm
         .diags
         .iter()
         .filter(|d| d.is_error())
-        .find(|d| {
-            let l = cm.src.line_of(d.span.lo) + 1;
-            line.map_or(true, |x| x == l || x == l - 1) && code.map_or(true, |c| c == d.code)
-        })
+        .find(want)
+        .or_else(|| if line.is_some() || code.is_some() { cm.diags.iter().find(want) } else { None })
         .or_else(|| cm.diags.iter().find(|d| d.is_error()))?;
     let (l, c) = cm.src.line_col(d.span.lo);
     let (title, math) = rule_text(d.code, lang);

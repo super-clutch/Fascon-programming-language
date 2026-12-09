@@ -1,0 +1,46 @@
+// seed.fsc — qpu_arena の乱数の種: FASCON_QPU_SEED を固定すると、測定の結果の並びは何度走らせても（CPU が違っても）同じ。
+// 種を変えると並びも変わる。tests/run_tests.py が x86-64・i686 で比べる（生の測定の結果を出すので tests/ok には置かない）
+// the random seed of qpu_arena: with FASCON_QPU_SEED fixed, the sequence of measurement results is the same on every
+// run (and on every CPU); another seed gives another sequence. tests/run_tests.py compares x86-64 and i686 (this prints raw
+// measurement results, so it does not live in tests/ok)
+
+qpu_arena @qpu: Qubit[4];
+
+fn main() {
+    // H|0> を 48 回 / H|0> 48 times
+    put("h ");
+    let mut i = 0u32;
+    while i < 48u32 {
+        let q = @qpu.alloc().unwrap();
+        @qpu.h(&mut q);
+        put(@qpu.measure(q) as i64);
+        i += 1u32;
+    }
+    print_str("");
+    // RY(1.0)|0>: 1 の確率は sin(0.5)^2（約 0.23） / RY(1.0)|0>: the probability of 1 is sin(0.5)^2 (about 0.23)
+    put("ry ");
+    let mut j = 0u32;
+    while j < 48u32 {
+        let q = @qpu.alloc().unwrap();
+        @qpu.ry(&mut q, 1.0);
+        put(@qpu.measure(q) as i64);
+        j += 1u32;
+    }
+    print_str("");
+    // ベル対の片方を測ったあと、もう片方は必ず同じ / once one side of a Bell pair is measured, the other always agrees
+    put("bell ");
+    let mut k = 0u32;
+    while k < 24u32 {
+        let a = @qpu.alloc().unwrap();
+        let b = @qpu.alloc().unwrap();
+        @qpu.h(&mut a);
+        @qpu.cx(&mut a, &mut b);
+        let ma = @qpu.measure(a);
+        let mb = @qpu.measure(b);
+        put(ma as i64);
+        put(mb as i64);
+        put(" ");
+        k += 1u32;
+    }
+    print_str("");
+}

@@ -1,0 +1,9 @@
+// expect: F2603
+// critical の中で QPU の完了を待てない / no waiting for the QPU inside critical
+qpu_arena @qpu: Qubit[8];
+fn main() {
+    let f = @qpu.dispatch(1, 100);
+    critical {
+        @qpu.reclaim_wait(f);
+    }
+}

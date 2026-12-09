@@ -1,0 +1,378 @@
+// crypto::ffi_bridge — 外部の C の暗号ライブラリ（BearSSL・mbedTLS など）を extern "C" でつなぐ、ABI を固定した表と包み
+// crypto::ffi_bridge — fixed-ABI tables and wrappers for connecting external C crypto libraries (BearSSL, mbedTLS, ...)
+// through extern "C"
+//
+// Fascon 1.0 の extern "C" を渡れるのは整数・bool・Id・Option<Id>・FaultError だけ（F3601）。そこでバイト列は
+// #[stable_abi] の表（公開のバイト列は ffi_bufs、秘密の鍵は #[secret] の ffi_keys）に置き、C 側へは Id（生の整数）だけを
+// 渡す。C 側はここで公開する関数でバイトを読み書きする（C の名前はモジュールの接頭辞つき）:
+// Fascon 1.0 lets only integers, bool, Id, Option<Id> and FaultError cross extern "C" (F3601). Byte strings therefore
+// live in #[stable_abi] tables (public bytes in ffi_bufs, secret keys in the #[secret] table ffi_keys) and only Ids (raw
+// integers) cross to C. The C side reads and writes bytes through the functions exported here (their C names carry the
+// module prefix):
+//
+//   uint32_t crypto_ffi_bridge__ffi_len(f20_id_t b);                    // バイト数（無効な Id は 0） / length
+//   uint32_t crypto_ffi_bridge__ffi_get(f20_id_t b, uint32_t i);        // i 番目のバイト / byte i
+//   bool     crypto_ffi_bridge__ffi_set(f20_id_t b, uint32_t i, uint32_t v);
+//   bool     crypto_ffi_bridge__ffi_set_len(f20_id_t b, uint32_t n);
+//   uint32_t crypto_ffi_bridge__ffi_key_len(f20_id_t k);
+//   uint32_t crypto_ffi_bridge__ffi_key_get(f20_id_t k, uint32_t i);    // 鍵が C へ出るただ 1 つの場所 / the one exit
+//   bool     crypto_ffi_bridge__ffi_key_set(f20_id_t k, uint32_t i, uint32_t v);
+//
+// C の側で書く関数（bsp/ffi/fascon_ffi_mbedtls.c・fascon_ffi_bearssl.c が実装例。0 = 成功、2 = 入力が不正・認証の失敗、
+// ほか = 失敗）:
+// functions written on the C side (bsp/ffi/fascon_ffi_mbedtls.c and fascon_ffi_bearssl.c implement them; 0 = success,
+// 2 = invalid input or failed authentication, others = failure):
+//
+//   crypto_ffi_bridge__c_sha256(inp, out)
+//   crypto_ffi_bridge__c_aes256_gcm_seal(key, nonce, aad, pt, ct, tag) / _open(key, nonce, aad, ct, tag, pt)
+//   crypto_ffi_bridge__c_chacha20_poly1305_seal(..) / _open(..)
+//   crypto_ffi_bridge__c_x25519(out_key, scalar_key, point)
+//
+// Fascon の側の使い方（表の出し入れは包みの中で済む） / usage on the Fascon side (the wrappers handle the tables):
+//
+//   ffi_bridge::sha256(&msg, &mut digest)?;
+//   ffi_bridge::aes256_gcm_seal(&key, &nonce, &aad, &pt, &mut ct, &mut tag)?;
+//   ffi_bridge::x25519(&mut shared, &scalar, &peer)?;
+//
+// 秘密: 鍵は #[secret] の表 ffi_keys にだけ置ける（公開の表 ffi_bufs へ秘密を置くと F3307）。C の側で作った秘密
+// （共有の秘密など）も ffi_keys へ書かせ、読み戻した値は呼び出し元で秘密のまま扱われる。表の行は返すときに 0 で埋める
+// secrets: keys can only be placed in the #[secret] table ffi_keys (putting a secret into the public table ffi_bufs is
+// F3307). Secrets made on the C side (shared secrets ...) are written into ffi_keys too, and the values read back stay
+// secret in the caller. Rows are zeroed when they are returned
+
+// 公開のバイト列（平文・暗号文・タグ・ノンス・公開鍵・ハッシュ） / public bytes (plaintexts, ciphertexts, tags, nonces,
+// public keys, hashes)
+#[stable_abi]
+struct FfiBuf { len: u32, data: [u8; 4096] }
+
+// 秘密の鍵の材料（C へ貸す間だけ置く） / secret key material (only while it is lent to C)
+#[secret]
+#[stable_abi]
+struct FfiKey { len: u32, k: [u8; 64] }
+
+arena ffi_bufs: FfiBuf[6];
+arena ffi_keys: FfiKey[4];
+
+const BUF_MAX: u64 = 4096;
+const KEY_MAX: u64 = 64;
+
+// ───── C の側へ公開する関数（入ってきた Id はコンパイラが検証する。無効な Id は None） / functions exported to C
+// (incoming Ids are validated by the compiler; invalid ones become None) ─────
+
+extern "C" fn ffi_len(b: Option<Id<ffi_bufs>>) -> u32 {
+    match b {
+        Some(id) => ffi_bufs[id].len,
+        None => 0,
+    }
+}
+
+extern "C" fn ffi_get(b: Option<Id<ffi_bufs>>, i: u32) -> u32 {
+    match b {
+        Some(id) => {
+            if i < ffi_bufs[id].len {
+                ffi_bufs[id].data[i as u64] as u32
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+extern "C" fn ffi_set(b: Option<Id<ffi_bufs>>, i: u32, v: u32) -> bool {
+    match b {
+        Some(id) => {
+            if i < ffi_bufs[id].len {
+                ffi_bufs[id].data[i as u64] = (v & 0xff) as u8;
+                true
+            } else {
+                false
+            }
+        }
+        None => false,
+    }
+}
+
+// 出力の長さを縮める（伸ばすことはできない） / shrink the output length (it cannot grow)
+extern "C" fn ffi_set_len(b: Option<Id<ffi_bufs>>, n: u32) -> bool {
+    match b {
+        Some(id) => {
+            if n <= ffi_bufs[id].len {
+                ffi_bufs[id].len = n;
+                true
+            } else {
+                false
+            }
+        }
+        None => false,
+    }
+}
+
+// 鍵の長さは公開の値（#[secret] の行の中にあるので declassify で外す） / the key length is public (it sits in a #[secret]
+// row, so declassify releases it)
+fn key_len(id: Id<ffi_keys>) -> u32 {
+    declassify(ffi_keys[id].len)
+}
+
+extern "C" fn ffi_key_len(k: Option<Id<ffi_keys>>) -> u32 {
+    match k {
+        Some(id) => key_len(id),
+        None => 0,
+    }
+}
+
+// 鍵のバイトが C へ出るただ 1 つの場所（C のライブラリが鍵を使うための、承認した公開） / the one place where key bytes
+// leave for C (an approved release so that the C library can use the key)
+extern "C" fn ffi_key_get(k: Option<Id<ffi_keys>>, i: u32) -> u32 {
+    match k {
+        Some(id) => {
+            if i < key_len(id) {
+                declassify(ffi_keys[id].k[i as u64]) as u32
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+extern "C" fn ffi_key_set(k: Option<Id<ffi_keys>>, i: u32, v: u32) -> bool {
+    match k {
+        Some(id) => {
+            if i < key_len(id) {
+                ffi_keys[id].k[i as u64] = (v & 0xff) as u8;
+                true
+            } else {
+                false
+            }
+        }
+        None => false,
+    }
+}
+
+// ───── C の側で書く関数（0 = 成功、2 = 入力が不正・認証の失敗） / functions written on the C side (0 = success, 2 =
+// invalid input or failed authentication) ─────
+
+extern "C" fn c_sha256(inp: Id<ffi_bufs>, out: Id<ffi_bufs>) -> u32;
+extern "C" fn c_aes256_gcm_seal(key: Id<ffi_keys>, nonce: Id<ffi_bufs>, aad: Id<ffi_bufs>, pt: Id<ffi_bufs>, ct: Id<ffi_bufs>, tag: Id<ffi_bufs>) -> u32;
+extern "C" fn c_aes256_gcm_open(key: Id<ffi_keys>, nonce: Id<ffi_bufs>, aad: Id<ffi_bufs>, ct: Id<ffi_bufs>, tag: Id<ffi_bufs>, pt: Id<ffi_bufs>) -> u32;
+extern "C" fn c_chacha20_poly1305_seal(key: Id<ffi_keys>, nonce: Id<ffi_bufs>, aad: Id<ffi_bufs>, pt: Id<ffi_bufs>, ct: Id<ffi_bufs>, tag: Id<ffi_bufs>) -> u32;
+extern "C" fn c_chacha20_poly1305_open(key: Id<ffi_keys>, nonce: Id<ffi_bufs>, aad: Id<ffi_bufs>, ct: Id<ffi_bufs>, tag: Id<ffi_bufs>, pt: Id<ffi_bufs>) -> u32;
+extern "C" fn c_x25519(out: Id<ffi_keys>, scalar: Id<ffi_keys>, point: Id<ffi_bufs>) -> u32;
+
+// ───── 表の出し入れ / taking and returning rows ─────
+
+// 公開のバイト列を表へ写す（入らなければ None） / copy public bytes into the table (None when they do not fit)
+fn buf_from(data: &[u8]) -> Option<Id<ffi_bufs>> {
+    if data.len() > BUF_MAX {
+        return None;
+    }
+    let r = ffi_bufs.alloc(FfiBuf { len: data.len() as u32, data: [0; 4096] });
+    if let Some(id) = r {
+        for i in 0..data.len() {
+            ffi_bufs[id].data[i] = data[i];
+        }
+    }
+    r
+}
+
+// n バイトの出力の場所 / room for n output bytes
+fn buf_zero(n: u64) -> Option<Id<ffi_bufs>> {
+    if n > BUF_MAX {
+        return None;
+    }
+    ffi_bufs.alloc(FfiBuf { len: n as u32, data: [0; 4096] })
+}
+
+// 表の中身を写し出す（長さが違えば false） / copy the contents out (false when the lengths differ)
+fn buf_read(id: Id<ffi_bufs>, out: &mut [u8]) -> bool {
+    if ffi_bufs[id].len as u64 != out.len() {
+        return false;
+    }
+    for i in 0..out.len() {
+        out[i] = ffi_bufs[id].data[i];
+    }
+    true
+}
+
+// 行を 0 で埋めて返す / zero a row and give it back
+fn buf_release(b: Option<Id<ffi_bufs>>) {
+    if let Some(id) = b {
+        for i in 0..BUF_MAX {
+            ffi_bufs[id].data[i] = 0;
+        }
+        ffi_bufs[id].len = 0;
+        ffi_bufs.free(id);
+    }
+}
+
+// 鍵を表へ貸す（#[secret] の表なので秘密のまま置ける） / lend a key to the table (a #[secret] table, so it stays secret)
+fn key_from(k: &[u8]) -> Option<Id<ffi_keys>> {
+    if k.len() > KEY_MAX {
+        return None;
+    }
+    let r = ffi_keys.alloc(FfiKey { len: k.len() as u32, k: [0; 64] });
+    if let Some(id) = r {
+        for i in 0..k.len() {
+            ffi_keys[id].k[i] = k[i];
+        }
+    }
+    r
+}
+
+fn key_zero(n: u64) -> Option<Id<ffi_keys>> {
+    if n > KEY_MAX {
+        return None;
+    }
+    ffi_keys.alloc(FfiKey { len: n as u32, k: [0; 64] })
+}
+
+// 鍵の表の中身を写し出す（読んだ値は秘密のまま） / copy a key row out (the values read stay secret)
+fn key_read(id: Id<ffi_keys>, out: &mut [u8]) -> bool {
+    if key_len(id) as u64 != out.len() {
+        return false;
+    }
+    for i in 0..out.len() {
+        out[i] = ffi_keys[id].k[i];
+    }
+    true
+}
+
+fn key_release(k: Option<Id<ffi_keys>>) {
+    if let Some(id) = k {
+        for i in 0..KEY_MAX {
+            ffi_keys[id].k[i] = 0;
+        }
+        ffi_keys[id].len = 0;
+        ffi_keys.free(id);
+    }
+}
+
+// C の戻り値を Result へ（2 は EINVAL、ほかの 0 以外は EIO） / a C status as a Result (2 is EINVAL, other nonzero values
+// are EIO)
+fn status(rc: u32) -> Result<(), FaultError> {
+    if rc == 0 {
+        Ok(())
+    } else if rc == 2 {
+        Err(EINVAL)
+    } else {
+        Err(EIO)
+    }
+}
+
+// ───── 包み（表の出し入れをまとめる。行が足りなければ ENOMEM） / wrappers (they handle the rows; ENOMEM when rows run
+// out) ─────
+
+fn sha256(data: &[u8], out: &mut [u8; 32]) -> Result<(), FaultError> {
+    let inp = buf_from(data);
+    let o = buf_zero(32);
+    let mut r: Result<(), FaultError> = Err(ENOMEM);
+    if let Some(ii) = inp {
+        if let Some(oi) = o {
+            r = status(c_sha256(ii, oi));
+            if r.is_ok() && !buf_read(oi, out) {
+                r = Err(EIO);
+            }
+        }
+    }
+    buf_release(inp);
+    buf_release(o);
+    r
+}
+
+// AEAD の共通部分（which: 0 = AES-256-GCM、1 = ChaCha20-Poly1305。seal: 暗号化か） / the shared AEAD part (which: 0 =
+// AES-256-GCM, 1 = ChaCha20-Poly1305; seal: encrypt or not)
+fn aead_call(which: u32, seal: bool, key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], inp: &[u8], out: &mut [u8], tag: &mut [u8; 16]) -> Result<(), FaultError> {
+    if inp.len() != out.len() {
+        return Err(EINVAL);
+    }
+    let k = key_from(key);
+    let n = buf_from(nonce);
+    let a = buf_from(aad);
+    let x = buf_from(inp);
+    let y = buf_zero(out.len());
+    let t = if seal { buf_zero(16) } else { buf_from(tag) };
+    let mut r: Result<(), FaultError> = Err(ENOMEM);
+    if let Some(ki) = k {
+        if let Some(ni) = n {
+            if let Some(ai) = a {
+                if let Some(xi) = x {
+                    if let Some(yi) = y {
+                        if let Some(ti) = t {
+                            let rc = if which == 0 {
+                                if seal { c_aes256_gcm_seal(ki, ni, ai, xi, yi, ti) } else { c_aes256_gcm_open(ki, ni, ai, xi, ti, yi) }
+                            } else {
+                                if seal { c_chacha20_poly1305_seal(ki, ni, ai, xi, yi, ti) } else { c_chacha20_poly1305_open(ki, ni, ai, xi, ti, yi) }
+                            };
+                            // 開けなかったとき（タグの不一致は 2 = EINVAL）は、出力を 0 で埋めて返す / when opening fails (a tag
+                            // mismatch is 2 = EINVAL) the output is zeroed
+                            r = status(rc);
+                            if r.is_ok() && (!buf_read(yi, out) || (seal && !buf_read(ti, tag))) {
+                                r = Err(EIO);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    key_release(k);
+    buf_release(n);
+    buf_release(a);
+    buf_release(x);
+    buf_release(y);
+    buf_release(t);
+    if r.is_err() {
+        for i in 0..out.len() {
+            out[i] = 0;
+        }
+    }
+    r
+}
+
+fn aes256_gcm_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], pt: &[u8], ct: &mut [u8], tag: &mut [u8; 16]) -> Result<(), FaultError> {
+    aead_call(0, true, key, nonce, aad, pt, ct, tag)
+}
+
+fn aes256_gcm_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8], tag: &[u8; 16], pt: &mut [u8]) -> Result<(), FaultError> {
+    let mut t: [u8; 16] = [0; 16];
+    for i in 0..16 {
+        t[i] = tag[i];
+    }
+    aead_call(0, false, key, nonce, aad, ct, pt, &mut t)
+}
+
+fn chacha20_poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], pt: &[u8], ct: &mut [u8], tag: &mut [u8; 16]) -> Result<(), FaultError> {
+    aead_call(1, true, key, nonce, aad, pt, ct, tag)
+}
+
+fn chacha20_poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8], tag: &[u8; 16], pt: &mut [u8]) -> Result<(), FaultError> {
+    let mut t: [u8; 16] = [0; 16];
+    for i in 0..16 {
+        t[i] = tag[i];
+    }
+    aead_call(1, false, key, nonce, aad, ct, pt, &mut t)
+}
+
+// X25519（C のライブラリで。結果の共有の秘密は鍵の表を通って秘密のまま戻る） / X25519 in the C library (the shared
+// secret comes back through the key table and stays secret)
+fn x25519(out: &mut [u8; 32], scalar: &[u8; 32], point: &[u8; 32]) -> Result<(), FaultError> {
+    let s = key_from(scalar);
+    let p = buf_from(point);
+    let o = key_zero(32);
+    let mut r: Result<(), FaultError> = Err(ENOMEM);
+    if let Some(si) = s {
+        if let Some(pi) = p {
+            if let Some(oi) = o {
+                r = status(c_x25519(oi, si, pi));
+                if r.is_ok() && !key_read(oi, out) {
+                    r = Err(EIO);
+                }
+            }
+        }
+    }
+    key_release(s);
+    buf_release(p);
+    key_release(o);
+    r
+}

@@ -1,0 +1,9 @@
+// expect: F2711
+// reclaim には同じ qpu_arena の QpuFence が要る（整数は不可） / reclaim needs a QpuFence of the same qpu_arena (not an integer)
+qpu_arena @qpu: Qubit[8];
+fn main() {
+    let raw: u64 = 5;
+    if @qpu.reclaim(raw) {
+        print_int(1);
+    }
+}

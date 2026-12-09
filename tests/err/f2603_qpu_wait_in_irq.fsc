@@ -1,0 +1,14 @@
+// expect: F2603
+// 割り込みハンドラから届く関数では QPU の完了を待てない / no waiting for the QPU in functions reachable from an interrupt
+// handler
+qpu_arena @qpu: Qubit[8];
+fn drain() {
+    let f = @qpu.dispatch(1, 100);
+    @qpu.reclaim_wait(f);
+}
+irq tick at 27 {
+    drain();
+}
+fn main() {
+    irq_open();
+}

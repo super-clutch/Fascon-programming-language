@@ -1,0 +1,11 @@
+// expect: F0382
+// 測定した量子ビットはもう無い（複製不可能定理: 測定で状態は壊れ、写しも作れない）
+// a measured qubit is gone (the no-cloning theorem: measurement destroys the state and no copy can be made)
+qpu_arena @qpu: Qubit[8];
+fn main() {
+    let q0: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.h(&mut q0);
+    let m0: u8 = @qpu.measure(q0);
+    @qpu.x(&mut q0);
+    print_int(m0 as i64);
+}

@@ -1,0 +1,7 @@
+random_bytes 1
+ML-KEM-768 round trip 1
+ML-DSA-65 sign / verify 1
+AEAD round trip 1
+X25519 agreement 1
+select lookup 1
+ct_eq lookup (the F3305 rewrite) 1

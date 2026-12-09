@@ -1,0 +1,12 @@
+client key_share (ek || X25519 public key) sha3-256 ff60c8dfb143edd5e610293e0b12889a2d5d8bd1c9250470667f5cb2541932d5
+1
+shared secret from the OpenSSL key_share sha3-256 682ef91edf5ba2a7e4bf27c89eb2b581d824f0425989c737534d788b7e40b408
+1
+server key_share (ct || X25519 public key) sha3-256 c15887aea59b1505dc0ff1b34ca48a0c55e342185f6a7d7e188ee56ffb516531
+server shared secret sha3-256 2cd5018d4e29261c9e3983d39f841bd042ecbd45975ac4d06f05a2aa2128a7c2
+round trip
+1
+ek failing the modulus check
+22
+low-order X25519 point
+22

@@ -1,0 +1,12 @@
+// expect: F0507
+// 借りたレジスタ（&mut QReg）は持ち主のもの: 参照から取り出して measure_reg で消すことはできない
+// a borrowed register (&mut QReg) belongs to its owner: it cannot be taken out of the reference and consumed by measure_reg
+qpu_arena @qpu: Qubit[8];
+fn read_all(reg: &mut QReg<@qpu, 2>) -> u64 {
+    @qpu.measure_reg(reg)
+}
+fn main() {
+    let reg = @qpu.alloc_reg(2).unwrap();
+    print_int(read_all(&mut reg) as i64);
+    @qpu.reset_reg(reg);
+}

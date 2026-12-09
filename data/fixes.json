@@ -120,6 +120,181 @@
   }
  },
  {
+  "code": "F2710",
+  "kind": "replace_in_line",
+  "pattern": "Qubit[{n}]",
+  "replace": "Qubit[64]",
+  "title": {
+   "ja": "容量を 64 にする（qpu_arena は 1〜4096 本）",
+   "en": "Set the capacity to 64 (a qpu_arena holds 1 to 4096 qubits)"
+  }
+ },
+ {
+  "code": "F2710",
+  "kind": "replace_in_span",
+  "pattern": "cnot",
+  "replace": "cx",
+  "title": {
+   "ja": "制御 NOT は `cx`",
+   "en": "The controlled NOT is `cx`"
+  }
+ },
+ {
+  "code": "F2710",
+  "kind": "replace_in_span",
+  "pattern": "hadamard",
+  "replace": "h",
+  "title": {
+   "ja": "アダマールゲートは `h`",
+   "en": "The Hadamard gate is `h`"
+  }
+ },
+ {
+  "code": "F2710",
+  "kind": "replace_in_span",
+  "pattern": "phase",
+  "replace": "p",
+  "title": {
+   "ja": "位相ゲートは `p`",
+   "en": "The phase gate is `p`"
+  }
+ },
+ {
+  "code": "F2710",
+  "kind": "replace_in_span",
+  "pattern": "cphase",
+  "replace": "cp",
+  "title": {
+   "ja": "制御位相ゲートは `cp`",
+   "en": "The controlled phase gate is `cp`"
+  }
+ },
+ {
+  "code": "F2710",
+  "kind": "replace_in_span",
+  "pattern": "free",
+  "replace": "reset",
+  "title": {
+   "ja": "量子ビットは `reset` で手放す（free は無い）",
+   "en": "Give a qubit up with `reset` (there is no free)"
+  }
+ },
+ {
+  "code": "F2711",
+  "kind": "replace_in_span",
+  "pattern": "Qubit<{x}>",
+  "replace": "Id<{x}>",
+  "title": {
+   "ja": "ふつうの表のハンドルは `Id<..>` にする",
+   "en": "Use `Id<..>` for the handle of an ordinary table"
+  }
+ },
+ {
+  "code": "F2712",
+  "kind": "replace_in_line",
+  "pattern": "Qubit<{x}>",
+  "replace": "u8",
+  "title": {
+   "ja": "量子ビットの代わりに、測った古典ビット（u8）を保存する",
+   "en": "Store the measured classical bit (u8) instead of the qubit"
+  }
+ },
+ {
+  "code": "F2713",
+  "kind": "prefix_line_token",
+  "token": "qpu_arena",
+  "insert": "#[allow(qpu_stub)] ",
+  "title": {
+   "ja": "スタブで動かすのが意図どおりなら `#[allow(qpu_stub)]` を付ける",
+   "en": "If running on the stub is intended, mark it `#[allow(qpu_stub)]`"
+  }
+ },
+ {
+  "code": "F2714",
+  "kind": "insert_at_note",
+  "pattern": "let {v} = {x}.alloc()",
+  "insert": "{x}.reset({v});",
+  "title": {
+   "ja": "有効範囲の出口の前で reset する（測った結果が要らないとき）",
+   "en": "Reset it before the scope exit (when the result is not needed)"
+  },
+  "ident": [
+   "v"
+  ]
+ },
+ {
+  "code": "F2714",
+  "kind": "insert_at_note",
+  "pattern": "let {v}: {t} = {x}.alloc()",
+  "insert": "{x}.reset({v});",
+  "title": {
+   "ja": "有効範囲の出口の前で reset する（測った結果が要らないとき）",
+   "en": "Reset it before the scope exit (when the result is not needed)"
+  },
+  "ident": [
+   "v"
+  ]
+ },
+ {
+  "code": "F2714",
+  "kind": "insert_at_note",
+  "pattern": "let {v} = {x}.alloc_reg(",
+  "insert": "{x}.reset_reg({v});",
+  "title": {
+   "ja": "有効範囲の出口の前で reset_reg する（測った結果が要らないとき）",
+   "en": "Reset the register before the scope exit (when the result is not needed)"
+  },
+  "ident": [
+   "v"
+  ]
+ },
+ {
+  "code": "F2714",
+  "kind": "insert_at_note",
+  "pattern": "let {v}: {t} = {x}.alloc_reg(",
+  "insert": "{x}.reset_reg({v});",
+  "title": {
+   "ja": "有効範囲の出口の前で reset_reg する（測った結果が要らないとき）",
+   "en": "Reset the register before the scope exit (when the result is not needed)"
+  },
+  "ident": [
+   "v"
+  ]
+ },
+ {
+  "code": "F2714",
+  "kind": "insert_at_note",
+  "pattern": "Some({v}) = {x}.alloc()",
+  "insert": "{x}.reset({v});",
+  "title": {
+   "ja": "アームの終わりの前で reset する",
+   "en": "Reset it before the end of the arm"
+  },
+  "ident": [
+   "v"
+  ]
+ },
+ {
+  "code": "F2714",
+  "kind": "replace_in_span",
+  "pattern": "{x}.alloc().unwrap()",
+  "replace": "{x}.reset({x}.alloc().unwrap())",
+  "title": {
+   "ja": "捨てる量子ビットを明示的に reset する",
+   "en": "Reset the discarded qubit explicitly"
+  }
+ },
+ {
+  "code": "F2715",
+  "kind": "replace_in_span",
+  "pattern": "{a}, {b}",
+  "replace": "{a}, {b} + 1",
+  "title": {
+   "ja": "標的を次の量子ビット（+ 1）にする",
+   "en": "Target the next qubit (+ 1)"
+  }
+ },
+ {
   "code": "F3901",
   "kind": "insert_before_enclosing_fn",
   "insert": "#[allow(hpc_io)]",
@@ -156,6 +331,16 @@
   "title": {
    "ja": "NUMA ノード 0 に固定する",
    "en": "Bind it to NUMA node 0"
+  }
+ },
+ {
+  "code": "F3305",
+  "kind": "replace_in_note",
+  "pattern": "{t}[{i}]",
+  "replace": "{ let mut ct_v = {t}[0]; for ct_j in 0..{t}.len() { ct_v = select(ct_eq(&ct_j, &({i} as usize)), {t}[ct_j], ct_v); } ct_v }",
+  "title": {
+   "ja": "全要素を読み `select` で選ぶ定数時間の表引きにする（範囲外の添字は異常で止まらず、先頭の要素になる）",
+   "en": "Make it a constant-time lookup that reads every element and picks with `select` (an out-of-range index no longer faults; it reads as the first element)"
   }
  }
 ]

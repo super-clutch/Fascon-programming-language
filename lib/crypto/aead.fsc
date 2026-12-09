@@ -1,0 +1,811 @@
+// crypto::aead — 認証付き暗号: ChaCha20-Poly1305（RFC 8439）と AES-256-GCM（NIST SP 800-38D、96 ビットの nonce）
+// crypto::aead — authenticated encryption: ChaCha20-Poly1305 (RFC 8439) and AES-256-GCM (NIST SP 800-38D, 96-bit nonces)
+//
+//   let key = aead::ChaChaKey { k: kbytes };
+//   aead::chacha20_poly1305_seal(&key, &nonce, &aad, &pt, &mut ct, &mut tag)?;   // ct と tag は公開してよい / ct and tag are public
+//   aead::chacha20_poly1305_open(&key, &nonce, &aad, &ct, &tag, &mut pt)?;       // タグが違えば EINVAL、pt は 0 のまま
+//                                                                               // a wrong tag gives EINVAL and pt stays zero
+//
+// 定数時間: AES の S ボックスは表を引かず、Boyar-Peralta の論理回路（113 ゲート）を 16 バイトのビットスライスで計算する
+// （ShiftRows・MixColumns もビット面の上の回転とシフト）。GHASH は 128 回のマスクの足し込み。Poly1305 は 26 ビットの 5 本の
+// 桁と 64 ビットの積。タグの検査は全バイトの差を OR してから 1 回だけ判定する。暗号文とタグは関数の中で declassify する
+// （暗号化が公開の境界）。平文と鍵の流れはそのまま秘密
+// constant time: the AES S-box is computed without tables by the Boyar-Peralta circuit (113 gates) on a 16-byte bitslice
+// (ShiftRows and MixColumns are rotations and shifts on the bit planes too). GHASH is 128 masked additions. Poly1305 uses
+// five 26-bit limbs and 64-bit products. The tag check ORs the difference of every byte and decides once. Ciphertexts and
+// tags are declassified inside (encryption is the boundary to public); plaintexts and keys stay secret
+
+// 鍵（どちらも 32 バイト） / keys (32 bytes each)
+#[secret]
+struct ChaChaKey { k: [u8; 32] }
+
+#[secret]
+struct Aes256Key { k: [u8; 32] }
+
+// ───── 小さな道具 / small helpers ─────
+
+fn le32(b: &[u8], off: u64) -> u32 {
+    (b[off] as u32) | ((b[off + 1] as u32) << 8) | ((b[off + 2] as u32) << 16) | ((b[off + 3] as u32) << 24)
+}
+
+fn be64(b: &[u8; 16], off: u64) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..8 {
+        v = (v << 8) | (b[off + i] as u64);
+    }
+    v
+}
+
+fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32 - n))
+}
+
+// ───── ChaCha20（RFC 8439 の 2.3） / ChaCha20 (RFC 8439 section 2.3) ─────
+
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u8; 64]) {
+    let mut s: [u32; 16] = [0; 16];
+    s[0] = 0x61707865;
+    s[1] = 0x3320646e;
+    s[2] = 0x79622d32;
+    s[3] = 0x6b206574;
+    for i in 0..8 {
+        s[4 + i] = le32(key, 4 * i);
+    }
+    s[12] = counter;
+    for i in 0..3 {
+        s[13 + i] = le32(nonce, 4 * i);
+    }
+    let mut x0 = s[0];
+    let mut x1 = s[1];
+    let mut x2 = s[2];
+    let mut x3 = s[3];
+    let mut x4 = s[4];
+    let mut x5 = s[5];
+    let mut x6 = s[6];
+    let mut x7 = s[7];
+    let mut x8 = s[8];
+    let mut x9 = s[9];
+    let mut x10 = s[10];
+    let mut x11 = s[11];
+    let mut x12 = s[12];
+    let mut x13 = s[13];
+    let mut x14 = s[14];
+    let mut x15 = s[15];
+    for _r in 0..10 {
+        x0 = x0.wrapping_add(x4);
+        x12 = rotl32(x12 ^ x0, 16);
+        x8 = x8.wrapping_add(x12);
+        x4 = rotl32(x4 ^ x8, 12);
+        x0 = x0.wrapping_add(x4);
+        x12 = rotl32(x12 ^ x0, 8);
+        x8 = x8.wrapping_add(x12);
+        x4 = rotl32(x4 ^ x8, 7);
+        x1 = x1.wrapping_add(x5);
+        x13 = rotl32(x13 ^ x1, 16);
+        x9 = x9.wrapping_add(x13);
+        x5 = rotl32(x5 ^ x9, 12);
+        x1 = x1.wrapping_add(x5);
+        x13 = rotl32(x13 ^ x1, 8);
+        x9 = x9.wrapping_add(x13);
+        x5 = rotl32(x5 ^ x9, 7);
+        x2 = x2.wrapping_add(x6);
+        x14 = rotl32(x14 ^ x2, 16);
+        x10 = x10.wrapping_add(x14);
+        x6 = rotl32(x6 ^ x10, 12);
+        x2 = x2.wrapping_add(x6);
+        x14 = rotl32(x14 ^ x2, 8);
+        x10 = x10.wrapping_add(x14);
+        x6 = rotl32(x6 ^ x10, 7);
+        x3 = x3.wrapping_add(x7);
+        x15 = rotl32(x15 ^ x3, 16);
+        x11 = x11.wrapping_add(x15);
+        x7 = rotl32(x7 ^ x11, 12);
+        x3 = x3.wrapping_add(x7);
+        x15 = rotl32(x15 ^ x3, 8);
+        x11 = x11.wrapping_add(x15);
+        x7 = rotl32(x7 ^ x11, 7);
+        x0 = x0.wrapping_add(x5);
+        x15 = rotl32(x15 ^ x0, 16);
+        x10 = x10.wrapping_add(x15);
+        x5 = rotl32(x5 ^ x10, 12);
+        x0 = x0.wrapping_add(x5);
+        x15 = rotl32(x15 ^ x0, 8);
+        x10 = x10.wrapping_add(x15);
+        x5 = rotl32(x5 ^ x10, 7);
+        x1 = x1.wrapping_add(x6);
+        x12 = rotl32(x12 ^ x1, 16);
+        x11 = x11.wrapping_add(x12);
+        x6 = rotl32(x6 ^ x11, 12);
+        x1 = x1.wrapping_add(x6);
+        x12 = rotl32(x12 ^ x1, 8);
+        x11 = x11.wrapping_add(x12);
+        x6 = rotl32(x6 ^ x11, 7);
+        x2 = x2.wrapping_add(x7);
+        x13 = rotl32(x13 ^ x2, 16);
+        x8 = x8.wrapping_add(x13);
+        x7 = rotl32(x7 ^ x8, 12);
+        x2 = x2.wrapping_add(x7);
+        x13 = rotl32(x13 ^ x2, 8);
+        x8 = x8.wrapping_add(x13);
+        x7 = rotl32(x7 ^ x8, 7);
+        x3 = x3.wrapping_add(x4);
+        x14 = rotl32(x14 ^ x3, 16);
+        x9 = x9.wrapping_add(x14);
+        x4 = rotl32(x4 ^ x9, 12);
+        x3 = x3.wrapping_add(x4);
+        x14 = rotl32(x14 ^ x3, 8);
+        x9 = x9.wrapping_add(x14);
+        x4 = rotl32(x4 ^ x9, 7);
+    }
+    let mut x: [u32; 16] = [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15];
+    for i in 0..16 {
+        let v = x[i].wrapping_add(s[i]);
+        out[4 * i] = (v & 0xff) as u8;
+        out[4 * i + 1] = ((v >> 8) & 0xff) as u8;
+        out[4 * i + 2] = ((v >> 16) & 0xff) as u8;
+        out[4 * i + 3] = (v >> 24) as u8;
+        x[i] = 0;
+    }
+}
+
+// ───── Poly1305（RFC 8439 の 2.5。26 ビットの 5 本の桁） / Poly1305 (RFC 8439 section 2.5; five 26-bit limbs) ─────
+
+struct Poly { r: [u32; 5], h: [u32; 5], pad: [u32; 4] }
+
+fn poly_init(p: &mut Poly, key: &[u8; 32]) {
+    p.r[0] = le32(key, 0) & 0x3ffffff;
+    p.r[1] = (le32(key, 3) >> 2) & 0x3ffff03;
+    p.r[2] = (le32(key, 6) >> 4) & 0x3ffc0ff;
+    p.r[3] = (le32(key, 9) >> 6) & 0x3f03fff;
+    p.r[4] = (le32(key, 12) >> 8) & 0x00fffff;
+    for i in 0..5 {
+        p.h[i] = 0;
+    }
+    for i in 0..4 {
+        p.pad[i] = le32(key, 16 + 4 * i);
+    }
+}
+
+// 16 バイトの完全なブロック（上に 2^128 のビットを立てる） / a full 16-byte block (with the 2^128 bit set)
+fn poly_block(p: &mut Poly, m: &[u8; 16]) {
+    let r0 = p.r[0] as u64;
+    let r1 = p.r[1] as u64;
+    let r2 = p.r[2] as u64;
+    let r3 = p.r[3] as u64;
+    let r4 = p.r[4] as u64;
+    let s1 = r1 * 5;
+    let s2 = r2 * 5;
+    let s3 = r3 * 5;
+    let s4 = r4 * 5;
+    let h0 = (p.h[0] + (le32(m, 0) & 0x3ffffff)) as u64;
+    let h1 = (p.h[1] + ((le32(m, 3) >> 2) & 0x3ffffff)) as u64;
+    let h2 = (p.h[2] + ((le32(m, 6) >> 4) & 0x3ffffff)) as u64;
+    let h3 = (p.h[3] + ((le32(m, 9) >> 6) & 0x3ffffff)) as u64;
+    let h4 = (p.h[4] + ((le32(m, 12) >> 8) | 0x1000000)) as u64;
+    let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+    let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+    let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+    let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+    let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+    let mut c = d0 >> 26;
+    let mut g0 = d0 & 0x3ffffff;
+    d1 = d1 + c;
+    c = d1 >> 26;
+    let g1 = d1 & 0x3ffffff;
+    d2 = d2 + c;
+    c = d2 >> 26;
+    let g2 = d2 & 0x3ffffff;
+    d3 = d3 + c;
+    c = d3 >> 26;
+    let g3 = d3 & 0x3ffffff;
+    d4 = d4 + c;
+    c = d4 >> 26;
+    let g4 = d4 & 0x3ffffff;
+    g0 = g0 + c * 5;
+    c = g0 >> 26;
+    g0 = g0 & 0x3ffffff;
+    p.h[0] = g0 as u32;
+    p.h[1] = (g1 + c) as u32;
+    p.h[2] = g2 as u32;
+    p.h[3] = g3 as u32;
+    p.h[4] = g4 as u32;
+}
+
+// 16 バイトずつ（最後の端数は 0 で埋めて 1 ブロック。AEAD の pad16） / 16 bytes at a time (the last piece is zero-padded to a
+// block: the pad16 of the AEAD)
+fn poly_padded(p: &mut Poly, data: &[u8]) {
+    let n = data.len();
+    let mut off: u64 = 0;
+    let mut b: [u8; 16] = [0; 16];
+    while off < n {
+        for j in 0..16 {
+            b[j] = 0;
+            if off + j < n {
+                b[j] = data[off + j];
+            }
+        }
+        poly_block(p, &b);
+        off += 16;
+    }
+}
+
+fn poly_finish(p: &mut Poly, mac: &mut [u8; 16]) {
+    let mut h0 = p.h[0];
+    let mut h1 = p.h[1];
+    let mut h2 = p.h[2];
+    let mut h3 = p.h[3];
+    let mut h4 = p.h[4];
+    let mut c = h1 >> 26;
+    h1 = h1 & 0x3ffffff;
+    h2 = h2 + c;
+    c = h2 >> 26;
+    h2 = h2 & 0x3ffffff;
+    h3 = h3 + c;
+    c = h3 >> 26;
+    h3 = h3 & 0x3ffffff;
+    h4 = h4 + c;
+    c = h4 >> 26;
+    h4 = h4 & 0x3ffffff;
+    h0 = h0 + c * 5;
+    c = h0 >> 26;
+    h0 = h0 & 0x3ffffff;
+    h1 = h1 + c;
+    // h + (-p) を求め、h が p 以上ならそちらを選ぶ（マスク） / compute h + (-p) and choose it when h is p or more (masks)
+    let mut g0 = h0 + 5;
+    c = g0 >> 26;
+    g0 = g0 & 0x3ffffff;
+    let mut g1 = h1 + c;
+    c = g1 >> 26;
+    g1 = g1 & 0x3ffffff;
+    let mut g2 = h2 + c;
+    c = g2 >> 26;
+    g2 = g2 & 0x3ffffff;
+    let mut g3 = h3 + c;
+    c = g3 >> 26;
+    g3 = g3 & 0x3ffffff;
+    let g4 = (h4 + c).wrapping_sub(0x4000000);
+    let mask = (g4 >> 31).wrapping_sub(1);
+    h0 = (h0 & !mask) | (g0 & mask);
+    h1 = (h1 & !mask) | (g1 & mask);
+    h2 = (h2 & !mask) | (g2 & mask);
+    h3 = (h3 & !mask) | (g3 & mask);
+    h4 = (h4 & !mask) | (g4 & mask);
+    let w0 = h0 | (h1 << 26);
+    let w1 = (h1 >> 6) | (h2 << 20);
+    let w2 = (h2 >> 12) | (h3 << 14);
+    let w3 = (h3 >> 18) | (h4 << 8);
+    let mut f = (w0 as u64) + (p.pad[0] as u64);
+    let o0 = f as u32;
+    f = (w1 as u64) + (p.pad[1] as u64) + (f >> 32);
+    let o1 = f as u32;
+    f = (w2 as u64) + (p.pad[2] as u64) + (f >> 32);
+    let o2 = f as u32;
+    f = (w3 as u64) + (p.pad[3] as u64) + (f >> 32);
+    let o3 = f as u32;
+    let o: [u32; 4] = [o0, o1, o2, o3];
+    for i in 0..4 {
+        mac[4 * i] = (o[i] & 0xff) as u8;
+        mac[4 * i + 1] = ((o[i] >> 8) & 0xff) as u8;
+        mac[4 * i + 2] = ((o[i] >> 16) & 0xff) as u8;
+        mac[4 * i + 3] = (o[i] >> 24) as u8;
+    }
+}
+
+// 長さの 16 バイト（le64(aad) || le64(text)） / the 16-byte length block (le64(aad) || le64(text))
+fn len_block(b: &mut [u8; 16], a: u64, t: u64) {
+    for i in 0..8 {
+        b[i] = ((a >> (8 * i)) & 0xff) as u8;
+        b[8 + i] = ((t >> (8 * i)) & 0xff) as u8;
+    }
+}
+
+// ChaCha20 の鍵ストリームを XOR する（counter から） / XOR the ChaCha20 key stream (from counter)
+fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, input: &[u8], output: &mut [u8]) {
+    let n = input.len();
+    let mut ks: [u8; 64] = [0; 64];
+    let mut off: u64 = 0;
+    let mut ctr = counter;
+    while off < n {
+        chacha20_block(key, ctr, nonce, &mut ks);
+        for j in 0..64 {
+            if off + j < n {
+                output[off + j] = input[off + j] ^ ks[j];
+            }
+        }
+        off += 64;
+        ctr = ctr.wrapping_add(1);
+    }
+}
+
+fn chacha_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8], tag: &mut [u8; 16]) {
+    let mut blk: [u8; 64] = [0; 64];
+    chacha20_block(key, 0, nonce, &mut blk);
+    let mut pk: [u8; 32] = [0; 32];
+    for i in 0..32 {
+        pk[i] = blk[i];
+    }
+    let mut p = Poly { r: [0; 5], h: [0; 5], pad: [0; 4] };
+    poly_init(&mut p, &pk);
+    poly_padded(&mut p, aad);
+    poly_padded(&mut p, ct);
+    let mut lb: [u8; 16] = [0; 16];
+    len_block(&mut lb, aad.len(), ct.len());
+    poly_block(&mut p, &lb);
+    poly_finish(&mut p, tag);
+}
+
+// 暗号化。ct は pt と同じ長さ（違えば EINVAL）。1 回の呼び出しは 256 GiB 未満 / encryption; ct is as long as pt (EINVAL
+// otherwise); one call covers less than 256 GiB
+fn chacha20_poly1305_seal(key: &ChaChaKey, nonce: &[u8; 12], aad: &[u8], pt: &[u8], ct: &mut [u8], tag: &mut [u8; 16]) -> Result<(), FaultError> {
+    let n = pt.len();
+    if ct.len() != n || n > 274877906880 {
+        return Err(EINVAL);
+    }
+    let mut ks: [u8; 64] = [0; 64];
+    let mut off: u64 = 0;
+    let mut ctr: u32 = 1;
+    while off < n {
+        chacha20_block(&key.k, ctr, nonce, &mut ks);
+        for j in 0..64 {
+            if off + j < n {
+                ct[off + j] = declassify(pt[off + j] ^ ks[j]);
+            }
+        }
+        off += 64;
+        ctr = ctr.wrapping_add(1);
+    }
+    let mut t: [u8; 16] = [0; 16];
+    chacha_tag(&key.k, nonce, aad, ct, &mut t);
+    for i in 0..16 {
+        tag[i] = declassify(t[i]);
+    }
+    Ok(())
+}
+
+// 復号。タグが合わなければ pt を 0 で埋めて EINVAL（平文は検査の後でだけ書く） / decryption; on a tag mismatch pt is zeroed
+// and the result is EINVAL (plaintext is written only after the check)
+fn chacha20_poly1305_open(key: &ChaChaKey, nonce: &[u8; 12], aad: &[u8], ct: &[u8], tag: &[u8; 16], pt: &mut [u8]) -> Result<(), FaultError> {
+    let n = ct.len();
+    if pt.len() != n || n > 274877906880 {
+        return Err(EINVAL);
+    }
+    let mut t: [u8; 16] = [0; 16];
+    chacha_tag(&key.k, nonce, aad, ct, &mut t);
+    let mut d: u8 = 0;
+    for i in 0..16 {
+        d = d | (t[i] ^ tag[i]);
+    }
+    if declassify(d != 0) {
+        for i in 0..n {
+            pt[i] = 0;
+        }
+        return Err(EINVAL);
+    }
+    chacha20_xor(&key.k, nonce, 1, ct, pt);
+    Ok(())
+}
+
+// ───── AES-256（FIPS 197。16 バイトのビットスライス: 面 i はバイトのビット i、位置は 4 * 行 + 列） ─────
+// ───── AES-256 (FIPS 197; a 16-byte bitslice: plane i is bit i of each byte, at position 4 * row + column) ─────
+
+// S ボックス（Boyar-Peralta の回路。8 つの面の上で 16 バイトを同時に） / the S-box (the Boyar-Peralta circuit; 16 bytes at
+// once on the 8 planes)
+fn sbox(p: &mut [u16; 8]) {
+    let x0 = p[7];
+    let x1 = p[6];
+    let x2 = p[5];
+    let x3 = p[4];
+    let x4 = p[3];
+    let x5 = p[2];
+    let x6 = p[1];
+    let x7 = p[0];
+    let y14 = x3 ^ x5;
+    let y13 = x0 ^ x6;
+    let y9 = x0 ^ x3;
+    let y8 = x0 ^ x5;
+    let t0 = x1 ^ x2;
+    let y1 = t0 ^ x7;
+    let y4 = y1 ^ x3;
+    let y12 = y13 ^ y14;
+    let y2 = y1 ^ x0;
+    let y5 = y1 ^ x6;
+    let y3 = y5 ^ y8;
+    let t1 = x4 ^ y12;
+    let y15 = t1 ^ x5;
+    let y20 = t1 ^ x1;
+    let y6 = y15 ^ x7;
+    let y10 = y15 ^ t0;
+    let y11 = y20 ^ y9;
+    let y7 = x7 ^ y11;
+    let y17 = y10 ^ y11;
+    let y19 = y10 ^ y8;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let y18 = x0 ^ y16;
+    let t2 = y12 & y15;
+    let t3 = y3 & y6;
+    let t4 = t3 ^ t2;
+    let t5 = y4 & x7;
+    let t6 = t5 ^ t2;
+    let t7 = y13 & y16;
+    let t8 = y5 & y1;
+    let t9 = t8 ^ t7;
+    let t10 = y2 & y7;
+    let t11 = t10 ^ t7;
+    let t12 = y9 & y11;
+    let t13 = y14 & y17;
+    let t14 = t13 ^ t12;
+    let t15 = y8 & y10;
+    let t16 = t15 ^ t12;
+    let t17 = t4 ^ t14;
+    let t18 = t6 ^ t16;
+    let t19 = t9 ^ t14;
+    let t20 = t11 ^ t16;
+    let t21 = t17 ^ y20;
+    let t22 = t18 ^ y19;
+    let t23 = t19 ^ y21;
+    let t24 = t20 ^ y18;
+    let t25 = t21 ^ t22;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t28 = t25 & t27;
+    let t29 = t28 ^ t22;
+    let t30 = t23 ^ t24;
+    let t31 = t22 ^ t26;
+    let t32 = t31 & t30;
+    let t33 = t32 ^ t24;
+    let t34 = t23 ^ t33;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t37 = t36 ^ t34;
+    let t38 = t27 ^ t36;
+    let t39 = t29 & t38;
+    let t40 = t25 ^ t39;
+    let t41 = t40 ^ t37;
+    let t42 = t29 ^ t33;
+    let t43 = t29 ^ t40;
+    let t44 = t33 ^ t37;
+    let t45 = t42 ^ t41;
+    let z0 = t44 & y15;
+    let z1 = t37 & y6;
+    let z2 = t33 & x7;
+    let z3 = t43 & y16;
+    let z4 = t40 & y1;
+    let z5 = t29 & y7;
+    let z6 = t42 & y11;
+    let z7 = t45 & y17;
+    let z8 = t41 & y10;
+    let z9 = t44 & y12;
+    let z10 = t37 & y3;
+    let z11 = t33 & y4;
+    let z12 = t43 & y13;
+    let z13 = t40 & y5;
+    let z14 = t29 & y2;
+    let z15 = t42 & y9;
+    let z16 = t45 & y14;
+    let z17 = t41 & y8;
+    let t46 = z15 ^ z16;
+    let t47 = z10 ^ z11;
+    let t48 = z5 ^ z13;
+    let t49 = z9 ^ z10;
+    let t50 = z2 ^ z12;
+    let t51 = z2 ^ z5;
+    let t52 = z7 ^ z8;
+    let t53 = z0 ^ z3;
+    let t54 = z6 ^ z7;
+    let t55 = z16 ^ z17;
+    let t56 = z12 ^ t48;
+    let t57 = t50 ^ t53;
+    let t58 = z4 ^ t46;
+    let t59 = z3 ^ t54;
+    let t60 = t46 ^ t57;
+    let t61 = z14 ^ t57;
+    let t62 = t52 ^ t58;
+    let t63 = t49 ^ t58;
+    let t64 = z4 ^ t59;
+    let t65 = t61 ^ t62;
+    let t66 = z1 ^ t63;
+    let s0 = t59 ^ t63;
+    let s6 = t56 ^ !t62;
+    let s7 = t48 ^ !t60;
+    let t67 = t64 ^ t65;
+    let s3 = t53 ^ t66;
+    let s4 = t51 ^ t66;
+    let s5 = t47 ^ t65;
+    let s1 = t64 ^ !s3;
+    let s2 = t55 ^ !t67;
+    p[7] = s0;
+    p[6] = s1;
+    p[5] = s2;
+    p[4] = s3;
+    p[3] = s4;
+    p[2] = s5;
+    p[1] = s6;
+    p[0] = s7;
+}
+
+fn to_planes(b: &[u8; 16], p: &mut [u16; 8]) {
+    for i in 0..8 {
+        p[i] = 0;
+    }
+    for n in 0..16 {
+        let q = 4 * (n % 4) + n / 4;
+        let v = b[n] as u16;
+        for i in 0..8 {
+            p[i] = p[i] | (((v >> i) & 1) << q);
+        }
+    }
+}
+
+fn from_planes(p: &[u16; 8], b: &mut [u8; 16]) {
+    for n in 0..16 {
+        let q = 4 * (n % 4) + n / 4;
+        let mut v: u16 = 0;
+        for i in 0..8 {
+            v = v | (((p[i] >> q) & 1) << i);
+        }
+        b[n] = v as u8;
+    }
+}
+
+// 行 r を r 列ぶん左へ回す（面の上では 4 ビットの組ごとの回転） / rotate row r left by r columns (a rotation of each 4-bit group
+// on the planes)
+fn shift_rows(p: &mut [u16; 8]) {
+    for i in 0..8 {
+        let x = p[i];
+        p[i] = (x & 0x000F) | ((x >> 1) & 0x0070) | ((x << 3) & 0x0080) | ((x >> 2) & 0x0300) | ((x << 2) & 0x0C00) | ((x >> 3) & 0x1000) | ((x << 1) & 0xE000);
+    }
+}
+
+// 列の混ぜ合わせ: 2 a ^ 3 a(r+1) ^ a(r+2) ^ a(r+3)。行をずらすのは 4 ビットの回転、2 倍は面の付け替え
+// MixColumns: 2 a ^ 3 a(r+1) ^ a(r+2) ^ a(r+3); shifting rows is a 4-bit rotation, doubling relabels the planes
+fn mix_columns(p: &mut [u16; 8]) {
+    let mut s1: [u16; 8] = [0; 8];
+    let mut s2: [u16; 8] = [0; 8];
+    let mut s3: [u16; 8] = [0; 8];
+    let mut t: [u16; 8] = [0; 8];
+    for i in 0..8 {
+        let x = p[i];
+        s1[i] = (x >> 4) | (x << 12);
+        s2[i] = (x >> 8) | (x << 8);
+        s3[i] = (x >> 12) | (x << 4);
+        t[i] = x ^ s1[i];
+    }
+    let mut d: [u16; 8] = [0; 8];
+    d[0] = t[7];
+    d[1] = t[0] ^ t[7];
+    d[2] = t[1];
+    d[3] = t[2] ^ t[7];
+    d[4] = t[3] ^ t[7];
+    d[5] = t[4];
+    d[6] = t[5];
+    d[7] = t[6];
+    for i in 0..8 {
+        p[i] = d[i] ^ s1[i] ^ s2[i] ^ s3[i];
+    }
+}
+
+// 4 バイトの語の S ボックス（鍵の展開） / the S-box on a 4-byte word (key expansion)
+fn sub_word(w: u32) -> u32 {
+    let mut p: [u16; 8] = [0; 8];
+    for j in 0..4 {
+        let byte = (w >> (24 - 8 * j)) & 0xff;
+        for i in 0..8 {
+            p[i] = p[i] | ((((byte >> i) & 1) as u16) << j);
+        }
+    }
+    sbox(&mut p);
+    let mut r: u32 = 0;
+    for j in 0..4 {
+        let mut byte: u32 = 0;
+        for i in 0..8 {
+            byte = byte | ((((p[i] >> j) & 1) as u32) << i);
+        }
+        r = r | (byte << (24 - 8 * j));
+    }
+    r
+}
+
+// 鍵の展開: 15 個のラウンド鍵を面の形で（8 x 15 = 120） / key expansion: the 15 round keys in plane form (8 x 15 = 120)
+fn aes256_expand(rk: &mut [u16; 120], key: &[u8; 32]) {
+    let mut w: [u32; 60] = [0; 60];
+    for i in 0..8 {
+        w[i] = ((key[4 * i] as u32) << 24) | ((key[4 * i + 1] as u32) << 16) | ((key[4 * i + 2] as u32) << 8) | (key[4 * i + 3] as u32);
+    }
+    let mut rcon: u32 = 1;
+    for i in 8..60 {
+        let mut t = w[i - 1];
+        if i % 8 == 0 {
+            t = sub_word((t << 8) | (t >> 24)) ^ (rcon << 24);
+            rcon = rcon << 1;
+            if rcon > 0xff {
+                rcon = rcon ^ 0x11b;
+            }
+        } else if i % 8 == 4 {
+            t = sub_word(t);
+        }
+        w[i] = w[i - 8] ^ t;
+    }
+    let mut b: [u8; 16] = [0; 16];
+    let mut p: [u16; 8] = [0; 8];
+    for r in 0..15 {
+        for n in 0..16 {
+            b[n] = ((w[4 * r + n / 4] >> (24 - 8 * (n % 4))) & 0xff) as u8;
+        }
+        to_planes(&b, &mut p);
+        for i in 0..8 {
+            rk[8 * r + i] = p[i];
+        }
+    }
+}
+
+fn aes256_block(rk: &[u16; 120], inp: &[u8; 16], out: &mut [u8; 16]) {
+    let mut p: [u16; 8] = [0; 8];
+    to_planes(inp, &mut p);
+    for i in 0..8 {
+        p[i] = p[i] ^ rk[i];
+    }
+    for r in 1..14 {
+        sbox(&mut p);
+        shift_rows(&mut p);
+        mix_columns(&mut p);
+        for i in 0..8 {
+            p[i] = p[i] ^ rk[8 * r + i];
+        }
+    }
+    sbox(&mut p);
+    shift_rows(&mut p);
+    for i in 0..8 {
+        p[i] = p[i] ^ rk[112 + i];
+    }
+    from_planes(&p, out);
+}
+
+// ───── GHASH（GF(2^128)、GCM のビットの並び。分岐なしのマスク） / GHASH (GF(2^128) in GCM bit order; branch-free masks) ─────
+
+fn gf_mul(x: &mut [u64; 2], h: &[u64; 2]) {
+    let mut z0: u64 = 0;
+    let mut z1: u64 = 0;
+    let mut v0 = h[0];
+    let mut v1 = h[1];
+    for w in 0..2 {
+        let xw = x[w];
+        for i in 0..64 {
+            let bit = (xw >> (63 - i)) & 1;
+            let m = !(bit.wrapping_sub(1));
+            z0 = z0 ^ (v0 & m);
+            z1 = z1 ^ (v1 & m);
+            let lm = !((v1 & 1).wrapping_sub(1));
+            v1 = (v1 >> 1) | (v0 << 63);
+            v0 = (v0 >> 1) ^ (0xE100000000000000 & lm);
+        }
+    }
+    x[0] = z0;
+    x[1] = z1;
+}
+
+fn ghash_padded(y: &mut [u64; 2], h: &[u64; 2], data: &[u8]) {
+    let n = data.len();
+    let mut off: u64 = 0;
+    let mut b: [u8; 16] = [0; 16];
+    while off < n {
+        for j in 0..16 {
+            b[j] = 0;
+            if off + j < n {
+                b[j] = data[off + j];
+            }
+        }
+        y[0] = y[0] ^ be64(&b, 0);
+        y[1] = y[1] ^ be64(&b, 8);
+        gf_mul(y, h);
+        off += 16;
+    }
+}
+
+// 計数器のブロック J0 + c（96 ビットの nonce、下 32 ビットを c に） / the counter block J0 + c (96-bit nonce, the low 32 bits
+// set to c)
+fn ctr_block(b: &mut [u8; 16], nonce: &[u8; 12], c: u32) {
+    for i in 0..12 {
+        b[i] = nonce[i];
+    }
+    b[12] = (c >> 24) as u8;
+    b[13] = ((c >> 16) & 0xff) as u8;
+    b[14] = ((c >> 8) & 0xff) as u8;
+    b[15] = (c & 0xff) as u8;
+}
+
+fn gcm_tag(rk: &[u16; 120], nonce: &[u8; 12], aad: &[u8], ct: &[u8], tag: &mut [u8; 16]) {
+    let zero: [u8; 16] = [0; 16];
+    let mut hb: [u8; 16] = [0; 16];
+    aes256_block(rk, &zero, &mut hb);
+    let h: [u64; 2] = [be64(&hb, 0), be64(&hb, 8)];
+    let mut y: [u64; 2] = [0, 0];
+    ghash_padded(&mut y, &h, aad);
+    ghash_padded(&mut y, &h, ct);
+    y[0] = y[0] ^ (aad.len() * 8);
+    y[1] = y[1] ^ (ct.len() * 8);
+    gf_mul(&mut y, &h);
+    let mut j0: [u8; 16] = [0; 16];
+    ctr_block(&mut j0, nonce, 1);
+    let mut ek: [u8; 16] = [0; 16];
+    aes256_block(rk, &j0, &mut ek);
+    for i in 0..8 {
+        tag[i] = ek[i] ^ (((y[0] >> (56 - 8 * i)) & 0xff) as u8);
+        tag[8 + i] = ek[8 + i] ^ (((y[1] >> (56 - 8 * i)) & 0xff) as u8);
+    }
+}
+
+fn gcm_ctr(rk: &[u16; 120], nonce: &[u8; 12], input: &[u8], output: &mut [u8]) {
+    let n = input.len();
+    let mut cb: [u8; 16] = [0; 16];
+    let mut ks: [u8; 16] = [0; 16];
+    let mut off: u64 = 0;
+    let mut c: u32 = 2;
+    while off < n {
+        ctr_block(&mut cb, nonce, c);
+        aes256_block(rk, &cb, &mut ks);
+        for j in 0..16 {
+            if off + j < n {
+                output[off + j] = input[off + j] ^ ks[j];
+            }
+        }
+        off += 16;
+        c = c.wrapping_add(1);
+    }
+}
+
+// 暗号化（96 ビットの nonce）。ct は pt と同じ長さ（違えば EINVAL）。1 回の呼び出しは 64 GiB 未満
+// encryption (96-bit nonce); ct is as long as pt (EINVAL otherwise); one call covers less than 64 GiB
+fn aes256_gcm_seal(key: &Aes256Key, nonce: &[u8; 12], aad: &[u8], pt: &[u8], ct: &mut [u8], tag: &mut [u8; 16]) -> Result<(), FaultError> {
+    let n = pt.len();
+    if ct.len() != n || n > 68719476704 {
+        return Err(EINVAL);
+    }
+    let mut rk: [u16; 120] = [0; 120];
+    aes256_expand(&mut rk, &key.k);
+    let mut cb: [u8; 16] = [0; 16];
+    let mut ks: [u8; 16] = [0; 16];
+    let mut off: u64 = 0;
+    let mut c: u32 = 2;
+    while off < n {
+        ctr_block(&mut cb, nonce, c);
+        aes256_block(&rk, &cb, &mut ks);
+        for j in 0..16 {
+            if off + j < n {
+                ct[off + j] = declassify(pt[off + j] ^ ks[j]);
+            }
+        }
+        off += 16;
+        c = c.wrapping_add(1);
+    }
+    let mut t: [u8; 16] = [0; 16];
+    gcm_tag(&rk, nonce, aad, ct, &mut t);
+    for i in 0..16 {
+        tag[i] = declassify(t[i]);
+    }
+    Ok(())
+}
+
+// 復号。タグが合わなければ pt を 0 で埋めて EINVAL / decryption; on a tag mismatch pt is zeroed and the result is EINVAL
+fn aes256_gcm_open(key: &Aes256Key, nonce: &[u8; 12], aad: &[u8], ct: &[u8], tag: &[u8; 16], pt: &mut [u8]) -> Result<(), FaultError> {
+    let n = ct.len();
+    if pt.len() != n || n > 68719476704 {
+        return Err(EINVAL);
+    }
+    let mut rk: [u16; 120] = [0; 120];
+    aes256_expand(&mut rk, &key.k);
+    let mut t: [u8; 16] = [0; 16];
+    gcm_tag(&rk, nonce, aad, ct, &mut t);
+    let mut d: u8 = 0;
+    for i in 0..16 {
+        d = d | (t[i] ^ tag[i]);
+    }
+    if declassify(d != 0) {
+        for i in 0..n {
+            pt[i] = 0;
+        }
+        return Err(EINVAL);
+    }
+    gcm_ctr(&rk, nonce, ct, pt);
+    Ok(())
+}

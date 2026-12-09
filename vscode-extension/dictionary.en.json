@@ -229,14 +229,15 @@
   "name": "F0382",
   "category": "Error codes",
   "summary": "Use after move",
-  "detail": "`own T` (and values containing own) are move-only: passing by value, assignment, a `spawn_on` argument and a channel `send` move the ownership. The variable was used again after the move (further down in program order). Moving in only some arms of a match and using the value after the match is still F0382 (union rule). A move inside a loop is F0382 when the next iteration uses it.",
+  "detail": "`own T` (and values containing own) are move-only: passing by value, assignment, a `spawn_on` argument and a channel `send` move the ownership. The variable was used again after the move (further down in program order). Moving in only some arms of a match and using the value after the match is still F0382 (union rule). A move inside a loop is F0382 when the next iteration uses it. Qubits `Qubit<@q>` are move-only too and are consumed by `@q.measure(q)` and `@q.reset(q)`; using a consumed qubit is F0382 as well (the no-cloning theorem: measurement destroys the state, and there is no `.clone()`). Registers `QReg<@q, N>` are the same and are consumed by `@q.measure_reg(r)` and `@q.reset_reg(r)`.",
   "constraints": "There are no implicit copies. A moved variable cannot be used until it is assigned again.",
-  "remedy": "Move it after its last use, pass a reference (`&x`), or clone it explicitly with `.clone()`. `fascon explain` shows the timeline from the move to the use.",
+  "remedy": "Move it after its last use, pass a reference (`&x`), or clone it explicitly with `.clone()`. `fascon explain` shows the timeline from the move to the use. A qubit cannot be cloned: use the measured classical bit (u8), or alloc a new qubit.",
   "aliases": [
    "use after move",
    "移動後使用",
    "moved",
-   "move"
+   "move",
+   "Qubit after measure"
   ]
  },
  {
@@ -361,14 +362,15 @@
   "name": "F0499",
   "category": "Error codes",
   "summary": "The same place is mutably borrowed twice in one call",
-  "detail": "The arguments of one call borrow the same place (or part of it) twice with `&mut`. Two slots of one arena (`&mut a[x], &mut a[y]`) count too, because the Ids may be equal. References are second-class, so a borrow exists only during the call and conflicts are decided statically within that call.",
+  "detail": "The arguments of one call borrow the same place (or part of it) twice with `&mut`. Two slots of one arena (`&mut a[x], &mut a[y]`) count too, because the Ids may be equal. References are second-class, so a borrow exists only during the call and conflicts are decided statically within that call. A two-qubit gate that borrows one qubit twice, `@q.cx(&mut a, &mut a)`, is this error too: a controlled gate on itself amounts to cloning the qubit (the no-cloning theorem).",
   "constraints": "At any point there is at most one mutable borrow of a place.",
-  "remedy": "Split the call, or pass different fields (`&mut a.x, &mut a.y` is fine). For two arena slots, read the values out and write them back.",
+  "remedy": "Split the call, or pass different fields (`&mut a.x, &mut a.y` is fine). For two arena slots, read the values out and write them back. Pass two different qubits to a two-qubit gate.",
   "aliases": [
    "double borrow",
    "可変借用",
    "&mut",
-   "二重借用"
+   "二重借用",
+   "self CNOT"
   ]
  },
  {
@@ -399,9 +401,9 @@
   "name": "F0507",
   "category": "Error codes",
   "summary": "Move out of a field, referent, static or own contents",
-  "detail": "Ownership was taken out of a struct field, a referent (`*r`) or a static (partial moves are forbidden). This includes replacing an own through a binding of the own place (`match w.ok { b => .. }`, `if let Some(b) = w.status`): like `&mut w.ok`, the binding refers to the contents of the own. It also includes taking a non-copyable value (a struct, a Str, ...) out of the contents of a non-struct own (`*b`) and moving an own field out (`let b = ctx.buffer;`), since either would leave the own empty.",
+  "detail": "Ownership was taken out of a struct field, a referent (`*r`) or a static (partial moves are forbidden). This includes replacing an own through a binding of the own place (`match w.ok { b => .. }`, `if let Some(b) = w.status`): like `&mut w.ok`, the binding refers to the contents of the own. It also includes taking a non-copyable value (a struct, a Str, ...) out of the contents of a non-struct own (`*b`) and moving an own field out (`let b = ctx.buffer;`), since either would leave the own empty. It also includes giving up a move-only handle (Qubit, QReg, GpuBuf, Dma) through a reference: measure / reset of a qubit, measure_reg / reset_reg of a register, dispatch / free of a gpu_arena handle and lend / free of a dma_arena handle take the handle by value, so a borrowed parameter (`h: &mut Dma<@b>`) or a binding of an Option place (`if let Some(h) = slot`) cannot be passed (its owner would keep a handle that the device or the arena already has).",
   "constraints": "There are no implicit copies.",
-  "remedy": "Clone explicitly with `.clone()`. To replace an own, assign the original place (`w.ok = own Button { .. }`). Read the contents of an own as a copy with `*b` (`let v = *ctx.buffer;`), or move the whole own (without `*`).",
+  "remedy": "Clone explicitly with `.clone()`. To replace an own, assign the original place (`w.ok = own Button { .. }`). Read the contents of an own as a copy with `*b` (`let v = *ctx.buffer;`), or move the whole own (without `*`). Take a handle by value (`h: Dma<@b>`), or take it out of its Option place first (`if let Some(h) = slot.take()`).",
   "aliases": [
    "move out",
    "部分移動",
@@ -1581,6 +1583,33 @@
   "aliases": []
  },
  {
+  "name": "F2105",
+  "category": "Error codes",
+  "summary": "on a 32-bit target an arena capacity is outside 1..1,048,576 (an Id index has at most 20 bits)",
+  "detail": "With `--target i686 / armv7 / armv7m / armv6m / riscv32` (or `// fascon-target:`), Id = [generation 32-K | index K] lives in one general register and keeps at least 12 generation bits (4,095 reuses per slot), so K is at most 20; an arena with a capacity of 1,048,577 or more is an error. The limit of 64-bit targets (16,777,216) does not change.",
+  "constraints": "",
+  "remedy": "Keep the capacity at 1,048,576 or less, or split the table into several arenas.",
+  "aliases": []
+ },
+ {
+  "name": "F2106",
+  "category": "Error codes",
+  "summary": "on a 32-bit target an arena table does not fit the 32-bit address space",
+  "detail": "On a 32-bit target one arena table (slots, live / generation / link, columns) may be at most PTRDIFF_MAX (2,147,483,647 bytes), the largest C object, and all tables together at most 2 GiB. Sizes follow the computation of `fascon regions` (a True-SoA table counts the part left in the slot plus its columns), so offset arithmetic (slot times size) stays within 32 bits.",
+  "constraints": "",
+  "remedy": "Lower the capacity, make the element smaller (move big arrays into own T regions) or split the table.",
+  "aliases": []
+ },
+ {
+  "name": "F2107",
+  "category": "Error codes",
+  "summary": "a 32-bit CPU cannot be combined with --target generic-os / hpc",
+  "detail": "generic-os and hpc are built on 64-bit Ids ([generation 32 | index 32]) and 64-bit virtual address reservations (arena tables pinned at high addresses), so they are not available on a 32-bit (ILP32) CPU; on 32 bits use plain 1.0 or rtos (--target rtos+armv7m and the like).",
+  "constraints": "",
+  "remedy": "Use `--target i686` (plain 1.0) or `--target rtos+armv7m`.",
+  "aliases": []
+ },
+ {
   "name": "F2201",
   "category": "Error codes",
   "summary": "fixed-address region index out of bounds (compile time)",
@@ -2647,8 +2676,8 @@
  {
   "name": "#[secret]",
   "category": "Universal-OS extension (1.0)",
-  "summary": "a secret value (a key ...): no copies, output or secret-dependent branches; volatile zeroing on drop",
-  "detail": "On structs, fields and `#[secret] let`. Copies into non-secret places, passing by value and output are F3301; secret-dependent if / match / while / comparisons / && / indices are F3302 (use the constant-time `ct_eq(&a, &b)`); asm operands are F3303; mismatched ct_eq types are F3304. Every drop path runs fascon_secure_zero (volatile stores + an asm taking the address + a barrier: never removed by DSE). With #[on_drop] the order is 1. on_drop → 2. zeroing + barrier → 3. free.",
+  "summary": "a secret value (a key ...): no copies, output, secret-dependent branches, indices or division; volatile zeroing on drop",
+  "detail": "On structs, fields and `#[secret] let`. Copies into non-secret places, passing by value and output are F3301; secret-dependent if / match / while / comparisons / && are F3302 (use the constant-time `ct_eq(&a, &b)` or `select(c, a, b)`); asm operands are F3303; mismatched ct_eq / select types are F3304; indices are F3305; / and % are F3306. Every drop path runs fascon_secure_zero (volatile stores + an asm taking the address + a barrier: never removed by DSE). With #[on_drop] the order is 1. on_drop → 2. zeroing + barrier → 3. free. Programs that import crypto:: run in crypto mode, where secrets are tracked through the flow of values as well as by type (see the crypto mode entry).",
   "constraints": "",
   "remedy": "",
   "aliases": [
@@ -2659,7 +2688,126 @@
    "F3303",
    "F3304",
    "constant time",
-   "定数時間"
+   "定数時間",
+   "select"
+  ]
+ },
+ {
+  "name": "暗号モード",
+  "category": "Cryptography (1.0)",
+  "summary": "the automatic guarantees for secrets in programs that import crypto:: (value-flow tracking, constant-time ==, wiping on every exit)",
+  "detail": "Enabled by `import crypto::..` (the generated C of existing programs does not change). Labels are propagated from secret sources (#[secret] types, the output of random_bytes) through assignments, operations and function summaries (flows per argument slot; structs per first-level field), and secret-dependent branches (F3302), indices (F3305), division (F3306) and undeclared releases (F3307) are checked. `==` / `!=` between secrets become constant-time comparisons (fascon_ct_eq_u64 / fascon_ct_memeq), and the bool result is secret too. Locals and parameters holding secrets are wiped on every exit (normal return, early return, `?`): arrays and structs with fascon_secure_zero, integers by storing 0 behind an asm barrier. A function outside crypto:: that called a secret-handling crypto:: function zeroes, on its exits, the stack the library used (an estimate, including temporaries the C compiler spilled).",
+  "constraints": "Temporaries the C compiler spills inside your own functions are outside the wiping of named variables (the stack scrub covers crypto:: calls).",
+  "remedy": "",
+  "aliases": [
+   "crypto mode",
+   "constant time",
+   "定数時間",
+   "スタックの掃除",
+   "stack scrub",
+   "FASCON_SCRUB_BYTES"
+  ]
+ },
+ {
+  "name": "select",
+  "category": "Cryptography (1.0)",
+  "summary": "`select(c, a, b)`: a branch-free choice (a when c is true, b otherwise)",
+  "detail": "c is a bool; a and b are the same integer type or bool. In C it becomes mask arithmetic (fascon_ct_select_u64: a 32-bit mask passed through an asm barrier, then (a & m) | (b & ~m)) with no branch instruction. Used for ML-KEM implicit rejection, the X25519 ladder and constant-time table lookups (read every element with `acc = select(ct_eq(&k, &i), t[k], acc)`). A function of your own with the same name takes precedence.",
+  "constraints": "Arrays and structs cannot be selected (F3304; select element by element).",
+  "remedy": "",
+  "aliases": [
+   "CMOV",
+   "CSEL",
+   "マスク演算",
+   "mask arithmetic"
+  ]
+ },
+ {
+  "name": "declassify",
+  "category": "Cryptography (1.0)",
+  "summary": "`declassify(v)`: declares a value the algorithm makes public (drops the secret label)",
+  "detail": "The value is unchanged (nothing is added in C). Write it only for values the specification makes public: ciphertexts, tags, public keys, the public matrix seed ρ, rejection-sampling decisions ... In crypto mode, outputting a secret, returning it from main / syscall / extern \"C\", passing it to extern \"C\" or storing it into a table that is not #[secret] without this declaration is F3307. A function of your own with the same name takes precedence.",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "分類解除",
+   "declassification"
+  ]
+ },
+ {
+  "name": "random_bytes",
+  "category": "Cryptography (1.0)",
+  "summary": "`random_bytes(&mut buf)?`: fills a buffer with cryptographic random bytes (no import; Result<(), FaultError>)",
+  "detail": "Calls the platform hook `int fascon_plat_csprng_fill(uint8_t *buf, size_t len)` (0 = success, negative = entropy source failure). On failure the buffer is zeroed and the result is Err(EIO) (no panic). The output counts as secret. Implementations: bsp/host (getrandom on Linux, /dev/urandom as a fallback, arc4random_buf on BSD / macOS, RtlGenRandom on Windows), the AArch64 BSPs (RNDR), the x86_64 BSP (RDRAND), portable-stub (getrandom in Linux user space; -1 otherwise).",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "fascon_plat_csprng_fill",
+   "CSPRNG",
+   "乱数",
+   "entropy"
+  ]
+ },
+ {
+  "name": "crypto::sha3 / crypto::aead / crypto::x25519",
+  "category": "Standard library",
+  "summary": "SHA-3 / SHAKE (FIPS 202), AES-256-GCM / ChaCha20-Poly1305, X25519 (RFC 7748)",
+  "detail": "sha3: `sha3_256` / `sha3_512` / `shake128` / `shake256` plus `absorb` / `squeeze` on the state `Keccak { s: [u64; 25], .. }`. aead: `aes256_gcm_seal` / `_open`, `chacha20_poly1305_seal` / `_open` (keys are the #[secret] `Aes256Key` / `ChaChaKey`; opening compares the tag in constant time and, on a mismatch, zeroes the plaintext and returns EINVAL). AES is bitsliced with no table lookups (the Boyar–Peralta S-box); GHASH uses mask arithmetic. x25519: `x25519` / `x25519_base` / `public_key` / `keygen` / `shared` (EINVAL when the shared secret is zero). All are non-recursive with fixed frames.",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "sha3",
+   "shake",
+   "aead",
+   "AES-GCM",
+   "ChaCha20-Poly1305",
+   "x25519"
+  ]
+ },
+ {
+  "name": "crypto::ml_kem / crypto::ml_dsa",
+  "category": "Standard library",
+  "summary": "post-quantum cryptography: ML-KEM-768 / 1024 (FIPS 203) and ML-DSA-65 (FIPS 204)",
+  "detail": "ml_kem: `keygen768` / `encaps768` / `decaps768` (and 1024, plus seeded `_internal` forms). Keys are the #[secret] `MlKem768Secret { dk: [u8; 2400] }` and `MlKem768Public { ek: [u8; 1184] }`. encaps runs the ek modulus check (EINVAL); decaps does implicit rejection with select, without branches. The matrix A is generated on the fly. ml_dsa: `keygen65` / `sign65` (hedged) / `sign65_deterministic` / `verify65` (ctx up to 255 bytes); keys 4032 / 1952 bytes, signatures 3309 bytes. Each rejection decision checks every coefficient with masks and is declassified once. Matches the NIST ACVP known answers.",
+  "constraints": "ML-DSA-65 signing uses a little over 30 KB of stack (check with `fascon stack`).",
+  "remedy": "",
+  "aliases": [
+   "ml_kem",
+   "ML-KEM",
+   "Kyber",
+   "ml_dsa",
+   "ML-DSA",
+   "Dilithium",
+   "PQC",
+   "ポスト量子暗号"
+  ]
+ },
+ {
+  "name": "crypto::hybrid_kem",
+  "category": "Standard library",
+  "summary": "X25519 + ML-KEM-768 hybrid key exchange (TLS 1.3 X25519MLKEM768 = 0x11EC)",
+  "detail": "An API of fixed-size buffers only: `client_keygen(&mut [u8; 1216], &mut HybridSecret)` (the ClientHello key_share = ek || X25519 public key), `server_encaps(&[u8; 1216], &mut [u8; 1120], &mut [u8; 64])` (the ServerHello key_share = ct || X25519 public key, and the shared secret = ML-KEM secret || X25519 secret), `client_decaps(&HybridSecret, &[u8; 1120], &mut [u8; 64])`. ML-KEM comes first, as in draft-ietf-tls-ecdhe-mlkem. An invalid ek or a low-order point is EINVAL.",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "hybrid_kem",
+   "X25519MLKEM768",
+   "TLS 1.3",
+   "key_share"
+  ]
+ },
+ {
+  "name": "crypto::ffi_bridge",
+  "category": "Standard library",
+  "summary": "a bridge to external C crypto libraries (BearSSL, mbedTLS, ...) through #[stable_abi] tables",
+  "detail": "Only integers, bool and Ids cross extern \"C\", so byte strings live in #[stable_abi] tables (the public `ffi_bufs` and the #[secret] `ffi_keys`) and C receives Ids. C copies bytes through the exported functions (C names such as `crypto_ffi_bridge__ffi_get`) and implements `crypto_ffi_bridge__c_sha256` and friends (implementations: bsp/ffi/fascon_ffi_mbedtls.c and fascon_ffi_bearssl.c, header bsp/ffi/fascon_ffi.h). Wrappers: `sha256` / `aes256_gcm_seal` / `_open` / `chacha20_poly1305_seal` / `_open` / `x25519`. Keys leave for C only through the single declassify in `ffi_key_get`, and putting a secret into the public table is F3307.",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "ffi_bridge",
+   "BearSSL",
+   "mbedTLS",
+   "fascon_ffi"
   ]
  },
  {
@@ -2828,6 +2976,39 @@
   "aliases": [
    "?"
   ]
+ },
+ {
+  "name": "F3305",
+  "category": "Error codes",
+  "summary": "a #[secret] value used as an index",
+  "detail": "A secret reaches the index (the address computation) of a table, an array or an arena. The address read leaks through cache hits and misses (timing). In crypto mode, values computed from secrets (propagated labels) count too.",
+  "constraints": "",
+  "remedy": "Read every element in the same order and pick one with `acc = select(ct_eq(&k, &i), t[k], acc)` (`fascon explain` offers a verified rewrite).",
+  "aliases": [
+   "secret index",
+   "秘密の添字"
+  ]
+ },
+ {
+  "name": "F3306",
+  "category": "Error codes",
+  "summary": "/ and % on a #[secret] value",
+  "detail": "Divide instructions finish early on many CPUs depending on the operand sizes (variable time). `/` and `%` (and `/=` and `%=`) involving secrets are rejected.",
+  "constraints": "",
+  "remedy": "For a power-of-two modulus use shifts and `&`; otherwise write a Barrett or Montgomery reduction with wrapping_mul and shifts (barrett / mont_reduce in lib/crypto/ml_kem.fsc are examples).",
+  "aliases": [
+   "secret division",
+   "秘密の除算"
+  ]
+ },
+ {
+  "name": "F3307",
+  "category": "Error codes",
+  "summary": "a secret released without declassify (crypto mode)",
+  "detail": "A value carrying the secret label was passed to an output builtin (print_*, put*, panic ...), returned from main / syscall / trap / extern \"C\" functions, passed to extern \"C\" functions or devices (MMIO, DMA, chan), or stored into a table or static that is not #[secret].",
+  "constraints": "",
+  "remedy": "If the specification makes the value public, declare it with `declassify(v)`; otherwise make the table #[secret] or keep the value inside.",
+  "aliases": []
  },
  {
   "name": "F3401 / F3402 / F3403 / F3404",
@@ -3036,17 +3217,23 @@
  {
   "name": "条件付き一括更新（Masked Column RMW）",
   "category": "Floats & columns (1.0)",
-  "summary": "turns `for id in @a { if cond { @a[id].f += x / = x } }` into a branch-free vector update that reads the filter bit column word by word",
-  "detail": "When f is a True-SoA column (u32, u64, i32, i64; f32 and f64 under #[fast_math]), the condition fits a filter bit column and x does not change in the loop (a literal, local, static or constant), f20_col_masked_add_* / f20_col_masked_set_* process 64 slots at a time: zero words are skipped without touching the column lines, all-one words use an unmasked vector operation (non-temporal stores at 8 MiB or more), the rest a predicated operation with the bits spread over the lanes, in place. Integer adds check every lane for overflow; an overflowing word is restored and the sequential loop continues from it (the same panic at the same place).",
+  "summary": "turns `for id in @a { if cond { @a[id].f += x / = x } }` into a branch-free update that reads the filter bit column word by word (a dense / sparse hybrid)",
+  "detail": "When f is a True-SoA column (u32, u64, i32, i64; f32 and f64 under #[fast_math]), the condition fits a filter bit column and x does not change in the loop (a literal, local, static or constant), f20_col_masked_add_* / f20_col_masked_set_* process 64 slots at a time: zero words are skipped without touching the column lines (mask skip), all-one words use an unmasked vector operation (non-temporal stores at 8 MiB or more), words with at most 3 set bits take the sparse path (ctz picks the selected slots, h & (h - 1) clears them, integer adds take overflow from the CPU flags) and words with 4 or more take the dense path (a predicated vector operation with the bits spread over the lanes), in place. With AVX-512 the dense path is always used; float adds never take the sparse path. Integer adds check for overflow; an overflowing word is restored and the sequential loop continues from it (the same panic at the same place). On 32-bit targets the same paths are chosen per 32-slot half with uint32_t masks (SWAR without SIMD).",
   "constraints": "Shared arenas, tables shared with interrupts or tasks, and dma / gpu / gc / bump / task arenas are not eligible.",
-  "remedy": "The masked column RMW lines of `fascon regions` list the column, bit column, kernel and store kind; `--columns off` returns to the sequential loop.",
+  "remedy": "The masked column RMW lines of `fascon regions` list the column, bit column, kernel and store kind, and the per-word paths (zero / all ones / sparse / dense); `-DF20_RMW_SPARSE=0` turns the sparse path off; `--columns off` returns to the sequential loop.",
   "aliases": [
    "masked RMW",
    "Masked Column RMW",
    "f20_col_masked_add",
    "f20_col_masked_set",
    "条件付き一括更新",
-   "predicated SIMD"
+   "predicated SIMD",
+   "Filtered RMW",
+   "フィルタ付き RMW",
+   "dense / sparse",
+   "疎の道",
+   "sparse path",
+   "F20_RMW_SPARSE"
   ]
  },
  {
@@ -3100,6 +3287,30 @@
   ]
  },
  {
+  "name": "--target i686 / armv7 / riscv32（32 ビット ILP32）",
+  "category": "Universal-OS extension (1.0)",
+  "summary": "compiles for a 32-bit (ILP32) CPU (i686, armv7, armv7m, armv6m, riscv32); the generated C of 64-bit targets does not change by a single byte",
+  "detail": "usize / isize / pointers are 4 bytes. An Id is 32 bits in one general register, [generation 32-K | index K] (K <= 20 = at least 12 generation bits: the generation check and the sentinel mask are one or two 32-bit operations). The generated C stays portable C and gets FASCON2_ILP32 and a CPU marker at the top. The runtime handles 64-slot bit-column words as two uint32_t halves (__builtin_ctz, h & (h - 1)), keeps vectors at 128 bits on i686 (SSE2: 8 xmm registers) so nothing spills to the stack, and uses SWAR on CPUs without SIMD (Cortex-M0 / M3, RV32I: masks, popcount and ctz from bit operations only). Integer overflow checks use __builtin_add_overflow and friends (the carry / overflow flags of the CPU); only i64 / u64 become register-pair operations. `fascon stack` measures frames with a GCC for the 32-bit ABI of that CPU. `fascon run` runs i686 (cc -m32) and armv7 (clang + qemu-arm) programs on a PC.",
+  "constraints": "Arena capacities up to 1,048,576 (F2105); tables within the 32-bit address space (each below 2 GiB, 2 GiB in total: F2106); no generic-os / hpc (F2107). fascon qemu boots 64-bit images only.",
+  "remedy": "`fascon build app.fsc --target armv7m` (or `// fascon-target: rtos+armv7m`), `fascon run app.fsc --target i686`, `fascon stack app.fsc --target riscv32`. Bare-metal C starts from bsp/portable-stub (with -DFASCON_STUB_LINUX_USER it also runs on qemu-arm / qemu-riscv32).",
+  "aliases": [
+   "i686",
+   "armv7",
+   "armv7m",
+   "armv6m",
+   "riscv32",
+   "ILP32",
+   "32-bit",
+   "32 ビット",
+   "--target i686",
+   "--target armv7",
+   "--target riscv32",
+   "FASCON2_ILP32",
+   "F20_MASK32",
+   "SWAR"
+  ]
+ },
+ {
   "name": "F2705",
   "category": "HPC & accelerators (1.0)",
   "summary": "the element of a gpu_arena is not plain old data",
@@ -3131,6 +3342,115 @@
   "remedy": "Drop `--gpu=off` to offload; a table used by the CPU only can be an ordinary `arena`.",
   "aliases": [
    "--gpu=off warning"
+  ]
+ },
+ {
+  "name": "qpu_arena / Qubit<@q> / QReg<@q, N> / QpuFence<@q>",
+  "category": "Quantum computing & QPU (1.0)",
+  "summary": "a table of qubits; qubit and register handles are move-only (the no-cloning theorem enforced at compile time), gates are sent in batches from a command queue, and batch circuit runs are checked with tickets",
+  "detail": "`qpu_arena @q: Qubit[N];` (N is 1 to 4096; `qpu_arena @q:;` holds the maximum, 4096). `@q.alloc()` returns a qubit in |0> as `Option<Qubit<@q>>`, and `@q.alloc_reg(N)` a register of N contiguous qubits as `Option<QReg<@q, N>>` (None when the device has no room). Gates borrow qubits with `&mut`: one-qubit h x y z s sdg t tdg, rx ry rz p with an angle (f64), two-qubit cx cy cz swap (`&mut control, &mut target`) and cp crz with an angle. On a register, each gate gets `_at` and picks qubits by index (`@q.h_at(&mut r, i)`, `@q.cx_at(&mut r, control, target)`; out of range is panic 0x000C). Borrowing one qubit twice, `@q.cx(&mut a, &mut a)`, is F0499; on a register, control and target given as the same constant or the same variable are F2715 (equal at run time: panic 0x0014). `@q.measure(q)` takes the qubit by value, consumes it and returns a classical bit u8 (0 / 1); `@q.measure_reg(r)` consumes the register and returns a u64 with the result of qubit i in bit i (at most 64 qubits). `@q.reset(q)` and `@q.reset_reg(r)` return the qubits to |0> without reading them and give them up. Using a consumed qubit is F0382, and there is no `.clone()` (the no-cloning theorem). Qubits and registers that leave their scope without measure or reset are reset to |0> and returned, with warning F2714. Gates do not reach the device at once: they go into the command queue of the runtime and are sent together at measure, measure_reg and reclaim_wait, and when the queue is full. `@q.dispatch(circuit, shots)` queues a run of the circuit registered with FASCON_QPU_CIRCUIT(id) and returns a ticket `QpuFence<@q>` ([number 32 | index 32]); `@q.reclaim(f)` is true once it is done (no waiting) and `@q.reclaim_wait(f)` waits for it (the Sleep effect: F2603 in critical and irq, F3203 in rcu_read). The generated C calls only fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait. On the PC a state-vector simulator runs (up to 16 qubits, 1 MiB allocated at the first alloc; FASCON_QPU_SEED fixes the randomness), and with the environment variable FASCON_QPU_LIB naming a shared library the work goes to that library.",
+  "constraints": "A Qubit or QReg cannot be stored (structs, arena elements, own, channels and statics are F2712). A qpu_arena cannot be iterated with for or read as `@q[h]` (F2711). The N of a QReg is 1 to 4096 and at most the table capacity (F2710). With --qpu=off it runs on a stub (F2713).",
+  "remedy": "",
+  "aliases": [
+   "qpu_arena",
+   "Qubit",
+   "QpuFence",
+   "QPU",
+   "quantum",
+   "量子ビット",
+   "量子回路",
+   "no-cloning",
+   "複製不可能定理",
+   "FASCON_QPU_CIRCUIT",
+   "fascon_plat_qpu",
+   "FASCON_QPU_SEED",
+   "--qpu=off",
+   "QReg",
+   "alloc_reg",
+   "measure_reg",
+   "reset_reg",
+   "h_at",
+   "cx_at",
+   "FASCON_QPU_LIB",
+   "flush_batch",
+   "量子レジスタ"
+  ]
+ },
+ {
+  "name": "F2710",
+  "category": "Quantum computing & QPU (1.0)",
+  "summary": "a qubit count of a qpu_arena or a register outside 1 to 4096 (or past the table capacity), or a quantum gate or operation that does not exist",
+  "detail": "The capacity of a qpu_arena (the number of logical qubits) and the N of a register `QReg<@q, N>` are 1 to 4096; a register cannot exceed the table capacity (its allocation would always give None), and measure_reg returns a u64, so it takes at most 64 qubits. The operations of a qpu_arena are alloc, alloc_reg, measure, measure_reg, reset, reset_reg, dispatch, reclaim, reclaim_wait, len and capacity, plus the gates h x y z s sdg t tdg rx ry rz p cx cy cz swap cp crz (with `_at` for a register); other names (cnot, hadamard, free, ...) do not exist.",
+  "constraints": "",
+  "remedy": "Use a capacity and an N of 1 to 4096 (the PC simulator holds 16 qubits at a time, and allocations past that give None; an engine loaded with FASCON_QPU_LIB can hold more). Measure registers of more than 64 qubits in parts. The controlled NOT is `cx`, Hadamard is `h`, phase is `p` / `cp`, and a qubit is given up with `reset` (or `measure`).",
+  "aliases": [
+   "qpu_arena capacity",
+   "unknown gate",
+   "存在しないゲート"
+  ]
+ },
+ {
+  "name": "F2711",
+  "category": "Quantum computing & QPU (1.0)",
+  "summary": "misuse of qpu_arena qubits, registers and tickets (another table, the wrong type, a table that is not a qpu_arena, for, indexing)",
+  "detail": "`Qubit<@q>`, `QReg<@q, N>` and `QpuFence<@q>` work only with the qpu_arena they came from. One of: a qubit or register of another qpu_arena passed to a gate, measure or reset (qubits of different QPUs cannot be entangled), a register passed to an operation for one qubit (or one qubit to an operation for a register), an integer or another value passed to reclaim instead of a ticket, a table that is not a qpu_arena named in `Qubit<..>`, a qpu_arena iterated with for, or `@q[h]` used to read or write (a qubit state comes out only through measurement).",
+  "constraints": "",
+  "remedy": "Qubits come from alloc, registers from alloc_reg and tickets from dispatch. Apply two-qubit gates to qubits of the same qpu_arena. Use the `_at` gates on qubits of a register and measure_reg / reset_reg on a whole register. Write `Id<@a>` for the handle of an ordinary table. Keep qubits in locals (or an array of Options) and read results as the u8 of measure.",
+  "aliases": [
+   "Qubit misuse",
+   "QpuFence misuse",
+   "qpu_arena for"
+  ]
+ },
+ {
+  "name": "F2712",
+  "category": "Quantum computing & QPU (1.0)",
+  "summary": "a Qubit or QReg stored in a struct, an arena element, an own, a channel or a static (the second-class and move restrictions)",
+  "detail": "A qubit or register handle is a second-class move-only value that may live only in locals, parameters, return values and Options / arrays of them. In a struct field (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena included), an own (the heap), a channel element or a static, a wire format, an ABI, a shared table or the GC would let two places reach the same qubit, and the move checker could no longer follow the no-cloning theorem (one owner per qubit).",
+  "constraints": "",
+  "remedy": "Keep qubits in locals and store the measured classical bits (u8, or u64 for a register). Lend a qubit to a function as a `&mut Qubit<@q>` (`&mut QReg<@q, N>`) parameter, and hand it over for good as a `Qubit<@q>` (`QReg<@q, N>`) parameter.",
+  "aliases": [
+   "Qubit stored",
+   "Qubit field"
+  ]
+ },
+ {
+  "name": "F2713",
+  "category": "Quantum computing & QPU (1.0)",
+  "summary": "a qpu_arena is used with `--qpu=off` (warning)",
+  "detail": "With `--qpu=off` (FASCON_QPU=off) nothing goes to a QPU or to the simulator. A stub runs: alloc uses the slot number as the device number, gates do nothing, measure always gives 0, and dispatch runs the circuit registered with FASCON_QPU_CIRCUIT(id) in place on the calling core, on the stub, and completes at once. The generated C calls no fascon_plat_qpu_* hook and the simulator is not linked.",
+  "constraints": "",
+  "remedy": "Drop `--qpu=off` when you need quantum results (on the PC the state-vector simulator runs); if running on the stub is intended (CI, say), put `#[allow(qpu_stub)]` on the qpu_arena.",
+  "aliases": [
+   "--qpu=off warning",
+   "allow(qpu_stub)"
+  ]
+ },
+ {
+  "name": "F2714",
+  "category": "Quantum computing & QPU (1.0)",
+  "summary": "a qubit or register left its scope without measure or reset and was reset automatically (warning)",
+  "detail": "A local or parameter holding a `Qubit<@q>` or `QReg<@q, N>` leaves its scope on some path without measure / measure_reg, reset / reset_reg or a hand-off (the end of a function or block, an early return, break, continue, the end of an if-let / match arm, an assignment to a variable that holds qubits, or a statement value thrown away). There the destructor (the clean-up at the scope exit) resets the qubits to |0> and gives the slot and the device qubits back, so nothing leaks and safety holds, but the unmeasured state is lost (an entangled partner collapses then). This is often an unintended leftover, hence the warning; it is reported at the declaration, and the exit is shown in a note.",
+  "constraints": "Not reported for Option<Qubit<..>> places (they may be None at run time) or in unreachable code.",
+  "remedy": "Measure before leaving when the result is needed (measure_reg for a register); otherwise write `@q.reset(q)` (`@q.reset_reg(r)` for a register) before leaving, on early-return paths too (a quick fix inserts the reset before the exit).",
+  "aliases": [
+   "qubit dropped",
+   "auto reset",
+   "量子ビットの捨て忘れ",
+   "自動リセット"
+  ]
+ },
+ {
+  "name": "F2715",
+  "category": "Quantum computing & QPU (1.0)",
+  "summary": "a two-qubit gate on a register whose control and target are the same constant or the same variable (a controlled gate on one qubit)",
+  "detail": "As in `@q.cx_at(&mut r, i, i)` or `@q.cz_at(&mut r, 2, 2)`, the control and the target of a two-qubit gate on a register (cx_at cy_at cz_at swap_at cp_at crz_at) pick the same qubit. With single qubits the same variable borrowed `&mut` twice is F0499, but a register picks qubits by index inside one `&mut`, so the same constant or the same variable is stopped here. A controlled gate on itself amounts to cloning the qubit and breaks the no-cloning theorem. When the indices are computed at run time and happen to be equal, the run stops safely with panic 0x0014 (nothing goes to the device).",
+  "constraints": "",
+  "remedy": "Pass different indices as control and target (for a chain, target the neighbour, as in `cx_at(&mut r, i, i + 1)`).",
+  "aliases": [
+   "self cx_at",
+   "register self control",
+   "同じ量子ビットの制御ゲート"
   ]
  },
  {

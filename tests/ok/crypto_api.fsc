@@ -1,0 +1,152 @@
+// 暗号の API を、乱数を使うふつうの書き方で通す（鍵生成・カプセル化・署名・AEAD・X25519・select・秘密どうしの ==）。
+// 出力は往復の成否だけ（乱数によらない）。#[secret] の値はスコープを出るとき自動で 0 に消え、== は定数時間の比較になる
+// the crypto API used the ordinary way, with random bytes (key generation, encapsulation, signatures, AEAD, X25519,
+// select, == between secrets). Only round-trip results are printed (independent of the random bytes). #[secret] values
+// are zeroed automatically when they leave scope, and == becomes a constant-time comparison
+
+import crypto::ml_kem;
+import crypto::ml_dsa;
+import crypto::aead;
+import crypto::x25519;
+
+fn flag(name: Str, ok: bool) {
+    put(name);
+    put(" ");
+    print_int(if ok { 1 } else { 0 });
+}
+
+// ML-KEM-768: 鍵生成 → カプセル化 → カプセル化の解除で、同じ共有の秘密 / ML-KEM-768: key generation → encapsulation →
+// decapsulation gives the same shared secret
+fn kem_round_trip() -> Result<bool, FaultError> {
+    let mut pk = ml_kem::MlKem768Public { ek: [0; 1184] };
+    let mut sk = ml_kem::MlKem768Secret { dk: [0; 2400] };
+    ml_kem::keygen768(&mut pk, &mut sk)?;
+    let mut ct: [u8; 1088] = [0; 1088];
+    let mut k1: [u8; 32] = [0; 32];
+    ml_kem::encaps768(&pk, &mut ct, &mut k1)?;
+    let mut k2: [u8; 32] = [0; 32];
+    ml_kem::decaps768(&sk, &ct, &mut k2)?;
+    // 改ざんした暗号文は、暗黙の拒否で違う秘密になる（エラーにはならない） / a tampered ciphertext gives a different
+    // secret through implicit rejection (not an error)
+    ct[0] = ct[0] ^ 1;
+    let mut k3: [u8; 32] = [0; 32];
+    ml_kem::decaps768(&sk, &ct, &mut k3)?;
+    Ok(declassify(k1 == k2) && !declassify(k1 == k3))
+}
+
+// ML-DSA-65: ヘッジ付きの署名を検証でき、1 ビット変えた文は通らない / ML-DSA-65: a hedged signature verifies and a
+// message with one flipped bit does not
+fn dsa_round_trip() -> Result<bool, FaultError> {
+    let mut pk = ml_dsa::MlDsa65Public { pk: [0; 1952] };
+    let mut sk = ml_dsa::MlDsa65Secret { sk: [0; 4032] };
+    ml_dsa::keygen65(&mut pk, &mut sk)?;
+    let mut msg: [u8; 40] = [0x41; 40];
+    let ctx: [u8; 7] = [0x63, 0x68, 0x72, 0x6f, 0x78, 0x31, 0x30];
+    let mut sig: [u8; 3309] = [0; 3309];
+    ml_dsa::sign65(&sk, &msg, &ctx, &mut sig)?;
+    let good = ml_dsa::verify65(&pk, &msg, &ctx, &sig);
+    msg[3] = msg[3] ^ 8;
+    let bad = ml_dsa::verify65(&pk, &msg, &ctx, &sig);
+    Ok(good && !bad)
+}
+
+// AES-256-GCM と ChaCha20-Poly1305: 乱数の鍵で封をして開け、タグを変えると EINVAL / AES-256-GCM and
+// ChaCha20-Poly1305: seal and open with a random key; a changed tag is EINVAL
+fn aead_round_trip() -> Result<bool, FaultError> {
+    let mut gk = aead::Aes256Key { k: [0; 32] };
+    random_bytes(&mut gk.k)?;
+    let mut ck = aead::ChaChaKey { k: [0; 32] };
+    random_bytes(&mut ck.k)?;
+    let mut nonce: [u8; 12] = [0; 12];
+    random_bytes(&mut nonce)?;
+    let aad: [u8; 5] = [1, 2, 3, 4, 5];
+    let pt: [u8; 70] = [0x5a; 70];
+    let mut ct: [u8; 70] = [0; 70];
+    let mut tag: [u8; 16] = [0; 16];
+    let mut back: [u8; 70] = [0; 70];
+    aead::aes256_gcm_seal(&gk, &nonce, &aad, &pt, &mut ct, &mut tag)?;
+    aead::aes256_gcm_open(&gk, &nonce, &aad, &ct, &tag, &mut back)?;
+    let gcm_ok = declassify(back == pt);
+    aead::chacha20_poly1305_seal(&ck, &nonce, &aad, &pt, &mut ct, &mut tag)?;
+    tag[15] = tag[15] ^ 0x40;
+    let r = aead::chacha20_poly1305_open(&ck, &nonce, &aad, &ct, &tag, &mut back);
+    let rejected = match r {
+        Ok(_) => false,
+        Err(e) => e.code() == 22,
+    };
+    Ok(gcm_ok && rejected)
+}
+
+// X25519: 2 つの鍵の組で同じ共有の秘密 / X25519: two key pairs agree on the shared secret
+fn x25519_round_trip() -> Result<bool, FaultError> {
+    let mut a = x25519::X25519Secret { k: [0; 32] };
+    let mut b = x25519::X25519Secret { k: [0; 32] };
+    let mut apub: [u8; 32] = [0; 32];
+    let mut bpub: [u8; 32] = [0; 32];
+    x25519::keygen(&mut a, &mut apub)?;
+    x25519::keygen(&mut b, &mut bpub)?;
+    let mut s1: [u8; 32] = [0; 32];
+    let mut s2: [u8; 32] = [0; 32];
+    x25519::shared(&mut s1, &a, &bpub)?;
+    x25519::shared(&mut s2, &b, &apub)?;
+    Ok(declassify(s1 == s2))
+}
+
+// select: 分岐のない選択で、秘密の添字の表引きを定数時間にする / select: a branch-free choice makes a lookup with a secret
+// index constant-time
+fn select_lookup() -> bool {
+    let table: [u32; 8] = [11, 22, 33, 44, 55, 66, 77, 88];
+    let key = aead::ChaChaKey { k: [5; 32] };
+    let i = (key.k[0] & 7) as u64;
+    let mut acc: u32 = 0;
+    for k in 0..8 {
+        acc = select(k == i, table[k], acc);
+    }
+    declassify(acc) == 66
+}
+
+// F3305 に fascon explain が出す書き換え（全要素を読み、整数の ct_eq(&k, &i) と select で選ぶ）をそのまま動かす
+// the rewrite fascon explain offers for F3305 (read every element and pick with select and an integer ct_eq(&k, &i)), run
+// as it is
+fn explain_lookup() -> bool {
+    let sbox: [u8; 8] = [0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5];
+    let key = aead::ChaChaKey { k: [3; 32] };
+    let v = { let mut ct_v = sbox[0]; for ct_j in 0..sbox.len() { ct_v = select(ct_eq(&ct_j, &(key.k[0] as usize)), sbox[ct_j], ct_v); } ct_v };
+    declassify(v) == 0x7b
+}
+
+// random_bytes: 2 回の結果は違い、どちらも 0 だけではない / random_bytes: two draws differ and neither is all zero
+fn random_draws() -> Result<bool, FaultError> {
+    let mut a: [u8; 32] = [0; 32];
+    let mut b: [u8; 32] = [0; 32];
+    random_bytes(&mut a)?;
+    random_bytes(&mut b)?;
+    let mut za: u8 = 0;
+    let mut zb: u8 = 0;
+    for i in 0..32 {
+        za = za | a[i];
+        zb = zb | b[i];
+    }
+    Ok(!declassify(a == b) && declassify(za != 0) && declassify(zb != 0))
+}
+
+fn report(name: Str, r: Result<bool, FaultError>) {
+    match r {
+        Ok(ok) => flag(name, ok),
+        Err(e) => {
+            put(name);
+            put(" error ");
+            print_int(e.code());
+        }
+    }
+}
+
+fn main() {
+    report("random_bytes", random_draws());
+    report("ML-KEM-768 round trip", kem_round_trip());
+    report("ML-DSA-65 sign / verify", dsa_round_trip());
+    report("AEAD round trip", aead_round_trip());
+    report("X25519 agreement", x25519_round_trip());
+    flag("select lookup", select_lookup());
+    flag("ct_eq lookup (the F3305 rewrite)", explain_lookup());
+}

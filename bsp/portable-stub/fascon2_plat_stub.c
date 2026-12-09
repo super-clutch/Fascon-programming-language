@@ -11,11 +11,100 @@
  * of a new port to ARMv7, MIPS64, RISC-V64 and others (tools/cross_check.py uses it to compile and link generated C).
  * To run on hardware, replace the marked places (★) with the devices of the board: the console, interrupt masking, the timer,
  * task context switches and page tables.
+ *
+ * -DFASCON_STUB_LINUX_USER: C ライブラリなしで Linux のユーザー空間のプロセスとして動かす（コンソール = write(1)、終わり =
+ * exit_group、入口 = _start）。32 ビットのベアメタル向けの C（--target armv6m / armv7m / riscv32 など）を、ボードがなくても
+ * qemu-arm / qemu-riscv32 の上で走らせて確かめられる（tests/run_tests.py の 32 ビットの節）。既定の動きは変わらない
+ * -DFASCON_STUB_LINUX_USER: runs as a Linux user-space process without a C library (console = write(1), end =
+ * exit_group, entry = _start), so C for 32-bit bare-metal targets (--target armv6m / armv7m / riscv32 and the like) can be
+ * run and checked on qemu-arm / qemu-riscv32 without a board (the 32-bit section of tests/run_tests.py). The default
+ * behaviour does not change
  */
 #include "fascon2_rt.h"
 
 void fascon2_main(void);
 
+#if defined(FASCON_STUB_LINUX_USER)
+/* Linux のシステムコール（write と exit_group だけ）。番号と命令はアーキテクチャごと / Linux system calls (write and
+ * exit_group only); the numbers and the instruction depend on the architecture */
+static long stub_sys3(long nr, long a, long b, long c) {
+#if defined(__riscv)
+    register long a0 __asm__("a0") = a;
+    register long a1 __asm__("a1") = b;
+    register long a2 __asm__("a2") = c;
+    register long a7 __asm__("a7") = nr;
+    __asm__ __volatile__("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a7) : "memory");
+    return a0;
+#elif defined(__arm__)
+    register long r0 __asm__("r0") = a;
+    register long r1 __asm__("r1") = b;
+    register long r2 __asm__("r2") = c;
+    register long r7 __asm__("r7") = nr;
+    __asm__ __volatile__("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory");
+    return r0;
+#elif defined(__aarch64__)
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x8 __asm__("x8") = nr;
+    __asm__ __volatile__("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return x0;
+#elif defined(__i386__)
+    long r;
+    __asm__ __volatile__("int $0x80" : "=a"(r) : "a"(nr), "b"(a), "c"(b), "d"(c) : "memory");
+    return r;
+#elif defined(__x86_64__)
+    long r;
+    __asm__ __volatile__("syscall" : "=a"(r) : "a"(nr), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return r;
+#else
+#error "FASCON_STUB_LINUX_USER: no system call sequence for this architecture"
+#endif
+}
+#if defined(__riscv) || defined(__aarch64__)
+#define STUB_SYS_WRITE 64
+#define STUB_SYS_EXIT 94
+#define STUB_SYS_GETRANDOM 278
+#elif defined(__arm__)
+#define STUB_SYS_WRITE 4
+#define STUB_SYS_EXIT 248
+#define STUB_SYS_GETRANDOM 384
+#elif defined(__i386__)
+#define STUB_SYS_WRITE 4
+#define STUB_SYS_EXIT 252
+#define STUB_SYS_GETRANDOM 355
+#else
+#define STUB_SYS_WRITE 1
+#define STUB_SYS_EXIT 231
+#define STUB_SYS_GETRANDOM 318
+#endif
+static void stub_write(int fd, const char *s, size_t len) {
+    while (len > 0u) {
+        const long w = stub_sys3(STUB_SYS_WRITE, fd, (long)s, (long)len);
+        if (w <= 0) return;
+        s += w;
+        len -= (size_t)w;
+    }
+}
+void fascon_plat_print(const char *s, size_t len) { stub_write(1, s, len); }
+FASCON_NORETURN void fascon_plat_exit(int code) {
+    for (;;) (void)stub_sys3(STUB_SYS_EXIT, code, 0, 0);
+}
+FASCON_NORETURN void fascon_plat_halt(void) { fascon_plat_exit(0); }
+/* パニックは標準エラーへ（PC の実行と同じ終了コード 70） / panics go to standard error (exit code 70, as in a PC run) */
+FASCON_NORETURN void fascon_plat_kernel_panic(uint32_t code, const char *msg) {
+    static const char head[] = "FASCON PANIC 0x";
+    static const char hex[] = "0123456789abcdef";
+    char num[5] = {hex[(code >> 12) & 15u], hex[(code >> 8) & 15u], hex[(code >> 4) & 15u], hex[code & 15u], ' '};
+    stub_write(2, head, sizeof head - 1u);
+    stub_write(2, num, sizeof num);
+    size_t n = 0;
+    while (msg && msg[n]) n++;
+    stub_write(2, msg, n);
+    stub_write(2, "\n", 1);
+    fascon_plat_exit(70);
+}
+#else
 /* ★ コンソール: ここでは RAM の輪のバッファ（デバッガで読める）。実機では UART へ / ★ console: a RAM ring buffer here
  * (readable from a debugger); a UART on hardware */
 #ifndef FASCON_STUB_LOG
@@ -47,6 +136,7 @@ FASCON_NORETURN void fascon_plat_kernel_panic(uint32_t code, const char *msg) {
     fascon_plat_print("\n", 1);
     fascon_plat_exit((int)(70u + 0u * code));
 }
+#endif
 
 /* ★ コア: 1 つ。マルチコアの移植では、起こしたコアの数と、そのコアで fn(arg) を走らせる仕組みを置く
  * ★ cores: one; a multi-core port provides the count of started cores and a way to run fn(arg) on a core */
@@ -206,6 +296,50 @@ void fascon_stub_start(void) {
     fascon_frame_init(frame, sizeof frame);
     fascon2_main();
     fascon_plat_exit(0);
+}
+#if defined(FASCON_STUB_LINUX_USER)
+/* プロセスの入口（カーネルがスタックを置いて飛んでくる。i386 は 16 バイト境界にそろえ直す） / the process entry (the kernel
+ * sets the stack and jumps here; on i386 the stack is realigned to 16 bytes) */
+#if defined(__i386__)
+__attribute__((force_align_arg_pointer))
+#endif
+FASCON_NORETURN void _start(void);
+#if defined(__i386__)
+__attribute__((force_align_arg_pointer))
+#endif
+FASCON_NORETURN void _start(void) {
+#if defined(__riscv)
+    /* RISC-V: gp（小さなデータの基準。リンカの緩和が使う）を置く（ふつうは C ライブラリの crt0 の仕事） / RISC-V: set gp (the
+     * small-data base the linker relaxation uses; normally the job of the C library's crt0) */
+    __asm__ __volatile__(".option push\n.option norelax\nla gp, __global_pointer$\n.option pop" ::: "memory");
+#endif
+    fascon_stub_start();
+    fascon_plat_exit(0);
+}
+#endif
+
+/* ───── 暗号論的な乱数（random_bytes の入口）/ cryptographic random bytes (behind random_bytes) ─────
+ * 既定ではエントロピー源がない（-1 → random_bytes は EIO）。ボードの移植は TRNG（STM32・nRF の RNG ペリフェラル、RP2040 の
+ * ROSC など）でこの弱い定義を差し替える。疑似乱数で代用しないこと。-DFASCON_STUB_LINUX_USER では Linux の getrandom
+ * by default there is no entropy source (-1 → random_bytes is EIO). A board port replaces this weak definition with its
+ * TRNG (the RNG peripheral of STM32 or nRF, the RP2040 ROSC ...); never substitute a pseudo-random generator. With
+ * -DFASCON_STUB_LINUX_USER it is Linux getrandom */
+int fascon_plat_csprng_fill(uint8_t *buf, size_t len);
+__attribute__((weak)) int fascon_plat_csprng_fill(uint8_t *buf, size_t len) {
+#if defined(FASCON_STUB_LINUX_USER)
+    while (len > 0u) {
+        const long r = stub_sys3(STUB_SYS_GETRANDOM, (long)(uintptr_t)buf, (long)len, 0);
+        if (r == -4) continue; /* EINTR */
+        if (r <= 0) return -1;
+        buf += r;
+        len -= (size_t)r;
+    }
+    return 0;
+#else
+    (void)buf;
+    (void)len;
+    return -1;
+#endif
 }
 
 /* ───── コンパイラの補助関数（libgcc / compiler-rt を持たない環境のための最小限）/ compiler helper routines (a minimal set

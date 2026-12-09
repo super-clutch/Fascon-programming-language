@@ -24,4 +24,11 @@ pub const FILES: &[(&str, &str)] = &[
     ("hal/timer", include_str!("../lib/hal/timer.fsc")),
     ("hal/block", include_str!("../lib/hal/block.fsc")),
     ("hal/net", include_str!("../lib/hal/net.fsc")),
+    ("crypto/sha3", include_str!("../lib/crypto/sha3.fsc")),
+    ("crypto/aead", include_str!("../lib/crypto/aead.fsc")),
+    ("crypto/x25519", include_str!("../lib/crypto/x25519.fsc")),
+    ("crypto/ml_kem", include_str!("../lib/crypto/ml_kem.fsc")),
+    ("crypto/ml_dsa", include_str!("../lib/crypto/ml_dsa.fsc")),
+    ("crypto/hybrid_kem", include_str!("../lib/crypto/hybrid_kem.fsc")),
+    ("crypto/ffi_bridge", include_str!("../lib/crypto/ffi_bridge.fsc")),
 ];

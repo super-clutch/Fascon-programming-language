@@ -13,8 +13,8 @@
  {
   "code": "F0382",
   "math": {
-   "en": "Owned values (structs, own T) are affine: at each move point p, Moved(p) ∩ R⁺(p) = ∅ must hold (R⁺(p) = variables needed after p). own T denotes the unique owner, so a second use would duplicate ownership (a potential double free) and is rejected.",
-   "ja": "所有値（構造体・own T）はアフィン: 各移動点 p で Moved(p) ∩ R⁺(p) = ∅（R⁺(p) は p 以降に必要な変数）でなければならない。own T は唯一の所有者を表すので、2 回目の使用は所有権の二重化＝二重解放の可能性になり拒否される。"
+   "en": "Owned values (structs, own T) are affine: at each move point p, Moved(p) ∩ R⁺(p) = ∅ must hold (R⁺(p) = variables needed after p). own T denotes the unique owner, so a second use would duplicate ownership (a potential double free) and is rejected. For qubits (Qubit) this enforces the no-cloning theorem: using q after a measure / reset point p would require a destroyed state or a copy.",
+   "ja": "所有値（構造体・own T）はアフィン: 各移動点 p で Moved(p) ∩ R⁺(p) = ∅（R⁺(p) は p 以降に必要な変数）でなければならない。own T は唯一の所有者を表すので、2 回目の使用は所有権の二重化＝二重解放の可能性になり拒否される。量子ビット（Qubit）では、これが複製不可能定理の強制になる: 測定・リセットの点 p の後で q を使うことは、壊れた状態か複製を要求する。"
   },
   "title": {
    "en": "use after move",
@@ -24,8 +24,8 @@
  {
   "code": "F0499",
   "math": {
-   "en": "Mutable access to overlapping places (paths where one is a prefix of the other; an arena always overlaps itself because two Ids may be equal) is rejected among the arguments of one call and against live bound references.",
-   "ja": "同じ呼び出しの引数どうし、および有効な束縛参照と、重なる場所（同じ根から始まる接頭辞関係のパス。アリーナは Id が同じかもしれないので常に重なる）への可変アクセスを禁止する。"
+   "en": "Mutable access to overlapping places (paths where one is a prefix of the other; an arena always overlaps itself because two Ids may be equal) is rejected among the arguments of one call and against live bound references. For the arguments (&mut a, &mut b) of a two-qubit gate, a ≠ b is required: a gate whose control and target are one qubit would put both factors of U(4) on a single qubit, which amounts to cloning.",
+   "ja": "同じ呼び出しの引数どうし、および有効な束縛参照と、重なる場所（同じ根から始まる接頭辞関係のパス。アリーナは Id が同じかもしれないので常に重なる）への可変アクセスを禁止する。2 量子ビットのゲートの引数 (&mut a, &mut b) では a ≠ b が必要: 制御と標的が同じ量子ビットのゲートは U(4) の 2 つの因子を 1 本の量子ビットに重ね、複製に当たる。"
   },
   "title": {
    "en": "borrow conflict",
@@ -57,8 +57,8 @@
  {
   "code": "F0507",
   "math": {
-   "en": "Moving an owned value out of a field, a reference or an arena slot would leave an owner without contents. To keep the invariant that own fields are always initialized (which drop glue relies on), detachable children use Option<own T> and .take(), which leaves None behind. A binding of an own place (match / if let) is, like `&mut w.ok`, a reference to the contents of the own, not to the place holding it, so the own cannot be replaced through it; a replacement is written as an assignment to the place (which frees the old own and stores the new one).",
-   "ja": "フィールド・参照先・アリーナのスロットから所有値を取り出すと、元の場所が「中身の無い所有者」になる。own フィールドは常に初期化済みという不変条件（解放処理の前提）を守るため、取り外せる子は Option<own T> にして .take() で None を残す。own の場所の束縛（match / if let）は `&mut w.ok` と同じく own の中身を指す参照で、own を収めた場所そのものは指さないので、それを通した own の差し替えは書けない。差し替えは元の場所への代入で書く（古い own を解放してから新しい own を置く）。"
+   "en": "Moving an owned value out of a field, a reference or an arena slot would leave an owner without contents. To keep the invariant that own fields are always initialized (which drop glue relies on), detachable children use Option<own T> and .take(), which leaves None behind. A binding of an own place (match / if let) is, like `&mut w.ok`, a reference to the contents of the own, not to the place holding it, so the own cannot be replaced through it; a replacement is written as an assignment to the place (which frees the old own and stores the new one). The same holds for the move-only handles Qubit, QReg, GpuBuf and Dma: an operation that gives one up (measure, measure_reg, reset, reset_reg, dispatch, lend, free) takes it by value, because through a borrowed parameter or a binding of an Option place its owner would keep a handle that the device or the arena already has.",
+   "ja": "フィールド・参照先・アリーナのスロットから所有値を取り出すと、元の場所が「中身の無い所有者」になる。own フィールドは常に初期化済みという不変条件（解放処理の前提）を守るため、取り外せる子は Option<own T> にして .take() で None を残す。own の場所の束縛（match / if let）は `&mut w.ok` と同じく own の中身を指す参照で、own を収めた場所そのものは指さないので、それを通した own の差し替えは書けない。差し替えは元の場所への代入で書く（古い own を解放してから新しい own を置く）。移動専用のハンドル Qubit・QReg・GpuBuf・Dma も同じで、それを手放す操作（measure・measure_reg・reset・reset_reg・dispatch・lend・free）は値で受け取る。借りた引数や Option の場所の束縛を通すと、装置やアリーナがもう持っているハンドルが持ち主の手元に残るため。"
   },
   "title": {
    "en": "move out of a place",
@@ -220,6 +220,39 @@
   }
  },
  {
+  "code": "F3305",
+  "title": {
+   "ja": "秘密の値を添字に使う",
+   "en": "a secret value used as an index"
+  },
+  "math": {
+   "ja": "定数時間性はアクセスする番地にも及ぶ: 読む番地 addr(t, s) = base(t) + s · size が秘密 s に依存すると、キャッシュ・TLB・プリフェッチの当たり外れ（時間）から s が漏れる（AES の表引きへのキャッシュ攻撃が典型）。そこで添字の式の分類 ℓ(i) = Secret を型で禁じる。代わりに全要素を同じ順に読み、k ごとに b = ct_eq(k, s) を作って acc ← select(b, t[k], acc)（マスク演算）で 1 つを残す: 読む番地の列は s によらず t[0], t[1], …, t[n−1] で、時間は n にだけ比例する。",
+   "en": "Constant time also covers the addresses touched: when the address read, addr(t, s) = base(t) + s · size, depends on the secret s, cache, TLB and prefetch hits and misses (timing) leak s (cache attacks on AES table lookups are the classic case). Typing therefore rejects ℓ(i) = Secret for an index expression. Instead, read every element in the same order, form b = ct_eq(k, s) for each k and keep one with acc ← select(b, t[k], acc) (mask arithmetic): the sequence of addresses is t[0], t[1], …, t[n−1] whatever s is, and the time depends on n only."
+  }
+ },
+ {
+  "code": "F3306",
+  "title": {
+   "ja": "秘密の値の除算・剰余",
+   "en": "division or remainder of a secret value"
+  },
+  "math": {
+   "ja": "多くの CPU の除算命令（x86 の DIV / IDIV、多くの Arm Cortex-M の SDIV / UDIV）は被除数・除数の大きさで早く終わる（可変時間）ため、T(a / b) が秘密に依存する。秘密が関わる / と % を型で禁じ、法 q での還元は掛け算とシフトだけの Barrett 還元 r = a − ⌊a · m / 2ᵏ⌋ · q（m = ⌊2ᵏ / q⌋）か Montgomery 還元 r = (a − (a · q′ mod 2ᵏ) · q) / 2ᵏ で書く（どちらも分岐のない固定の命令列）。",
+   "en": "On many CPUs the divide instructions (x86 DIV / IDIV, SDIV / UDIV on many Arm Cortex-M cores) finish early depending on the sizes of the operands (variable time), so T(a / b) depends on the secret. Typing rejects / and % involving secrets; reductions modulo q are written with multiplications and shifts only: Barrett r = a − ⌊a · m / 2ᵏ⌋ · q (m = ⌊2ᵏ / q⌋) or Montgomery r = (a − (a · q′ mod 2ᵏ) · q) / 2ᵏ (both fixed, branch-free instruction sequences)."
+  }
+ },
+ {
+  "code": "F3307",
+  "title": {
+   "ja": "宣言のない秘密の公開",
+   "en": "a secret released without a declaration"
+  },
+  "math": {
+   "ja": "暗号モード（crypto:: を取り込んだプログラム）の情報流: 秘密の源（#[secret] の型・random_bytes の出力）から、代入・演算・関数の要約（引数のどの区画が戻り値・出力引数へ流れるか）をたどって印 ℓ を伝える。出口（出力の組み込み・main / syscall / extern \"C\" からの戻り値・extern \"C\" への引数・#[secret] でない表への格納）には ℓ = Public を要求し、Secret → Public の流れは declassify(v) という明示の宣言だけが許す（暗号文・タグ・公開鍵・棄却の判定など、アルゴリズムの上で公開してよい値に限って書く）。",
+   "en": "Information flow in crypto mode (programs that import crypto::): the label ℓ is propagated from secret sources (#[secret] types, the output of random_bytes) through assignments, operations and function summaries (which slots of which arguments flow into the result and the out-arguments). Exits (output builtins, results returned from main / syscall / extern \"C\", arguments to extern \"C\", stores into tables that are not #[secret]) require ℓ = Public, and a Secret → Public flow is allowed only through the explicit declaration declassify(v) (written only for values the algorithm makes public: ciphertexts, tags, public keys, rejection decisions ...)."
+  }
+ },
+ {
   "code": "F3401",
   "title": {
    "ja": "貸し出し中の DMA バッファの使用",
@@ -360,6 +393,72 @@
   "title": {
    "ja": "--gpu=off の gpu_arena（警告）",
    "en": "gpu_arena under --gpu=off (warning)"
+  }
+ },
+ {
+  "code": "F2710",
+  "math": {
+   "ja": "qpu_arena q の容量 N は 1 ≤ N ≤ 4096。操作の名前 m は O = {alloc, measure, reset, dispatch, reclaim, reclaim_wait, len, capacity} とゲートの集合 G = {h, x, y, z, s, sdg, t, tdg, rx, ry, rz, p, cx, cy, cz, swap, cp, crz} の和に属さなければならない。G のどのゲートも U(2)（1 量子ビット）か U(4)（2 量子ビット）のユニタリで、θ を取るものは U(θ) の 1 径数族（RZ(θ) = diag(e^(-iθ/2), e^(iθ/2)) など）。",
+   "en": "The capacity N of a qpu_arena q satisfies 1 ≤ N ≤ 4096. An operation name m must belong to O = {alloc, measure, reset, dispatch, reclaim, reclaim_wait, len, capacity} or to the gate set G = {h, x, y, z, s, sdg, t, tdg, rx, ry, rz, p, cx, cy, cz, swap, cp, crz}. Every gate of G is a unitary in U(2) (one qubit) or U(4) (two qubits); those taking θ are one-parameter families U(θ) (RZ(θ) = diag(e^(-iθ/2), e^(iθ/2)), ...)."
+  },
+  "title": {
+   "ja": "qpu_arena の容量・存在しないゲート",
+   "en": "qpu_arena capacity or unknown gate"
+  }
+ },
+ {
+  "code": "F2711",
+  "math": {
+   "ja": "量子ビットと引換券は表ごとの型: q : Qubit⟨Q⟩、f : QpuFence⟨Q⟩ は Q の操作にだけ渡せる（Q ≠ Q′ なら Qubit⟨Q⟩ ≢ Qubit⟨Q′⟩）。2 量子ビットのゲート U ∈ U(4) は同じレジスタ H_Q^(⊗n) の中でだけ働く。スロットを読む操作（for・@q[h]）は状態の観測になるので、型として無い（観測は measure だけ）。",
+   "en": "Qubits and tickets are typed per table: q : Qubit⟨Q⟩ and f : QpuFence⟨Q⟩ may only be passed to operations of Q (Qubit⟨Q⟩ ≢ Qubit⟨Q′⟩ for Q ≠ Q′). A two-qubit gate U ∈ U(4) acts within one register H_Q^(⊗n). Operations reading slots (for, @q[h]) would amount to observing the state, so they do not exist in the type (measure is the only observation)."
+  },
+  "title": {
+   "ja": "qpu_arena の量子ビット・引換券の誤用",
+   "en": "misused qpu_arena qubit or ticket"
+  }
+ },
+ {
+  "code": "F2712",
+  "math": {
+   "ja": "複製不可能定理: すべての |ψ⟩ について U(|ψ⟩ ⊗ |0⟩) = |ψ⟩ ⊗ |ψ⟩ となるユニタリ U は無い。そこで Qubit は線形（アフィン）な資源で、各値はちょうど 1 つの持ち主から高々 1 回消費される: Γ, q : Qubit ⊢ e のとき q は e の中で高々 1 回移動する。移動検査が追えるのはローカルの束縛だけなので、Qubit を含む型 τ は Store(τ)（構造体・アリーナ・own・チャネル・static）に現れてはならない。",
+   "en": "No-cloning theorem: there is no unitary U with U(|ψ⟩ ⊗ |0⟩) = |ψ⟩ ⊗ |ψ⟩ for every |ψ⟩. Qubit is therefore a linear (affine) resource: every value is consumed at most once by exactly one owner; for Γ, q : Qubit ⊢ e, q is moved at most once in e. The move checker follows local bindings only, so a type τ containing Qubit must not occur in Store(τ) (structs, arenas, own, channels, statics)."
+  },
+  "title": {
+   "ja": "Qubit の保存（第二級・移動の制限）",
+   "en": "stored Qubit (second-class and move restrictions)"
+  }
+ },
+ {
+  "code": "F2713",
+  "math": {
+   "ja": "--qpu=off のスタブの意味: alloc ↦ スロットの番号、どのゲート U ↦ 恒等写像 I、measure ↦ 0、dispatch(c, n) ↦ 回路 c をスタブの上で n 回（その場で）、f := 完了済み。一般に ⟦P⟧_stub ≠ ⟦P⟧_quantum（測定の分布が変わる）ので警告にする。",
+   "en": "The meaning of the --qpu=off stub: alloc ↦ the slot number, every gate U ↦ the identity I, measure ↦ 0, dispatch(c, n) ↦ circuit c run n times on the stub (in place), f := complete. In general ⟦P⟧_stub ≠ ⟦P⟧_quantum (the measurement distribution changes), hence the warning."
+  },
+  "title": {
+   "ja": "--qpu=off の qpu_arena（警告）",
+   "en": "qpu_arena under --qpu=off (warning)"
+  }
+ },
+ {
+  "code": "F2714",
+  "title": {
+   "ja": "measure も reset もされずに有効範囲を出た量子ビット（警告）",
+   "en": "a qubit leaving its scope without measure or reset (warning)"
+  },
+  "math": {
+   "ja": "有効範囲 S を出る点 p ごとに、S の Qubit / QReg のローカル x について「p に届くどれかの道で x が測定・リセット・移動されていない」（may-hold の前向きデータフロー: 合流は和集合）なら警告する。そこでのデストラクタ drop(x) = reset_range(x) は |0> と装置への返却を保証する（リークなし・安全）が、測らずに捨てた状態 ρ_x は Tr_x で失われ、もつれた相手は崩れる。",
+   "en": "For every point p that leaves a scope S, a Qubit / QReg local x of S is reported when x was not measured, reset or moved on some path reaching p (a forward may-hold dataflow; joins take the union). The destructor there, drop(x) = reset_range(x), guarantees |0> and the return to the device (no leak, safety holds), but the unmeasured state ρ_x is lost through Tr_x and an entangled partner collapses."
+  }
+ },
+ {
+  "code": "F2715",
+  "title": {
+   "ja": "レジスタのゲートで制御と標的が同じ量子ビット",
+   "en": "a register gate whose control and target are one qubit"
+  },
+  "math": {
+   "ja": "レジスタ r の 2 量子ビットのゲート G_{i,j} は i ≠ j でだけ定義される（制御 = 標的の G_{i,i} はユニタリの合成として書けず、|ψ> ↦ |ψ>|ψ> のような複製を求める）。添字 i・j が同じ定数（const_eval(i) = const_eval(j)）か同じローカル（同じ束縛）ならコンパイル時に拒否し、実行時に i = j となったらパニック 0x0014 で止める。",
+   "en": "A two-qubit gate G_{i,j} on a register r is defined only for i ≠ j (G_{i,i} with control = target is no composition of unitaries and would ask for a copy like |ψ> ↦ |ψ>|ψ>). Indices i and j that are the same constant (const_eval(i) = const_eval(j)) or the same local (the same binding) are rejected at compile time, and i = j at run time stops with panic 0x0014."
   }
  },
  {

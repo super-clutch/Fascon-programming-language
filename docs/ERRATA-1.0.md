@@ -48,7 +48,42 @@ a[i * W + j] = 9;                      // instead of a[i][j]
 
 **Fix:** `data/dictionary.json` stays the only source of the 1.0 entries (embedded in the compiler and copied into the extension by `tools/sync_dictionary.py`). The four old entries were removed from both extension dictionaries, which now hold exactly what `fascon dict --json` lists with fascon-core (169 + 58 = 227), and `tools/check_dictionary.py` reports such old names. The test accepts the 0.1.0 entries in front (they must be the 0.1 entries of the extension) and calls `explain` with `--engine 1`. The compiler itself did not change for this item.
 
+## 3. 32-bit and bare-metal builds of the runtime: float masked adds on ARMv7 NEON, missing strlen and atomics, fences on old x86
+
+These concern the C runtime (`runtime/fascon2_rt.h`) when the generated C is built for a 32-bit CPU (with `--ptr-bits 32` in 1.0.0, now also with `--target i686 | armv7 | armv7m | armv6m | riscv32`) or without a C library. 64-bit builds with a C library were not affected, and the generated C of every program is the same byte for byte.
+
+| Symptom in 1.0.0 | When | Fix |
+| --- | --- | --- |
+| A filtered float add (`if .. { @a[id].x += v; }` on an f32 True-SoA column under `#[fast_math]`) could differ from the scalar loop: denormals flushed to zero, NaN payloads replaced by the default NaN | ARMv7 with NEON (the runtime used 128-bit NEON vectors for f32 there, and NEON arithmetic is not IEEE-754) | 32-bit ARM does the masked float add in scalar VFP (`F20_VEC_FLT_IEEE` = 0) |
+| Link error `undefined reference to strlen` | builds without a C library (`-ffreestanding -nostdlib`, `FASCON2_FREESTANDING`) with GCC 12 or later, which turns the string-length loop of the runtime back into a call to `strlen` | a weak `strlen` in the `FASCON2_FREESTANDING` part of the runtime (the strlen of a C library still wins) |
+| Link errors `undefined reference to __atomic_load_8` (and `__atomic_exchange_4`, `__atomic_fetch_add_4` and others on Cortex-M0 and RV32I); with clang and `-Werror`, a fatal `-Watomic-alignment` note | programs with universal-OS syntax, fascon-gc or the standard libraries, built without a C library for 32-bit CPUs that lack those atomic instructions | weak libatomic entry points in the `FASCON2_FREESTANDING` part, on 32-bit targets only and only for sizes the CPU has no instructions for (interrupts masked around a plain access: indivisible on one core); the clang note is silenced on 32-bit targets |
+| `FASCON_HW_FENCE()` used MFENCE, an SSE2 instruction: an illegal instruction on IA-32 CPUs without SSE2 | i686 builds without `-msse2` run on CPUs older than the Pentium 4 | a locked add to the top of the stack on IA-32 without SSE2; `F20_SFENCE()` uses SFENCE only with SSE |
+| A 64-bit atomic on the sequence number of a channel cell could straddle a cache line (the i386 ABI aligns uint64_t members to 4 bytes) | `chan` on i686 | the `seq` of a cell is aligned to 8 bytes (the layout on 64-bit targets does not change) |
+
+Regression tests: `tests/cols/rmw_hybrid.c` (every masked kernel against a scalar model, on armv7 with NEON among others), and 34 programs of `tests/ok` built without a C library for Cortex-M0, Cortex-M3, RV32I and RV32IMAC and run under QEMU (`tests/run_tests.py`).
+
 ---
+
+## 4. `?` on `Result<(), E>` and `ct_eq` on integer references
+
+Found while writing the cryptography library (December 2026). Neither appears in the existing programs, whose generated C is unchanged byte for byte.
+
+| 1.0.0 | Condition | Fix |
+| --- | --- | --- |
+| The C does not compile: `variable or field '__q2' declared void` | `?` on a value of type `Result<(), E>` (`step(x)?;` where `fn step(..) -> Result<(), FaultError>`, `random_bytes(&mut buf)?;`) | the unit payload of `Ok(())` is no longer bound to a C variable; reading it gives `(void)0` |
+| `ct_eq(&a, &b)` on integers compares the two addresses (almost always false) | integer arguments passed as references (`ct_eq(&x, &y)` with `x: u32`); integers passed by value and arrays were right | integer arguments behind references are read through the reference |
+
+Regression tests: `tests/ok/crypto_api.fsc` and `crypto_kat.fsc` use `?` on `Result<(), FaultError>`, and `crypto_api.fsc` runs the constant-time lookup that `fascon explain` offers for F3305 (`ct_eq(&k, &i)` on integers).
+
+## 5. A gpu_arena / dma_arena handle could be handed on from a borrow
+
+Found while testing the quantum extension (December 2026). Programs that do this no longer compile. Of the existing programs only one error test did it in passing: `tests/err/f3203_gpu_wait_in_rcu.fsc` freed a handle with `if let Some(b) = back { @g.free(b); }` (and the end of the scope then tried to free it a second time, which only the generation check refused); it now takes the handle out with `back.take()` and still reports F3203. The generated C of every program that compiles is unchanged byte for byte.
+
+| 1.0.0 | Condition | Fix |
+| --- | --- | --- |
+| The owner keeps a handle that was given to the device or freed: it can still write a dma_arena slot after `lend` (the CPU and the device then share the buffer) and free it while the device holds it, or touch a gpu_arena slot while a kernel runs on it; a gpu_arena handle used after its `free` stops only at run time (panic 0x000D) | the handle reaches `dispatch` / `free` of a gpu_arena or `lend` / `free` of a dma_arena through a reference: a borrowed parameter (`h: &mut Dma<@b>`, `h: &GpuBuf<@g>`) or a binding of an Option place (`if let Some(h) = slot`, `match slot { Some(h) => .. }`); handles passed by value were right | F0507 (a move out of a reference), as for qubits and own: take the handle by value, or take it out of its place first with `if let Some(h) = slot.take()` |
+
+Regression tests: `tests/err/f0507_gpu_dispatch_place.fsc`, `f0507_gpu_free_borrowed.fsc`, `f0507_dma_lend_borrowed.fsc` and `f0507_dma_lend_place.fsc`.
 
 ## 日本語
 
@@ -97,3 +132,38 @@ a[i * W + j] = 9;                      // a[i][j] の代わり
 - VS Code 拡張の辞書には、1.0 で `@` を外す前の名前の項目が 4 つ残っていた（`Id<@a>`・`@a.get / @a.get_mut`・`@a[id]`・`@a.alloc / free / remove / validate`。`Id<a>` などと重複）。
 
 **直した内容:** 1.0 の項目の正本は引き続き `data/dictionary.json`（コンパイラに埋め込み、`tools/sync_dictionary.py` が拡張へ写す）。古い 4 項目を拡張の 2 つの辞書から除き、拡張の辞書は fascon-core があるときの `fascon dict --json` とちょうど同じ項目（169 + 58 = 227）になった。`tools/check_dictionary.py` はこうした古い名前を報告する。テストは前に並ぶ 0.1.0 の項目を受け入れ（拡張の 0.1 の項目と同じであること）、`explain` を `--engine 1` で呼ぶ。この項目ではコンパイラは変えていない。
+
+## 3. ランタイムの 32 ビット・ベアメタルでのビルド: ARMv7 の NEON の浮動小数点の条件付き加算、strlen とアトミックの欠け、古い x86 のフェンス
+
+生成 C を 32 ビットの CPU 向け（1.0.0 では `--ptr-bits 32`、今は `--target i686 | armv7 | armv7m | armv6m | riscv32` も）や C ライブラリなしでビルドしたときの、C のランタイム（`runtime/fascon2_rt.h`）の問題です。C ライブラリのある 64 ビットのビルドには影響がなく、どのプログラムの生成 C も 1 バイトも変わりません。
+
+| 1.0.0 での症状 | 起きる条件 | 直した内容 |
+| --- | --- | --- |
+| 浮動小数点の条件付き加算（`#[fast_math]` の f32 の完全列化の列への `if .. { @a[id].x += v; }`）が、スカラのループと違う結果になりえた（非正規化数が 0 になり、NaN の中身が既定の NaN になる） | NEON のある ARMv7（ランタイムが f32 に 128 ビットの NEON を使っていた。NEON の演算は IEEE-754 どおりではない） | 32 ビットの ARM では、浮動小数点の条件付き加算を VFP のスカラで行う（`F20_VEC_FLT_IEEE` = 0） |
+| リンクのエラー `undefined reference to strlen` | C ライブラリなし（`-ffreestanding -nostdlib`、`FASCON2_FREESTANDING`）で GCC 12 以降を使うと、ランタイムの文字列の長さのループが `strlen` の呼び出しに戻される | ランタイムの `FASCON2_FREESTANDING` の節に弱い `strlen`（C ライブラリの strlen があればそちらが勝つ） |
+| リンクのエラー `undefined reference to __atomic_load_8`（Cortex-M0 と RV32I では `__atomic_exchange_4`・`__atomic_fetch_add_4` なども）。clang と `-Werror` では `-Watomic-alignment` の注意でも止まる | ユニバーサル OS の構文・fascon-gc・標準ライブラリを使うプログラムを、そのアトミックの命令のない 32 ビットの CPU 向けに C ライブラリなしでビルドしたとき | `FASCON2_FREESTANDING` の節に弱い libatomic の入口（32 ビットのターゲットだけ、CPU に命令のない大きさだけ。割り込みを止めてふつうに読み書きするので 1 コアで不可分）。clang の注意は 32 ビットのターゲットでだけ黙らせる |
+| `FASCON_HW_FENCE()` が SSE2 の命令の MFENCE を使い、SSE2 のない IA-32 の CPU では不正な命令になる | `-msse2` なしの i686 のビルドを Pentium 4 より古い CPU で動かしたとき | SSE2 のない IA-32 ではスタックの先頭へのロック付きの加算。`F20_SFENCE()` の SFENCE は SSE があるときだけ |
+| チャネルのセルの番号（seq）の 64 ビットのアトミックがキャッシュラインを跨ぎうる（i386 の ABI は構造体の中の uint64_t を 4 バイトに揃える） | i686 での `chan` | セルの `seq` を 8 バイト境界に揃える（64 ビットのターゲットでは配置は変わらない） |
+
+回帰テスト: `tests/cols/rmw_hybrid.c`（すべての条件付きの走査関数をスカラの模型と比べる。NEON のある armv7 でも）と、`tests/ok` の 34 本を Cortex-M0・Cortex-M3・RV32I・RV32IMAC 向けに C ライブラリなしでビルドし、QEMU で動かすもの（`tests/run_tests.py`）。
+
+## 4. `Result<(), E>` への `?` と、整数の参照への `ct_eq`
+
+暗号のライブラリを書いているときに見つけたものです（2026-12）。どちらも既存のプログラムには現れず、その生成 C は 1 バイトも変わりません。
+
+| 1.0.0 での症状 | 起きる条件 | 直した内容 |
+| --- | --- | --- |
+| C がコンパイルできない（`variable or field '__q2' declared void`） | `Result<(), E>` の値への `?`（`fn step(..) -> Result<(), FaultError>` の `step(x)?;`、`random_bytes(&mut buf)?;`） | `Ok(())` の中身（unit）を C の変数に束ねない。読むと `(void)0` |
+| 整数の `ct_eq(&a, &b)` が 2 つの番地を比べる（ほとんどいつも偽） | 整数を参照で渡したとき（`x: u32` の `ct_eq(&x, &y)`）。値で渡した整数と配列は正しかった | 参照で渡した整数は参照の先を読む |
+
+回帰テスト: `tests/ok/crypto_api.fsc` と `crypto_kat.fsc` は `Result<(), FaultError>` に `?` を使い、`crypto_api.fsc` は F3305 に `fascon explain` が出す定数時間の表引き（整数の `ct_eq(&k, &i)`）を動かします。
+
+## 5. gpu_arena・dma_arena のハンドルを借用から渡せた
+
+量子の拡張のテスト中に見つけたものです（2026-12）。これを書いたプログラムはコンパイルが通らなくなります。既存のプログラムでは、エラーのテスト 1 本だけがついでにこれを書いていました: `tests/err/f3203_gpu_wait_in_rcu.fsc` は `if let Some(b) = back { @g.free(b); }` でハンドルを解放していた（そのうえ有効範囲の終わりでもう一度解放しようとし、世代の検査がそれを断っていただけ）ので、`back.take()` で取り出す形にしました。このテストが確かめる F3203 は変わりません。コンパイルが通るプログラムの生成 C は 1 バイトも変わりません。
+
+| 1.0.0 での症状 | 起きる条件 | 直した内容 |
+| --- | --- | --- |
+| 装置へ渡した・解放したハンドルが持ち主の手元に残る: `lend` のあとも dma_arena のスロットを書け（CPU と装置が同じバッファを使う）、装置が持っている間に解放でき、カーネルが動いている gpu_arena のスロットにも触れた。gpu_arena のハンドルを `free` のあとに使うと、実行時に止まるだけだった（パニック 0x000D） | gpu_arena の `dispatch`・`free`、dma_arena の `lend`・`free` に、ハンドルが参照を通して届いたとき: 借りた引数（`h: &mut Dma<@b>`・`h: &GpuBuf<@g>`）や、Option の場所の束縛（`if let Some(h) = slot`・`match slot { Some(h) => .. }`）。値で渡したハンドルは正しかった | 量子ビットや own と同じく F0507（参照からの移動）。ハンドルは値で受け取るか、`if let Some(h) = slot.take()` で場所から先に取り出して渡す |
+
+回帰テスト: `tests/err/f0507_gpu_dispatch_place.fsc`・`f0507_gpu_free_borrowed.fsc`・`f0507_dma_lend_borrowed.fsc`・`f0507_dma_lend_place.fsc`。

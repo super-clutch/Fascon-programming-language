@@ -178,6 +178,13 @@ pub struct ArenaDef {
     /// `gpu_arena @g: T[N];`: アクセラレータへ貸し出すピン留めの表（ハンドルは移動専用の `GpuBuf<@g>`） / a pinned table
     /// lent to an accelerator (handles are move-only `GpuBuf<@g>`)
     pub gpu: bool,
+    /// `qpu_arena @q: Qubit[N];`: 量子ビットの表（ハンドルは移動専用の `Qubit<@q>`。測定・リセットで消える。スロットの値は
+    /// プラットフォーム層が割り当てた装置の量子ビット番号） / a table of qubits (handles are move-only `Qubit<@q>`, consumed
+    /// by measure / reset; a slot holds the device qubit number assigned by the platform layer)
+    pub qpu: bool,
+    /// qpu_arena の `#[allow(qpu_stub)]`: `--qpu=off` のスタブで動かすのは意図どおり（F2713 の警告を出さない） / `#[allow(qpu_stub)]`
+    /// on a qpu_arena: running on the `--qpu=off` stub is intended (no F2713 warning)
+    pub allow_qpu_stub: bool,
     /// `#[numa_node(n)]`（--target hpc: 共有の表を NUMA ノード n の物理メモリへ固定する） / `#[numa_node(n)]` (--target hpc:
     /// bind a shared table to the physical memory of NUMA node n)
     pub numa_node: Option<(u128, Span)>,
@@ -255,6 +262,8 @@ pub struct AliasDef {
 pub enum GenericArg {
     Type(TypeExpr),
     Arena(String, Span),
+    /// 整数の引数（`QReg<@q, 8>` の量子ビットの数だけが使う） / an integer argument (only the qubit count of `QReg<@q, 8>`)
+    Int(u128, Span),
 }
 
 #[derive(Clone, Debug)]

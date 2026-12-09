@@ -1,0 +1,10 @@
+// expect: F2712
+// ワイヤ構造体に量子ビットを入れて外へ出すことはできない / a qubit cannot be put into a wire struct and sent out
+qpu_arena @qpu: Qubit[8];
+#[wire(le)]
+struct Packet {
+    seq: u32,
+    q: Qubit<@qpu>,
+}
+fn main() {
+}

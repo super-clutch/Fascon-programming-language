@@ -10,6 +10,240 @@ bench/build/harness                          # 2 MiB pages for the arena (madvis
 FASCON_NO_HUGEPAGE=1 bench/build/harness     # 4 KiB pages
 ```
 
+## December 2026, the filtered RMW hybrid and 32-bit targets (version unchanged) / 2026-12 の改修: フィルタ付き RMW のハイブリッドと 32 ビットのターゲット（版は 1.0 のまま）
+
+The task benchmark of the True-SoA section, now with an eighth row: a write under a sparse filter (`prio == 7`, one task in 40), next to the runnable-task write (about a quarter). Fascon 1.0.0 (the previous release) against Fascon now (the dense / sparse hybrid of docs/PERF-1.0.md phase 7, with the lighter SSE2 dense path), and hand-written C (AoS); then the same benchmark built for 32-bit x86 (`-m32`), 1.0.0 with `--ptr-bits 32` against now with `--target i686`, at 60,000 and 1,048,576 tasks (the 32-bit arena limit is 2^20). See docs/PERF-1.0.md, phase 7. / 完全列化の節のタスクのベンチマークに 8 行目（まばらな条件 `prio == 7`、40 タスクに 1 つの書き込み。実行可能なタスクは 4 分の 1 ほど）を足し、Fascon 1.0.0（前のリリース）と今の Fascon（docs/PERF-1.0.ja.md のフェーズ 7 の密 / 疎のハイブリッドと、軽くした SSE2 の密の道）と手書きの C（AoS）を比べます。続けて同じベンチマークを 32 ビットの x86（`-m32`）で、1.0.0 の `--ptr-bits 32` と今の `--target i686` を 6 万タスクと 1,048,576 タスク（32 ビットのアリーナの上限 2^20）で。docs/PERF-1.0.ja.md のフェーズ 7 を参照。
+
+```text
+sh bench/tsoa_bench.sh <fascon 1.0.0> <fascon now> 9 bench/tsoa-build
+python3 bench/tsoa_summary.py bench/tsoa-build/results.tsv --names "Fascon 1.0.0,Fascon now (hybrid)"
+sh bench/tsoa_bench_ilp32.sh <fascon 1.0.0> <fascon now> 9 bench/tsoa32-build
+python3 bench/tsoa_summary.py bench/tsoa32-build/results.tsv --names "Fascon 1.0.0 --ptr-bits 32,Fascon now --target i686"
+```
+
+Machine / 機械: Intel Xeon @ 2.30 GHz, KVM virtual machine, 2 vCPUs, 2 MiB L2 per core, 260 MiB L3, AVX-512, Linux with transparent huge pages in `madvise` mode; GCC 13.3 and clang 18.1 at `-O2 -std=c11`, baseline (SSE2; `-m32 -msse2 -mfpmath=sse` for i686) and `-march=native`. 16 binaries run alternately, 9 rounds, medians; cycles at each round's own clock. With 4 million tasks, rows whose code is the same in both builds moved by up to about ±40% between runs (huge-page coverage and the like), so read those rows together with docs/PERF-1.0.md 7-4. / 16 本の実行ファイルを交互に 9 回、中央値。クロック数はその回のクロックで換算。400 万タスクでは、両方のビルドで同じコードの行も実行ごとに ±40% ほど動きました（大きなページが取れたかなど）。docs/PERF-1.0.ja.md の 7-4 と合わせて読んでください。
+
+Two more alternating comparisons on the same host (only the rows that matter): / 同じホストで交互に走らせた比べをもう 2 つ（関係する行だけ）:
+
+- AVX-512 (`-march=native`) with `-DF20_RMW_SPARSE=1` against the default (dense), 10 rounds: the sparse-filter write 0.74 → 0.11 (GCC) and 0.68 → 0.12 (clang) cycles with 60,000 tasks, 1.11 → 0.42 and 1.10 → 0.40 with 4,194,304; the runnable-task write 0.99–1.02×. / AVX-512 で `-DF20_RMW_SPARSE=1` と既定（密）: まばらな条件は 6 万タスクで 0.74 → 0.11（GCC）・0.68 → 0.12（clang）、400 万タスクで 1.11 → 0.42・1.10 → 0.40 クロック。実行可能なタスクの行は 0.99〜1.02 倍。
+- The SSE2 dense path, 1.0.0 against now, 12 rounds with 60,000 tasks: the runnable-task write 2.44 → 1.89 (GCC, 0.78×) and 2.16 → 1.35 (clang, 0.63×). / SSE2 の密の道を 1.0.0 と今で 12 回（6 万タスク）: 実行可能なタスクの書き込みは 2.44 → 1.89（GCC、0.78 倍）・2.16 → 1.35（clang、0.63 倍）。
+
+### Tasks, 64 bits: 1.0.0 against now / タスク、64 ビット: 1.0.0 と今
+
+core clock: 3.69-4.03 GHz over the runs (IMUL chain, median 3.84); ns per task (cycles per task, each run at its own clock); medians over the rounds
+
+**60000 tasks, gcc, baseline (SSE2)**
+
+| operation | C (AoS) | Fascon 1.0.0 | Fascon now (hybrid) | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 0.469 (1.81) | 0.096 (0.37) | 0.096 (0.37) | 0.21 |
+| read: vruntime sum of runnable tasks | 0.782 (3.00) | 0.181 (0.70) | 0.182 (0.70) | 0.23 |
+| read: count of runnable tasks | 0.538 (2.10) | 0.018 (0.07) | 0.018 (0.07) | 0.03 |
+| read: pick_next (min vruntime, runnable) | 0.728 (2.80) | 0.187 (0.72) | 0.187 (0.73) | 0.26 |
+| write: vruntime += 1, runnable tasks | 1.141 (4.44) | 0.632 (2.43) | 0.501 (1.94) | 0.44 |
+| write: vruntime += 1, every task | 0.621 (2.41) | 0.577 (2.22) | 0.581 (2.24) | 0.93 |
+| write: vruntime = x, every task | 0.652 (2.51) | 0.495 (1.90) | 0.495 (1.91) | 0.76 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 0.809 (3.14) | 0.631 (2.43) | 0.028 (0.11) | 0.03 |
+
+**60000 tasks, gcc, -march=native**
+
+| operation | C (AoS) | Fascon 1.0.0 | Fascon now (hybrid) | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 0.638 (2.45) | 0.054 (0.21) | 0.054 (0.21) | 0.08 |
+| read: vruntime sum of runnable tasks | 1.018 (3.95) | 0.118 (0.45) | 0.118 (0.47) | 0.12 |
+| read: count of runnable tasks | 0.753 (2.89) | 0.004 (0.02) | 0.004 (0.02) | 0.01 |
+| read: pick_next (min vruntime, runnable) | 0.811 (3.12) | 0.150 (0.58) | 0.150 (0.58) | 0.19 |
+| write: vruntime += 1, runnable tasks | 1.405 (5.33) | 0.191 (0.74) | 0.192 (0.74) | 0.14 |
+| write: vruntime += 1, every task | 0.762 (2.90) | 0.633 (2.44) | 0.632 (2.43) | 0.84 |
+| write: vruntime = x, every task | 0.934 (3.54) | 0.442 (1.70) | 0.446 (1.71) | 0.48 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 0.930 (3.56) | 0.192 (0.74) | 0.192 (0.74) | 0.21 |
+
+**60000 tasks, clang, baseline (SSE2)**
+
+| operation | C (AoS) | Fascon 1.0.0 | Fascon now (hybrid) | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 0.628 (2.40) | 0.086 (0.33) | 0.086 (0.33) | 0.14 |
+| read: vruntime sum of runnable tasks | 0.699 (2.66) | 0.168 (0.65) | 0.170 (0.65) | 0.24 |
+| read: count of runnable tasks | 0.631 (2.41) | 0.009 (0.03) | 0.009 (0.03) | 0.01 |
+| read: pick_next (min vruntime, runnable) | 0.729 (2.78) | 0.123 (0.48) | 0.123 (0.47) | 0.17 |
+| write: vruntime += 1, runnable tasks | 0.677 (2.58) | 0.558 (2.17) | 0.350 (1.34) | 0.52 |
+| write: vruntime += 1, every task | 0.776 (2.96) | 0.540 (2.07) | 0.514 (1.98) | 0.67 |
+| write: vruntime = x, every task | 0.888 (3.39) | 0.475 (1.83) | 0.419 (1.60) | 0.47 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 0.672 (2.56) | 0.593 (2.30) | 0.026 (0.10) | 0.04 |
+
+**60000 tasks, clang, -march=native**
+
+| operation | C (AoS) | Fascon 1.0.0 | Fascon now (hybrid) | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 0.462 (1.78) | 0.059 (0.23) | 0.059 (0.23) | 0.13 |
+| read: vruntime sum of runnable tasks | 0.512 (1.98) | 0.101 (0.39) | 0.101 (0.39) | 0.20 |
+| read: count of runnable tasks | 0.460 (1.77) | 0.002 (0.01) | 0.002 (0.01) | 0.00 |
+| read: pick_next (min vruntime, runnable) | 0.692 (2.65) | 0.156 (0.61) | 0.155 (0.60) | 0.22 |
+| write: vruntime += 1, runnable tasks | 0.643 (2.45) | 0.176 (0.68) | 0.176 (0.68) | 0.28 |
+| write: vruntime += 1, every task | 0.699 (2.67) | 0.549 (2.11) | 0.548 (2.11) | 0.79 |
+| write: vruntime = x, every task | 0.655 (2.50) | 0.462 (1.77) | 0.463 (1.78) | 0.71 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 0.417 (1.59) | 0.176 (0.68) | 0.176 (0.68) | 0.43 |
+
+**4194304 tasks, gcc, baseline (SSE2)**
+
+| operation | C (AoS) | Fascon 1.0.0 | Fascon now (hybrid) | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 2.006 (7.76) | 0.457 (1.75) | 0.283 (1.10) | 0.14 |
+| read: vruntime sum of runnable tasks | 2.269 (8.81) | 0.522 (2.00) | 0.285 (1.11) | 0.13 |
+| read: count of runnable tasks | 2.334 (8.94) | 0.020 (0.08) | 0.020 (0.08) | 0.01 |
+| read: pick_next (min vruntime, runnable) | 2.141 (8.23) | 0.461 (1.77) | 0.313 (1.21) | 0.15 |
+| write: vruntime += 1, runnable tasks | 2.417 (9.29) | 0.824 (3.16) | 0.444 (1.76) | 0.19 |
+| write: vruntime += 1, every task | 2.209 (8.46) | 0.785 (3.03) | 0.627 (2.48) | 0.29 |
+| write: vruntime = x, every task | 3.417 (13.25) | 0.515 (1.99) | 0.513 (1.98) | 0.15 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 2.145 (8.22) | 0.636 (2.51) | 0.112 (0.43) | 0.05 |
+
+**4194304 tasks, gcc, -march=native**
+
+| operation | C (AoS) | Fascon 1.0.0 | Fascon now (hybrid) | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 2.030 (7.90) | 0.286 (1.12) | 0.415 (1.59) | 0.20 |
+| read: vruntime sum of runnable tasks | 2.397 (9.21) | 0.285 (1.12) | 0.419 (1.60) | 0.17 |
+| read: count of runnable tasks | 2.355 (8.99) | 0.004 (0.02) | 0.004 (0.02) | 0.00 |
+| read: pick_next (min vruntime, runnable) | 2.514 (9.59) | 0.316 (1.24) | 0.442 (1.68) | 0.18 |
+| write: vruntime += 1, runnable tasks | 2.827 (10.75) | 0.290 (1.13) | 0.473 (1.82) | 0.17 |
+| write: vruntime += 1, every task | 2.644 (10.12) | 0.729 (2.85) | 0.913 (3.48) | 0.34 |
+| write: vruntime = x, every task | 4.381 (16.68) | 0.530 (2.08) | 0.689 (2.62) | 0.16 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 2.500 (9.53) | 0.454 (1.72) | 0.452 (1.73) | 0.18 |
+
+**4194304 tasks, clang, baseline (SSE2)**
+
+| operation | C (AoS) | Fascon 1.0.0 | Fascon now (hybrid) | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 1.898 (7.36) | 0.283 (1.13) | 0.289 (1.11) | 0.15 |
+| read: vruntime sum of runnable tasks | 1.990 (7.74) | 0.306 (1.18) | 0.299 (1.15) | 0.15 |
+| read: count of runnable tasks | 2.141 (8.27) | 0.010 (0.04) | 0.009 (0.04) | 0.00 |
+| read: pick_next (min vruntime, runnable) | 2.016 (7.89) | 0.311 (1.23) | 0.293 (1.14) | 0.14 |
+| write: vruntime += 1, runnable tasks | 2.109 (8.19) | 0.680 (2.74) | 0.392 (1.49) | 0.18 |
+| write: vruntime += 1, every task | 1.871 (7.36) | 0.599 (2.29) | 0.556 (2.15) | 0.29 |
+| write: vruntime = x, every task | 3.686 (14.18) | 0.377 (1.50) | 0.428 (1.68) | 0.12 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 1.980 (7.87) | 0.681 (2.72) | 0.105 (0.41) | 0.05 |
+
+**4194304 tasks, clang, -march=native**
+
+| operation | C (AoS) | Fascon 1.0.0 | Fascon now (hybrid) | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 1.620 (6.25) | 0.286 (1.11) | 0.285 (1.12) | 0.18 |
+| read: vruntime sum of runnable tasks | 2.388 (9.16) | 0.287 (1.12) | 0.306 (1.18) | 0.13 |
+| read: count of runnable tasks | 1.778 (6.81) | 0.002 (0.01) | 0.002 (0.01) | 0.00 |
+| read: pick_next (min vruntime, runnable) | 1.922 (7.49) | 0.289 (1.13) | 0.286 (1.12) | 0.15 |
+| write: vruntime += 1, runnable tasks | 1.913 (7.38) | 0.287 (1.13) | 0.291 (1.15) | 0.16 |
+| write: vruntime += 1, every task | 2.258 (8.62) | 0.589 (2.28) | 0.581 (2.26) | 0.26 |
+| write: vruntime = x, every task | 3.466 (13.27) | 0.502 (1.94) | 0.503 (1.97) | 0.15 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 1.918 (7.34) | 0.286 (1.11) | 0.292 (1.12) | 0.15 |
+
+### Tasks, 32 bits (i686): 1.0.0 with --ptr-bits 32 against now with --target i686 / タスク、32 ビット（i686）: 1.0.0 の --ptr-bits 32 と今の --target i686
+
+core clock: 3.70-4.03 GHz over the runs (IMUL chain, median 3.83); ns per task (cycles per task, each run at its own clock); medians over the rounds
+
+**60000 tasks, gcc, baseline (SSE2)**
+
+| operation | C (AoS) | Fascon 1.0.0 --ptr-bits 32 | Fascon now --target i686 | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 0.911 (3.49) | 0.224 (0.86) | 0.144 (0.56) | 0.16 |
+| read: vruntime sum of runnable tasks | 1.192 (4.56) | 0.230 (0.88) | 0.230 (0.88) | 0.19 |
+| read: count of runnable tasks | 0.720 (2.80) | 0.038 (0.15) | 0.034 (0.13) | 0.05 |
+| read: pick_next (min vruntime, runnable) | 0.724 (2.78) | 0.619 (2.38) | 0.319 (1.23) | 0.44 |
+| write: vruntime += 1, runnable tasks | 1.203 (4.65) | 0.821 (3.16) | 0.410 (1.58) | 0.34 |
+| write: vruntime += 1, every task | 0.633 (2.46) | 2.450 (9.38) | 1.364 (5.23) | 2.13 |
+| write: vruntime = x, every task | 0.634 (2.46) | 2.528 (9.68) | 1.109 (4.25) | 1.73 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 0.772 (3.00) | 0.805 (3.09) | 0.054 (0.21) | 0.07 |
+
+**60000 tasks, gcc, -march=native**
+
+| operation | C (AoS) | Fascon 1.0.0 --ptr-bits 32 | Fascon now --target i686 | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 0.762 (2.92) | 0.099 (0.39) | 0.110 (0.42) | 0.15 |
+| read: vruntime sum of runnable tasks | 0.830 (3.20) | 0.230 (0.88) | 0.215 (0.83) | 0.26 |
+| read: count of runnable tasks | 0.680 (2.62) | 0.013 (0.05) | 0.008 (0.03) | 0.01 |
+| read: pick_next (min vruntime, runnable) | 0.661 (2.58) | 0.310 (1.19) | 0.537 (2.06) | 0.80 |
+| write: vruntime += 1, runnable tasks | 0.758 (2.92) | 0.274 (1.05) | 0.351 (1.34) | 0.46 |
+| write: vruntime += 1, every task | 0.627 (2.43) | 2.442 (9.43) | 1.759 (6.77) | 2.79 |
+| write: vruntime = x, every task | 0.637 (2.46) | 2.494 (9.55) | 1.081 (4.15) | 1.69 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 0.722 (2.79) | 0.265 (1.02) | 0.069 (0.27) | 0.10 |
+
+**60000 tasks, clang, baseline (SSE2)**
+
+| operation | C (AoS) | Fascon 1.0.0 --ptr-bits 32 | Fascon now --target i686 | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 0.462 (1.77) | 0.115 (0.44) | 0.086 (0.33) | 0.19 |
+| read: vruntime sum of runnable tasks | 0.573 (2.21) | 0.183 (0.70) | 0.182 (0.70) | 0.32 |
+| read: count of runnable tasks | 0.453 (1.73) | 0.009 (0.03) | 0.026 (0.10) | 0.06 |
+| read: pick_next (min vruntime, runnable) | 0.525 (2.01) | 0.312 (1.20) | 0.324 (1.24) | 0.62 |
+| write: vruntime += 1, runnable tasks | 0.560 (2.15) | 0.843 (3.23) | 0.387 (1.48) | 0.69 |
+| write: vruntime += 1, every task | 0.621 (2.38) | 1.272 (4.89) | 1.394 (5.32) | 2.24 |
+| write: vruntime = x, every task | 0.645 (2.47) | 1.082 (4.17) | 1.206 (4.62) | 1.87 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 0.635 (2.43) | 0.839 (3.24) | 0.061 (0.23) | 0.10 |
+
+**60000 tasks, clang, -march=native**
+
+| operation | C (AoS) | Fascon 1.0.0 --ptr-bits 32 | Fascon now --target i686 | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 0.552 (2.14) | 0.120 (0.45) | 0.079 (0.30) | 0.14 |
+| read: vruntime sum of runnable tasks | 0.788 (3.01) | 0.168 (0.64) | 0.136 (0.52) | 0.17 |
+| read: count of runnable tasks | 0.587 (2.28) | 0.002 (0.01) | 0.004 (0.02) | 0.01 |
+| read: pick_next (min vruntime, runnable) | 0.647 (2.48) | 0.203 (0.80) | 0.338 (1.30) | 0.52 |
+| write: vruntime += 1, runnable tasks | 0.602 (2.31) | 0.301 (1.15) | 0.306 (1.18) | 0.51 |
+| write: vruntime += 1, every task | 0.724 (2.77) | 1.294 (4.95) | 1.353 (5.18) | 1.87 |
+| write: vruntime = x, every task | 0.745 (2.86) | 1.106 (4.25) | 1.173 (4.49) | 1.57 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 0.547 (2.07) | 0.294 (1.13) | 0.052 (0.20) | 0.10 |
+
+**1048576 tasks, gcc, baseline (SSE2)**
+
+| operation | C (AoS) | Fascon 1.0.0 --ptr-bits 32 | Fascon now --target i686 | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 1.472 (5.66) | 0.339 (1.30) | 0.349 (1.35) | 0.24 |
+| read: vruntime sum of runnable tasks | 1.612 (6.20) | 0.369 (1.41) | 0.374 (1.44) | 0.23 |
+| read: count of runnable tasks | 1.652 (6.34) | 0.038 (0.15) | 0.034 (0.13) | 0.02 |
+| read: pick_next (min vruntime, runnable) | 1.574 (6.04) | 0.781 (2.98) | 0.456 (1.76) | 0.29 |
+| write: vruntime += 1, runnable tasks | 1.690 (6.48) | 1.367 (5.21) | 0.488 (1.88) | 0.29 |
+| write: vruntime += 1, every task | 1.679 (6.45) | 2.744 (10.54) | 1.604 (6.19) | 0.96 |
+| write: vruntime = x, every task | 1.781 (6.82) | 2.635 (10.09) | 1.147 (4.40) | 0.65 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 1.570 (6.02) | 1.367 (5.21) | 0.120 (0.46) | 0.08 |
+
+**1048576 tasks, gcc, -march=native**
+
+| operation | C (AoS) | Fascon 1.0.0 --ptr-bits 32 | Fascon now --target i686 | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 1.837 (7.06) | 0.412 (1.57) | 0.428 (1.64) | 0.23 |
+| read: vruntime sum of runnable tasks | 1.796 (6.92) | 0.435 (1.68) | 0.517 (1.98) | 0.29 |
+| read: count of runnable tasks | 1.868 (7.15) | 0.013 (0.05) | 0.008 (0.03) | 0.00 |
+| read: pick_next (min vruntime, runnable) | 1.825 (6.97) | 0.476 (1.82) | 0.681 (2.60) | 0.37 |
+| write: vruntime += 1, runnable tasks | 1.855 (7.07) | 0.481 (1.81) | 0.579 (2.22) | 0.31 |
+| write: vruntime += 1, every task | 1.917 (7.36) | 2.741 (10.51) | 2.085 (7.99) | 1.09 |
+| write: vruntime = x, every task | 2.049 (7.83) | 2.654 (10.14) | 1.111 (4.27) | 0.55 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 1.737 (6.65) | 0.484 (1.83) | 0.119 (0.45) | 0.07 |
+
+**1048576 tasks, clang, baseline (SSE2)**
+
+| operation | C (AoS) | Fascon 1.0.0 --ptr-bits 32 | Fascon now --target i686 | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 1.532 (5.87) | 0.442 (1.69) | 0.438 (1.67) | 0.28 |
+| read: vruntime sum of runnable tasks | 1.558 (5.94) | 0.516 (1.98) | 0.506 (1.94) | 0.33 |
+| read: count of runnable tasks | 1.664 (6.37) | 0.010 (0.04) | 0.026 (0.10) | 0.02 |
+| read: pick_next (min vruntime, runnable) | 1.719 (6.57) | 0.578 (2.21) | 0.573 (2.20) | 0.33 |
+| write: vruntime += 1, runnable tasks | 1.744 (6.65) | 1.328 (5.02) | 0.603 (2.30) | 0.35 |
+| write: vruntime += 1, every task | 1.849 (7.04) | 1.897 (7.28) | 1.958 (7.52) | 1.07 |
+| write: vruntime = x, every task | 1.683 (6.44) | 1.187 (4.54) | 1.239 (4.75) | 0.74 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 1.521 (5.82) | 1.220 (4.64) | 0.147 (0.56) | 0.10 |
+
+**1048576 tasks, clang, -march=native**
+
+| operation | C (AoS) | Fascon 1.0.0 --ptr-bits 32 | Fascon now --target i686 | after / C |
+|---|---:|---:|---:|---:|
+| read: sum of vruntime (vruntime_scan) | 1.286 (4.93) | 0.322 (1.23) | 0.400 (1.54) | 0.31 |
+| read: vruntime sum of runnable tasks | 1.358 (5.20) | 0.329 (1.26) | 0.418 (1.61) | 0.31 |
+| read: count of runnable tasks | 1.278 (4.90) | 0.003 (0.01) | 0.004 (0.02) | 0.00 |
+| read: pick_next (min vruntime, runnable) | 1.381 (5.29) | 0.341 (1.31) | 0.582 (2.23) | 0.42 |
+| write: vruntime += 1, runnable tasks | 1.370 (5.25) | 0.377 (1.45) | 0.485 (1.86) | 0.35 |
+| write: vruntime += 1, every task | 1.284 (4.92) | 1.567 (5.99) | 1.886 (7.24) | 1.47 |
+| write: vruntime = x, every task | 1.478 (5.66) | 1.100 (4.22) | 1.204 (4.61) | 0.81 |
+| write: vruntime += 1, sparse (prio == 7, 1 in 40) | 1.515 (5.80) | 0.385 (1.48) | 0.094 (0.36) | 0.06 |
+
 ## November 2026, masked column RMW and float columns (version unchanged) / 2026-11 の改修: 条件付き一括更新と浮動小数点の列（版は 1.0 のまま）
 
 Two measurements on one host, after the additions of docs/SPEC-1.0-HPC.md: the task benchmark of the True-SoA section again, now Fascon phase 1 (True SoA) against Fascon now (masked column RMW), and a new float benchmark (`bench/fsimd_bench.fsc.in`: a 32-byte Particle with `x: f32, vx: f32, mass: f64, energy: f64, kind: u32, tag: u32`) against hand-written C (AoS) at plain `-O2` and at `-ffast-math` (the C loops compiled in a separate unit, linked without `-ffast-math` so the MXCSR of the program is unchanged). The float harness checks after every write that Fascon and both C arrays hold the same bits (integer sums of the bit patterns). See docs/PERF-1.0.md, phase 6. / docs/SPEC-1.0-HPC.ja.md の追加のあと、同じホストで 2 つ測りました。完全列化の節のタスクのベンチマークを、フェーズ 1（完全列化）の Fascon と今の Fascon（条件付き一括更新）でもう一度。新しい浮動小数点のベンチマーク（`bench/fsimd_bench.fsc.in`: 32 バイトの Particle `x: f32, vx: f32, mass: f64, energy: f64, kind: u32, tag: u32`）を、手書きの C（AoS）の素直な `-O2` と `-ffast-math`（C のループは別の翻訳単位でコンパイルし、`-ffast-math` なしでリンク: プログラムの MXCSR は変えない）と比べます。浮動小数点のハーネスは書き込みのたびに、Fascon と 2 つの C の配列が同じビットを持つか（ビットの並みの整数の和）を確かめます。docs/PERF-1.0.ja.md のフェーズ 6 を参照。
