@@ -361,8 +361,8 @@ impl<'a> Parser<'a> {
         // アリーナの `#[numa_node(n)]`（--target hpc で使う。ほかのプロファイルでは C を変えない） / `#[numa_node(n)]` on
         // arenas (used by --target hpc; other profiles leave the C unchanged)
         let numa = attrs.iter().find(|a| a.name == "numa_node").map(|a| (a.int_arg.map_or(u128::MAX, |x| x.0), a.span));
-        // qpu_arena の `#[allow(qpu_stub)]`（--qpu=off のスタブは意図どおり: F2713 を出さない） / `#[allow(qpu_stub)]` on a
-        // qpu_arena (the --qpu=off stub is intended: no F2713)
+        // qpu_arena の `#[allow(qpu_stub)]`（--qpu=off のスタブは意図どおり: F2733 を出さない） / `#[allow(qpu_stub)]` on a
+        // qpu_arena (the --qpu=off stub is intended: no F2733)
         let stub_ok = attrs.iter().any(|a| a.name == "allow" && a.ident_arg.as_deref() == Some("qpu_stub"));
         let it = self.parse_item_inner(attrs)?;
         Ok(match it {

@@ -1,4 +1,4 @@
-// expect: F2711
+// expect: F2731
 // 別の qpu_arena（別の QPU）の量子ビットどうしはもつれさせられない / qubits of different qpu_arenas (different QPUs) cannot
 // be entangled
 qpu_arena @left: Qubit[8];

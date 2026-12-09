@@ -1,4 +1,4 @@
-// expect: F2711
+// expect: F2731
 // qpu_arena は for で回せない（量子ビットの状態は読めない） / a qpu_arena cannot be iterated (qubit states cannot be read)
 qpu_arena @qpu: Qubit[8];
 fn main() {

@@ -960,16 +960,16 @@ impl<'a, 'p> Cg<'a, 'p> {
                 "gates: qubits are only borrowed with &mut (the handles stay); a gate only goes into the command queue and reaches the device in a batch. A two-qubit gate takes two different qubits (the same one stops at F0499, and here too: the no-cloning theorem)",
             );
             let c5 = self.c(
-                "レジスタへのゲート: 添字はレジスタの中（外ならパニック 0x000C）、2 量子ビットのゲートの制御と標的は別の添字（同じならパニック 0x0014。定数・同じ変数なら F2715 で先に止まる）",
-                "gates on a register: indices stay inside the register (panic 0x000C otherwise), and the control and target of a two-qubit gate are different indices (panic 0x0014 when equal; the same constant or variable stops at F2715 first)",
+                "レジスタへのゲート: 添字はレジスタの中（外ならパニック 0x000C）、2 量子ビットのゲートの制御と標的は別の添字（同じならパニック 0x0014。定数・同じ変数なら F2735 で先に止まる）",
+                "gates on a register: indices stay inside the register (panic 0x000C otherwise), and the control and target of a two-qubit gate are different indices (panic 0x0014 when equal; the same constant or variable stops at F2735 first)",
             );
             let c6 = self.c(
                 "測定: 計算基底で測って古典ビット 0 / 1 を得る（ここで列を装置へ送る）。量子ビットは |0> に戻して装置へ返し、スロットも返す（ハンドルはここで消える）。measure_reg は量子ビット i の結果をビット i に並べる",
                 "measure: measure in the computational basis for a classical bit 0 / 1 (the queue goes to the device here); the qubits go back to |0> and to the device, and the slot is freed (the handle ends here). measure_reg puts the result of qubit i into bit i",
             );
             let c7 = self.c(
-                "リセット: 測らずに |0> へ戻して装置へ返し、スロットを返す（ハンドルはここで消える。測定もリセットもされずに有効範囲を出たハンドルもここへ来る: F2714）",
-                "reset: return the qubits to |0> and to the device without reading them, and free the slot (the handle ends here; handles that leave their scope without measure or reset come here too: F2714)",
+                "リセット: 測らずに |0> へ戻して装置へ返し、スロットを返す（ハンドルはここで消える。測定もリセットもされずに有効範囲を出たハンドルもここへ来る: F2734）",
+                "reset: return the qubits to |0> and to the device without reading them, and free the slot (the handle ends here; handles that leave their scope without measure or reset come here too: F2734)",
             );
             let c8 = self.c(
                 "回路のバッチ実行: 表の j = (番号 - 1) % JOBS 番を使う。前の仕事がまだなら終わるまで待ってから使うので、表から消えた引換券の仕事は必ず終わっている",

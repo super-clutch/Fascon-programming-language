@@ -3348,8 +3348,8 @@
   "name": "qpu_arena / Qubit<@q> / QReg<@q, N> / QpuFence<@q>",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "a table of qubits; qubit and register handles are move-only (the no-cloning theorem enforced at compile time), gates are sent in batches from a command queue, and batch circuit runs are checked with tickets",
-  "detail": "`qpu_arena @q: Qubit[N];` (N is 1 to 4096; `qpu_arena @q:;` holds the maximum, 4096). `@q.alloc()` returns a qubit in |0> as `Option<Qubit<@q>>`, and `@q.alloc_reg(N)` a register of N contiguous qubits as `Option<QReg<@q, N>>` (None when the device has no room). Gates borrow qubits with `&mut`: one-qubit h x y z s sdg t tdg, rx ry rz p with an angle (f64), two-qubit cx cy cz swap (`&mut control, &mut target`) and cp crz with an angle. On a register, each gate gets `_at` and picks qubits by index (`@q.h_at(&mut r, i)`, `@q.cx_at(&mut r, control, target)`; out of range is panic 0x000C). Borrowing one qubit twice, `@q.cx(&mut a, &mut a)`, is F0499; on a register, control and target given as the same constant or the same variable are F2715 (equal at run time: panic 0x0014). `@q.measure(q)` takes the qubit by value, consumes it and returns a classical bit u8 (0 / 1); `@q.measure_reg(r)` consumes the register and returns a u64 with the result of qubit i in bit i (at most 64 qubits). `@q.reset(q)` and `@q.reset_reg(r)` return the qubits to |0> without reading them and give them up. Using a consumed qubit is F0382, and there is no `.clone()` (the no-cloning theorem). Qubits and registers that leave their scope without measure or reset are reset to |0> and returned, with warning F2714. Gates do not reach the device at once: they go into the command queue of the runtime and are sent together at measure, measure_reg and reclaim_wait, and when the queue is full. `@q.dispatch(circuit, shots)` queues a run of the circuit registered with FASCON_QPU_CIRCUIT(id) and returns a ticket `QpuFence<@q>` ([number 32 | index 32]); `@q.reclaim(f)` is true once it is done (no waiting) and `@q.reclaim_wait(f)` waits for it (the Sleep effect: F2603 in critical and irq, F3203 in rcu_read). The generated C calls only fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait. On the PC a state-vector simulator runs (up to 16 qubits, 1 MiB allocated at the first alloc; FASCON_QPU_SEED fixes the randomness), and with the environment variable FASCON_QPU_LIB naming a shared library the work goes to that library.",
-  "constraints": "A Qubit or QReg cannot be stored (structs, arena elements, own, channels and statics are F2712). A qpu_arena cannot be iterated with for or read as `@q[h]` (F2711). The N of a QReg is 1 to 4096 and at most the table capacity (F2710). With --qpu=off it runs on a stub (F2713).",
+  "detail": "`qpu_arena @q: Qubit[N];` (N is 1 to 4096; `qpu_arena @q:;` holds the maximum, 4096). `@q.alloc()` returns a qubit in |0> as `Option<Qubit<@q>>`, and `@q.alloc_reg(N)` a register of N contiguous qubits as `Option<QReg<@q, N>>` (None when the device has no room). Gates borrow qubits with `&mut`: one-qubit h x y z s sdg t tdg, rx ry rz p with an angle (f64), two-qubit cx cy cz swap (`&mut control, &mut target`) and cp crz with an angle. On a register, each gate gets `_at` and picks qubits by index (`@q.h_at(&mut r, i)`, `@q.cx_at(&mut r, control, target)`; out of range is panic 0x000C). Borrowing one qubit twice, `@q.cx(&mut a, &mut a)`, is F0499; on a register, control and target given as the same constant or the same variable are F2735 (equal at run time: panic 0x0014). `@q.measure(q)` takes the qubit by value, consumes it and returns a classical bit u8 (0 / 1); `@q.measure_reg(r)` consumes the register and returns a u64 with the result of qubit i in bit i (at most 64 qubits). `@q.reset(q)` and `@q.reset_reg(r)` return the qubits to |0> without reading them and give them up. Using a consumed qubit is F0382, and there is no `.clone()` (the no-cloning theorem). Qubits and registers that leave their scope without measure or reset are reset to |0> and returned, with warning F2734. Gates do not reach the device at once: they go into the command queue of the runtime and are sent together at measure, measure_reg and reclaim_wait, and when the queue is full. `@q.dispatch(circuit, shots)` queues a run of the circuit registered with FASCON_QPU_CIRCUIT(id) and returns a ticket `QpuFence<@q>` ([number 32 | index 32]); `@q.reclaim(f)` is true once it is done (no waiting) and `@q.reclaim_wait(f)` waits for it (the Sleep effect: F2603 in critical and irq, F3203 in rcu_read). The generated C calls only fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait. On the PC a state-vector simulator runs (up to 16 qubits, 1 MiB allocated at the first alloc; FASCON_QPU_SEED fixes the randomness), and with the environment variable FASCON_QPU_LIB naming a shared library the work goes to that library.",
+  "constraints": "A Qubit or QReg cannot be stored (structs, arena elements, own, channels and statics are F2732). A qpu_arena cannot be iterated with for or read as `@q[h]` (F2731). The N of a QReg is 1 to 4096 and at most the table capacity (F2730). With --qpu=off it runs on a stub (F2733).",
   "remedy": "",
   "aliases": [
    "qpu_arena",
@@ -3377,7 +3377,7 @@
   ]
  },
  {
-  "name": "F2710",
+  "name": "F2730",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "a qubit count of a qpu_arena or a register outside 1 to 4096 (or past the table capacity), or a quantum gate or operation that does not exist",
   "detail": "The capacity of a qpu_arena (the number of logical qubits) and the N of a register `QReg<@q, N>` are 1 to 4096; a register cannot exceed the table capacity (its allocation would always give None), and measure_reg returns a u64, so it takes at most 64 qubits. The operations of a qpu_arena are alloc, alloc_reg, measure, measure_reg, reset, reset_reg, dispatch, reclaim, reclaim_wait, len and capacity, plus the gates h x y z s sdg t tdg rx ry rz p cx cy cz swap cp crz (with `_at` for a register); other names (cnot, hadamard, free, ...) do not exist.",
@@ -3390,7 +3390,7 @@
   ]
  },
  {
-  "name": "F2711",
+  "name": "F2731",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "misuse of qpu_arena qubits, registers and tickets (another table, the wrong type, a table that is not a qpu_arena, for, indexing)",
   "detail": "`Qubit<@q>`, `QReg<@q, N>` and `QpuFence<@q>` work only with the qpu_arena they came from. One of: a qubit or register of another qpu_arena passed to a gate, measure or reset (qubits of different QPUs cannot be entangled), a register passed to an operation for one qubit (or one qubit to an operation for a register), an integer or another value passed to reclaim instead of a ticket, a table that is not a qpu_arena named in `Qubit<..>`, a qpu_arena iterated with for, or `@q[h]` used to read or write (a qubit state comes out only through measurement).",
@@ -3403,7 +3403,7 @@
   ]
  },
  {
-  "name": "F2712",
+  "name": "F2732",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "a Qubit or QReg stored in a struct, an arena element, an own, a channel or a static (the second-class and move restrictions)",
   "detail": "A qubit or register handle is a second-class move-only value that may live only in locals, parameters, return values and Options / arrays of them. In a struct field (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena included), an own (the heap), a channel element or a static, a wire format, an ABI, a shared table or the GC would let two places reach the same qubit, and the move checker could no longer follow the no-cloning theorem (one owner per qubit).",
@@ -3415,7 +3415,7 @@
   ]
  },
  {
-  "name": "F2713",
+  "name": "F2733",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "a qpu_arena is used with `--qpu=off` (warning)",
   "detail": "With `--qpu=off` (FASCON_QPU=off) nothing goes to a QPU or to the simulator. A stub runs: alloc uses the slot number as the device number, gates do nothing, measure always gives 0, and dispatch runs the circuit registered with FASCON_QPU_CIRCUIT(id) in place on the calling core, on the stub, and completes at once. The generated C calls no fascon_plat_qpu_* hook and the simulator is not linked.",
@@ -3427,7 +3427,7 @@
   ]
  },
  {
-  "name": "F2714",
+  "name": "F2734",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "a qubit or register left its scope without measure or reset and was reset automatically (warning)",
   "detail": "A local or parameter holding a `Qubit<@q>` or `QReg<@q, N>` leaves its scope on some path without measure / measure_reg, reset / reset_reg or a hand-off (the end of a function or block, an early return, break, continue, the end of an if-let / match arm, an assignment to a variable that holds qubits, or a statement value thrown away). There the destructor (the clean-up at the scope exit) resets the qubits to |0> and gives the slot and the device qubits back, so nothing leaks and safety holds, but the unmeasured state is lost (an entangled partner collapses then). This is often an unintended leftover, hence the warning; it is reported at the declaration, and the exit is shown in a note.",
@@ -3441,7 +3441,7 @@
   ]
  },
  {
-  "name": "F2715",
+  "name": "F2735",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "a two-qubit gate on a register whose control and target are the same constant or the same variable (a controlled gate on one qubit)",
   "detail": "As in `@q.cx_at(&mut r, i, i)` or `@q.cz_at(&mut r, 2, 2)`, the control and the target of a two-qubit gate on a register (cx_at cy_at cz_at swap_at cp_at crz_at) pick the same qubit. With single qubits the same variable borrowed `&mut` twice is F0499, but a register picks qubits by index inside one `&mut`, so the same constant or the same variable is stopped here. A controlled gate on itself amounts to cloning the qubit and breaks the no-cloning theorem. When the indices are computed at run time and happen to be equal, the run stops safely with panic 0x0014 (nothing goes to the device).",

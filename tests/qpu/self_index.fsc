@@ -1,7 +1,7 @@
 // self_index.fsc — レジスタの 2 量子ビットのゲートで、実行時に制御と標的の添字が同じになるとパニック 0x0014 で止まる
-// （定数・同じ変数なら F2715 でコンパイル時に止まる）。tests/run_tests.py が終了コードとパニックの番号を確かめる
+// （定数・同じ変数なら F2735 でコンパイル時に止まる）。tests/run_tests.py が終了コードとパニックの番号を確かめる
 // a two-qubit gate of a register whose control and target indices turn out equal at run time stops with panic 0x0014
-// (the same constant or variable stops at F2715 at compile time); tests/run_tests.py checks the exit code and the panic
+// (the same constant or variable stops at F2735 at compile time); tests/run_tests.py checks the exit code and the panic
 qpu_arena @qpu: Qubit[8];
 
 fn pick(n: u32) -> u32 {

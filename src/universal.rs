@@ -98,9 +98,9 @@ pub static FAST_MATH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// run gpu_arena dispatches synchronously on the CPU stub (no fascon_plat_gpu_* call; the F2707 warning)
 pub static GPU_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--qpu=off`: qpu_arena を状態ベクトルのシミュレータ・QPU へ出さず、スタブで動かす（fascon_plat_qpu_* を呼ばない。ゲートは
-/// 何もせず、測定はいつも 0、dispatch は登録した回路をスタブの上でその場で走らせる。F2713 の警告）
+/// 何もせず、測定はいつも 0、dispatch は登録した回路をスタブの上でその場で走らせる。F2733 の警告）
 /// run qpu_arena on a stub instead of the state-vector simulator or a QPU (no fascon_plat_qpu_* call; gates do nothing,
-/// measurements always give 0, dispatch runs the registered circuit in place on the stub; the F2713 warning)
+/// measurements always give 0, dispatch runs the registered circuit in place on the stub; the F2733 warning)
 pub static QPU_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 型が（構造体・配列・Option・own・Result を通して）条件に合う型を含むか / whether a type contains (through structs,
@@ -373,7 +373,7 @@ fn struct_rules(s: &Sema, diags: &mut Vec<Diag>) {
                 }
                 id_in(&f.ty, 0)
             };
-            // 量子ビットを含むフィールドは F2712 だけを出す / a field holding a qubit gets F2712 only
+            // 量子ビットを含むフィールドは F2732 だけを出す / a field holding a qubit gets F2732 only
             let qubit = s.has_qubit(&f.ty);
             if info.stable_abi && has_id && !qubit {
                 let d = s.t.display(&f.ty);

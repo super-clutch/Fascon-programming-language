@@ -1,4 +1,4 @@
-// expect: F2711
+// expect: F2731
 // 別の qpu_arena のレジスタにゲートを掛けている（別の QPU の量子ビットはもつれさせられない）
 // a gate of one qpu_arena is applied to a register of another (qubits of different QPUs cannot be entangled)
 qpu_arena @a: Qubit[8];

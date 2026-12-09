@@ -7,11 +7,11 @@ The version stays **Fascon 1.0 (1.0.0)**. This document extends the mechanisms o
 | A table of qubits and its types | `qpu_arena @q: Qubit[N];`, `Qubit<@q>`, `QReg<@q, N>`, `QpuFence<@q>` | §1 |
 | Gates and measurement on single qubits (the no-cloning theorem enforced) | `@q.h(&mut a)`, `@q.cx(&mut a, &mut b)`, `@q.measure(a)`, `@q.reset(a)` | §2 |
 | Quantum registers (indexed gates and for loops) | `@q.alloc_reg(N)`, `@q.h_at(&mut r, i)`, `@q.cx_at(&mut r, i, j)`, `@q.measure_reg(r)`, `@q.reset_reg(r)` | §3 |
-| The automatic reset at scope exits, and its warning | F2714 | §4 |
+| The automatic reset at scope exits, and its warning | F2734 | §4 |
 | Batch circuit runs (asynchronous offload to a QPU) | `@q.dispatch(circuit, shots)`, `@q.reclaim(f)`, `@q.reclaim_wait(f)` | §5 |
 | The command queue (automatic batching) and the platform API | `f20_qpu_cmd_t`, the six `fascon_plat_qpu_*` hooks | §6, §7 |
 | The state-vector simulator on the PC and external engines | `bsp/host`, `FASCON_QPU_SEED`, `FASCON_QPU_LIB` | §8 |
-| The stub | `--qpu=off` (F2713), `#[allow(qpu_stub)]` | §9 |
+| The stub | `--qpu=off` (F2733), `#[allow(qpu_stub)]` | §9 |
 
 ## 0. Invariants (quality gates)
 
@@ -21,7 +21,7 @@ The version stays **Fascon 1.0 (1.0.0)**. This document extends the mechanisms o
 | No lifetimes, generics, raw pointers, `unsafe` or 0.1-only syntax are added; the new keywords are contextual | `qpu_arena` only at the start of an item, in the form `qpu_arena name:`. `Qubit`, `QReg` and `QpuFence` yield to a struct of the same name. The `<@q>` of `Qubit<@q>` is an arena argument like that of `Id<@a>`, and the `8` of `QReg<@q, 8>` is a compile-time integer like the length of an array (`[T; 8]`); neither is a type argument. The attribute is an ordinary `#[..]` (`#[allow(qpu_stub)]`) |
 | Zero external crates | `Cargo.toml` still has no dependencies. Large simulators are reached by loading a shared library at run time, `FASCON_QPU_LIB` (§8) |
 | The generated C calls platform hooks only | The generated C contains no quantum SDK, thread API or inline assembly. The way to the device is `f20_qpu_*` of the runtime and then the six `fascon_plat_qpu_*` hooks only (§7). `tests/run_tests.py` checks the generated C and the QPU section of the runtime |
-| New codes go into the dictionary, rules and fixes | F2710–F2715 in `data/dictionary.json` (Japanese and English), `data/rules.json` and `data/fixes.json`; the reused F0382 and F0499 got the qubit and register cases in their text. `python3 tools/sync_dictionary.py && python3 tools/check_dictionary.py` |
+| New codes go into the dictionary, rules and fixes | F2730–F2735 in `data/dictionary.json` (Japanese and English), `data/rules.json` and `data/fixes.json`; the reused F0382 and F0499 got the qubit and register cases in their text. `python3 tools/sync_dictionary.py && python3 tools/check_dictionary.py` |
 | Package safety label | `scan_text` of `src/pkg.rs` classifies `qpu_arena`, `Qubit`, `QReg` and `QpuFence` as "Quantum / QPU offload" |
 | Strict form round trip | `--emit-strict-fascon` keeps `qpu_arena name: Qubit[N];`, `#[allow(qpu_stub)]`, `Qubit<..>`, `QReg<.., N>`, `QpuFence<..>` and the `&mut` of gates, and compiling the strict form again gives the same C |
 | Opt-out | `--qpu=off` (FASCON_QPU=off): a stub that uses neither the simulator nor an external library (§9) |
@@ -32,12 +32,12 @@ The version stays **Fascon 1.0 (1.0.0)**. This document extends the mechanisms o
 
 ```fascon
 qpu_arena @qpu:;             // without a capacity it manages the maximum, 4096 qubits
-qpu_arena @lab: Qubit[64];   // a table of 64 logical qubits (the capacity is 1 to 4096: F2710)
+qpu_arena @lab: Qubit[64];   // a table of 64 logical qubits (the capacity is 1 to 4096: F2730)
 qpu_arena @aux: [8];         // the element name may be left out
 ```
 
 - The capacity is the **number of logical qubits**: a single qubit counts 1 and a register `QReg<@q, N>` counts N, and an allocation that would exceed the capacity in total gives None. The device (16 qubits for the PC simulator) need not have that many; when the device has no room, the allocation gives None too.
-- A slot holds the **device qubit number and count** the platform layer assigned (a u64 `[count 32 | number 32]`). There is no way for the CPU to read or write a slot (`@q[h]` and `for id in @q` are F2711): a qubit state becomes a classical value only through measurement.
+- A slot holds the **device qubit number and count** the platform layer assigned (a u64 `[count 32 | number 32]`). There is no way for the CPU to read or write a slot (`@q[h]` and `for id in @q` are F2731): a qubit state becomes a classical value only through measurement.
 - The table is a generational table like an ordinary arena (`.bss.fascon_arena`) with one instance for all cores (as with gpu_arena and dma_arena on multicore; touching it from two roots needs `critical`: F2601). It is never turned into columns (full SoA or mirrored columns).
 - It cannot be written in an EL0 user program (F2803).
 
@@ -49,16 +49,16 @@ let q1: Qubit<@qpu> = @qpu.alloc().unwrap();
 let reg: QReg<@qpu, 8> = @qpu.alloc_reg(8).unwrap();  // a register of 8 contiguous qubits (|00000000>)
 ```
 
-- `@q.alloc()` returns `Option<Qubit<@q>>` and `@q.alloc_reg(N)` returns `Option<QReg<@q, N>>`. N is a compile-time integer (a literal or an integer static) from 1 to 4096 and at most the table capacity (F2710; a register larger than the capacity could never be allocated, so this stops at compile time).
+- `@q.alloc()` returns `Option<Qubit<@q>>` and `@q.alloc_reg(N)` returns `Option<QReg<@q, N>>`. N is a compile-time integer (a literal or an integer static) from 1 to 4096 and at most the table capacity (F2730; a register larger than the capacity could never be allocated, so this stops at compile time).
 - Both are **affine types** (move-only, released automatically at scope exits). They **cannot be copied and have no `.clone()`** (F0599: the no-cloning theorem). Passing by value, `let b = a;`, measurement and reset move them, and use after a move is F0382.
-- They **cannot be stored** (F2712): they may live only in locals, parameters, return values and Options / arrays of them. In a struct field (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena included), an own, a channel or a static, a wire format, an ABI, a shared table or the GC would let two places reach the same qubit. They cannot cross an `extern "C"` boundary either (F3601).
+- They **cannot be stored** (F2732): they may live only in locals, parameters, return values and Options / arrays of them. In a struct field (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena included), an own, a channel or a static, a wire format, an ABI, a shared table or the GC would let two places reach the same qubit. They cannot cross an `extern "C"` boundary either (F3601).
 - Gates borrow the qubit (register) with `&mut`. A gate changes the state on the device, not the value of the handle, so `let q` (without mut) is fine (as with a `bind_mmio` handle). The `&mut` marks exclusivity.
-- Qubits and registers that leave their scope without measure or reset are reset to |0> and returned (§4; warning F2714).
+- Qubits and registers that leave their scope without measure or reset are reset to |0> and returned (§4; warning F2734).
 - `q.index()` returns the slot index (u32) and does not read the state.
 
 ### 1.3 `QpuFence<@q>`: a ticket for a circuit run
 
-A copyable 64-bit value `[number 32 | index 32]` (the running number of the dispatch and the position in the job table). Only dispatch makes one; there is no way to make one from an integer (F2711).
+A copyable 64-bit value `[number 32 | index 32]` (the running number of the dispatch and the position in the job table). Only dispatch makes one; there is no way to make one from an integer (F2731).
 
 ## 2. Gates and measurement on single qubits
 
@@ -87,7 +87,7 @@ let m1: u8 = @qpu.measure(q1);
 | `alloc` | none | `Option<Qubit<@q>>` (\|0>) |
 | `len` / `capacity` | none | the number of qubits held (a register counts N) / the capacity (usize) |
 
-Other names (`cnot`, `hadamard`, `free`, ...) are F2710 (quick fixes offer `cx`, `h` and `reset`).
+Other names (`cnot`, `hadamard`, `free`, ...) are F2730 (quick fixes offer `cx`, `h` and `reset`).
 
 ### 2.1 Where the no-cloning theorem is enforced
 
@@ -95,12 +95,12 @@ Other names (`cnot`, `hadamard`, `free`, ...) are F2710 (quick fixes offer `cx`,
 | --- | --- | --- |
 | `@q.measure(a); @q.x(&mut a);` | F0382 | measurement (and reset and hand-off) moves the qubit away |
 | `@q.cx(&mut a, &mut a)`, `@q.swap(r, r)` with a `&mut` parameter `r` | F0499 | one call borrows the same qubit `&mut` twice (a controlled gate on itself = cloning) |
-| `@q.cx_at(&mut r, i, i)`, `@q.cz_at(&mut r, 2, 2)` | F2715 | control and target are one qubit inside a register (§3); equal at run time: panic 0x0014 |
+| `@q.cx_at(&mut r, i, i)`, `@q.cz_at(&mut r, 2, 2)` | F2735 | control and target are one qubit inside a register (§3); equal at run time: panic 0x0014 |
 | `let b = a.clone();` | F0599 | qubits and registers have no clone |
 | `fn f(r: &mut Qubit<@q>) { @q.measure(r) }` | F0507 | a borrowed qubit belongs to its owner; take it by value to consume it (measure_reg of a register likewise) |
 | `fn f(a: &Qubit<@q>, b: &Qubit<@q>) { @q.cx(a, b) }` | F0596 | two shared references may point at one qubit, so gates take `&mut` only |
-| storing in a struct, an arena, an own, a channel or a static | F2712 | the qubit would go where the move checker cannot follow |
-| mixing qubits of different qpu_arenas, `Qubit<an ordinary table>`, `for`, `@q[h]` | F2711 | a qubit is typed by its table; reading a slot would be an observation |
+| storing in a struct, an arena, an own, a channel or a static | F2732 | the qubit would go where the move checker cannot follow |
+| mixing qubits of different qpu_arenas, `Qubit<an ordinary table>`, `for`, `@q[h]` | F2731 | a qubit is typed by its table; reading a slot would be an observation |
 
 With an Option **place** as the scrutinee, as in `if let Some(q) = slot`, `q` is bound as a reference to the place; to measure it, take it out first with `if let Some(q) = slot.take()` (as with own; passing it on by value from the reference is F0507 / F0515). At run time, stale handles (which should never arrive) and two-qubit gates on one qubit also stop with `FASCON PANIC 0x0015` (defense in depth).
 
@@ -121,24 +121,24 @@ let bits: u64 = @qpu.measure_reg(reg);        // measure the whole register and 
 
 | Method | Arguments | Meaning |
 | --- | --- | --- |
-| `alloc_reg` | `N` (a compile-time integer) | `Option<QReg<@q, N>>`: N contiguous qubits in \|0..0>; N is 1 to 4096 and at most the capacity (F2710) |
+| `alloc_reg` | `N` (a compile-time integer) | `Option<QReg<@q, N>>`: N contiguous qubits in \|0..0>; N is 1 to 4096 and at most the capacity (F2730) |
 | `<gate>_at` (`h_at` `x_at` ... `rz_at` `p_at`) | `&mut r, i [, θ]` | a one-qubit gate on qubit i of the register |
 | `cx_at` `cy_at` `cz_at` `swap_at` `cp_at` `crz_at` | `&mut r, control, target [, θ]` | a two-qubit gate on two qubits of the register |
-| `measure_reg` | `r` (by value) | measure the whole register for a u64 (qubit i → bit i); at most 64 qubits (larger registers are F2710); r ends |
+| `measure_reg` | `r` (by value) | measure the whole register for a u64 (qubit i → bit i); at most 64 qubits (larger registers are F2730); r ends |
 | `reset_reg` | `r` (by value) | return all of it to \|0..0> without reading and give it up; r ends |
 
 - An index is an integer expression of any integer type (a for-loop variable can be passed as is). Its range (0 to N-1) is checked at run time, with `FASCON PANIC 0x000C` outside (as for arrays); a constant out of range is F0608 at compile time.
-- **Control and target of a two-qubit gate**: the same constant, or the same variable (`cx_at(&mut r, i, i)`), is F2715. When indices computed at run time happen to be equal, the run stops with `FASCON PANIC 0x0014` before anything reaches the device (the same number as gpu_arena device failures). This is the check of F0499 for single qubits, done on the indices inside a register.
-- Mixing up a register and a single qubit is F2711 (`@q.measure(reg)` says to use measure_reg, `@q.h(&mut reg)` says to use h_at).
+- **Control and target of a two-qubit gate**: the same constant, or the same variable (`cx_at(&mut r, i, i)`), is F2735. When indices computed at run time happen to be equal, the run stops with `FASCON PANIC 0x0014` before anything reaches the device (the same number as gpu_arena device failures). This is the check of F0499 for single qubits, done on the indices inside a register.
+- Mixing up a register and a single qubit is F2731 (`@q.measure(reg)` says to use measure_reg, `@q.h(&mut reg)` says to use h_at).
 - Lend a register to a function as `r: &mut QReg<@q, 4>` and hand it over for good as `r: QReg<@q, 4>`; N is part of the type (a different N does not match).
 
-## 4. The automatic reset at scope exits and warning F2714
+## 4. The automatic reset at scope exits and warning F2734
 
 When a local or parameter holding a Qubit or QReg leaves its scope without measure, reset or a hand-off, the destructor (the clean-up at the scope exit, the same mechanism as for own, Dma and GpuBuf) resets the qubits to |0> and gives the slot and the device qubits back. **The same holds on paths that leave through an early return, `?`, break or continue**, so qubits never leak.
 
 ```fascon
 fn maybe_measure(early: bool) -> u64 {
-    let r = @qpu.alloc_reg(4).unwrap();      // F2714 (warning): r leaves unmeasured on the early path
+    let r = @qpu.alloc_reg(4).unwrap();      // F2734 (warning): r leaves unmeasured on the early path
     @qpu.h_at(&mut r, 0);
     if early {
         return 99;                           // r is reset_reg-ed automatically here
@@ -147,12 +147,12 @@ fn maybe_measure(early: bool) -> u64 {
 }
 ```
 
-The unmeasured state is lost, though (an entangled partner collapses then), and this is often an unintended leftover, so the compiler issues **warning F2714**.
+The unmeasured state is lost, though (an entangled partner collapses then), and this is often an unintended leftover, so the compiler issues **warning F2734**.
 
 - The warning is reported at the declaration, with the exit (`}`, return, `?`, break, the end of an arm) in a note. It is issued when the qubits may still be held on some path (a forward dataflow tracks "may hold", and joins take the union).
 - Covered: the end of a function or block, early returns, the error return of `?`, break, continue, the end of an `if let` / `match` arm (qubits bound by value), an assignment to a variable that holds qubits (the previous ones), and a statement value thrown away, `@q.alloc().unwrap();`.
 - Not covered: `Option<Qubit<..>>` places (they may be None at run time), unreachable code, and qubits already measured, reset or handed off.
-- When the result is not needed, writing `@q.reset(q)` (`@q.reset_reg(r)` for a register) before leaving makes the intent explicit and the warning goes away. A quick fix inserts that line before the exit (the language server, and `fascon explain file --line N --code F2714`).
+- When the result is not needed, writing `@q.reset(q)` (`@q.reset_reg(r)` for a register) before leaving makes the intent explicit and the warning goes away. A quick fix inserts that line before the exit (the language server, and `fascon explain file --line N --code F2734`).
 
 ## 5. Batch circuit runs (asynchronous offload to a QPU)
 
@@ -265,18 +265,18 @@ set FASCON_QPU_LIB=C:\path\to\qpu_backend.dll                      # Windows (Lo
 | measure / measure_reg | always 0 |
 | dispatch | runs the registered circuit `shots` times in place on the calling core, on a stub register (gates do nothing, measurements give 0), and completes at once |
 
-The compiler warns once per qpu_arena (F2713). If running on the stub is intended (in CI, say), `#[allow(qpu_stub)]` on that qpu_arena lifts the warning (the quick fix inserts it).
+The compiler warns once per qpu_arena (F2733). If running on the stub is intended (in CI, say), `#[allow(qpu_stub)]` on that qpu_arena lifts the warning (the quick fix inserts it).
 
 ## 10. Errors and warnings
 
 | Code | Severity | When |
 | --- | --- | --- |
-| F2710 | error | a qpu_arena capacity or the N of a `QReg` outside 1 to 4096, a register larger than the table capacity, measure_reg of a register of more than 64 qubits, or a quantum gate or operation that does not exist |
-| F2711 | error | a `Qubit` / `QReg` / `QpuFence` of another qpu_arena mixed in, a single qubit and a register mixed up, an integer or another value passed instead of a ticket, `Qubit<@a>` for a table that is not a qpu_arena, `for id in @q`, `@q[h]` |
-| F2712 | error | a `Qubit` / `QReg` stored in a struct (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena included), an own, a channel or a static |
-| F2713 | warning | a program with a qpu_arena compiled with `--qpu=off` (lifted by `#[allow(qpu_stub)]`) |
-| F2714 | warning | a `Qubit` / `QReg` left its scope without being consumed by measure / reset and was reset automatically (§4) |
-| F2715 | error | a two-qubit gate on a register whose control and target are the same constant or the same variable (equal at run time: panic 0x0014) |
+| F2730 | error | a qpu_arena capacity or the N of a `QReg` outside 1 to 4096, a register larger than the table capacity, measure_reg of a register of more than 64 qubits, or a quantum gate or operation that does not exist |
+| F2731 | error | a `Qubit` / `QReg` / `QpuFence` of another qpu_arena mixed in, a single qubit and a register mixed up, an integer or another value passed instead of a ticket, `Qubit<@a>` for a table that is not a qpu_arena, `for id in @q`, `@q[h]` |
+| F2732 | error | a `Qubit` / `QReg` stored in a struct (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena included), an own, a channel or a static |
+| F2733 | warning | a program with a qpu_arena compiled with `--qpu=off` (lifted by `#[allow(qpu_stub)]`) |
+| F2734 | warning | a `Qubit` / `QReg` left its scope without being consumed by measure / reset and was reset automatically (§4) |
+| F2735 | error | a two-qubit gate on a register whose control and target are the same constant or the same variable (equal at run time: panic 0x0014) |
 | F0382 | error (reused) | a qubit or register used after measure / measure_reg, reset / reset_reg or a hand-off |
 | F0499 | error (reused) | the same qubit passed `&mut` twice to a two-qubit gate |
 | F0608 | error (reused) | a constant index of an `_at` gate outside the register |
@@ -293,37 +293,37 @@ The compiler warns once per qpu_arena (F2713). If running on the stub is intende
 - `fascon regions`: the line `arena qpu  Qubit[64]` shows what a slot holds (the device number and count), when the command queue is sent, the hooks used (`fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait`) and the move-only promise.
 - Package safety label: `qpu_arena`, `Qubit`, `QReg` and `QpuFence` are "Quantum / QPU offload".
 - Generated C: qubits and registers are represented like ordinary Ids (0 = None) and tickets as uint64_t. Gates become readable calls such as `arena_<name>_gate1(FASCON_QPU_H, q0, 0.0)` and `arena_<name>_gate2_at(FASCON_QPU_CX, r, 8u, i, j, 0.0)`, and the latch is checked before anything goes to the device (commit points).
-- The language server and `fascon fix`: the quick fixes of §12. `fascon explain` gives the mathematical explanations of F2710–F2715 (`data/rules.json`); warnings (F2713, F2714) are explained too when picked with `--line` or `--code`.
+- The language server and `fascon fix`: the quick fixes of §12. `fascon explain` gives the mathematical explanations of F2730–F2735 (`data/rules.json`); warnings (F2733, F2734) are explained too when picked with `--line` or `--code`.
 - VS Code extension: highlighting of `qpu_arena`, `Qubit`, `QReg` and `QpuFence`, and the snippets `qpu_arena`, `bell`, `qreg`, `qdispatch` and `FASCON_QPU_CIRCUIT`.
 
 ## 12. Quick fixes (`data/fixes.json`)
 
 | Code | Fix |
 | --- | --- |
-| F2710 | set the capacity to 64 (`Qubit[N]` → `Qubit[64]`); `cnot` → `cx`, `hadamard` → `h`, `phase` → `p`, `cphase` → `cp`, `free` → `reset` |
-| F2711 | for the handle of an ordinary table, `Qubit<a>` → `Id<a>` |
-| F2712 | store the measured classical bit instead of the qubit (`Qubit<..>` → `u8`) |
-| F2713 | insert `#[allow(qpu_stub)]` before the qpu_arena |
-| F2714 | insert `@q.reset(q);` (`@q.reset_reg(r);` for a register) before the scope exit (`}`, return, the end of an arm); a qubit thrown away as a statement value becomes `@q.reset(@q.alloc().unwrap())` |
-| F2715 | target the next qubit (`i, i` → `i, i + 1`) |
+| F2730 | set the capacity to 64 (`Qubit[N]` → `Qubit[64]`); `cnot` → `cx`, `hadamard` → `h`, `phase` → `p`, `cphase` → `cp`, `free` → `reset` |
+| F2731 | for the handle of an ordinary table, `Qubit<a>` → `Id<a>` |
+| F2732 | store the measured classical bit instead of the qubit (`Qubit<..>` → `u8`) |
+| F2733 | insert `#[allow(qpu_stub)]` before the qpu_arena |
+| F2734 | insert `@q.reset(q);` (`@q.reset_reg(r);` for a register) before the scope exit (`}`, return, the end of an arm); a qubit thrown away as a statement value becomes `@q.reset(@q.alloc().unwrap())` |
+| F2735 | target the next qubit (`i, i` → `i, i + 1`) |
 
 Fixes are verified by recompiling.
 
 ## 13. Tests
 
 - `tests/ok/qpu_bell_state.fsc` (+ `qpu_bell_state.qpu.c`): 256 Bell-pair correlations, a GHZ state, gate identities (HZH = X, T^4 = Z, RX(π), controlled gates and more), lending to and handing over to functions, Option places and take, the reset at the end of a scope, the 16-qubit limit, and batch circuit runs (non-blocking reclaim, reclaim_wait, more than one round of the job table). The output does not depend on the seed. The output with `--qpu=off` is `qpu_bell_state.off.expected`.
-- `tests/ok/qpu_qft_reg.fsc`: the quantum Fourier transform and its inverse on `QReg<@qpu, 4>` (all 16 values of x always come back), a GHZ state on an 8-qubit register through for-loop indices, and the automatic release of a register left unmeasured by an early return (100 rounds leak nothing; F2714 is issued).
+- `tests/ok/qpu_qft_reg.fsc`: the quantum Fourier transform and its inverse on `QReg<@qpu, 4>` (all 16 values of x always come back), a GHZ state on an 8-qubit register through for-loop indices, and the automatic release of a register left unmeasured by an early return (100 rounds leak nothing; F2734 is issued).
 - `tests/qpu/seed.fsc`: the same `FASCON_QPU_SEED` gives the same sequence (the same bits on x86-64, i686 and armv7) and another seed another one.
-- `tests/qpu/drop_warn.fsc`: the four lines of F2714 (early return, end of main, if-let arm, statement value), and no warning after measurement, reset_reg or a hand-off.
+- `tests/qpu/drop_warn.fsc`: the four lines of F2734 (early return, end of main, if-let arm, statement value), and no warning after measurement, reset_reg or a hand-off.
 - `tests/qpu/self_index.fsc`: control and target indices equal at run time give `FASCON PANIC 0x0014`.
 - `tests/qpu/plugin.fsc` + `plugin_backend.c`: with `FASCON_QPU_LIB` a shared library takes over (a 40-qubit register, 4 sends of 77 commands); a library that cannot be loaded gives panic 0x0015.
-- The qpu_arena section of `tests/run_tests.py`: the generated C and the runtime use only the six `fascon_plat_qpu_*` hooks and gates are only queued, ASan + UBSan and TSan (Bell pairs and registers), `-Werror` with gcc / clang (simulator and stub), `--qpu=off` (F2713, no simulator linked), `#[allow(qpu_stub)]`, regions and the package label.
-- `tests/err/`: `f0382_qpu_use_after_measure.fsc`, `f0382_qpu_use_after_reset.fsc`, `f0382_qpu_reg_use_after_measure.fsc`, `f0499_qpu_self_cnot.fsc`, `f0499_qpu_self_swap_reborrow.fsc`, `f0507_qpu_measure_borrowed.fsc`, `f0507_qpu_reg_measure_borrowed.fsc`, `f0596_qpu_gate_shared_ref.fsc`, `f0599_qpu_clone.fsc`, `f0608_qpu_reg_index_const.fsc`, `f2603_qpu_wait_in_critical.fsc`, `f2603_qpu_wait_in_irq.fsc`, `f2710_qpu_capacity.fsc`, `f2710_qpu_unknown_gate.fsc`, `f2710_qpu_reg_size.fsc`, `f2710_qpu_reg_measure_wide.fsc`, `f2711_qpu_*.fsc` (6 files), `f2712_qpu_*.fsc` (6 files), `f2715_qpu_reg_self_cnot.fsc`, `f2715_qpu_reg_const_same.fsc`, `f3203_qpu_wait_in_rcu.fsc`.
+- The qpu_arena section of `tests/run_tests.py`: the generated C and the runtime use only the six `fascon_plat_qpu_*` hooks and gates are only queued, ASan + UBSan and TSan (Bell pairs and registers), `-Werror` with gcc / clang (simulator and stub), `--qpu=off` (F2733, no simulator linked), `#[allow(qpu_stub)]`, regions and the package label.
+- `tests/err/`: `f0382_qpu_use_after_measure.fsc`, `f0382_qpu_use_after_reset.fsc`, `f0382_qpu_reg_use_after_measure.fsc`, `f0499_qpu_self_cnot.fsc`, `f0499_qpu_self_swap_reborrow.fsc`, `f0507_qpu_measure_borrowed.fsc`, `f0507_qpu_reg_measure_borrowed.fsc`, `f0596_qpu_gate_shared_ref.fsc`, `f0599_qpu_clone.fsc`, `f0608_qpu_reg_index_const.fsc`, `f2603_qpu_wait_in_critical.fsc`, `f2603_qpu_wait_in_irq.fsc`, `f2730_qpu_capacity.fsc`, `f2730_qpu_unknown_gate.fsc`, `f2730_qpu_reg_size.fsc`, `f2730_qpu_reg_measure_wide.fsc`, `f2731_qpu_*.fsc` (6 files), `f2732_qpu_*.fsc` (6 files), `f2735_qpu_reg_self_cnot.fsc`, `f2735_qpu_reg_const_same.fsc`, `f3203_qpu_wait_in_rcu.fsc`.
 - The strict form round trip is checked like for the other files of `tests/ok`. On Windows (under Wine), the register program and `FASCON_QPU_LIB` (a DLL loaded with LoadLibrary) gave the same output.
 
 ## 14. Scope of the guarantees and limits
 
 - Only the PC state-vector simulator, the stub and the sample engine (`plugin_backend.c`) were exercised; nothing ran on a real QPU or a vendor SDK. The QPU layer of a board is added by the user through the hooks of §7.
 - The built-in simulator is an ideal computation without noise, with up to 16 qubits at a time. The table capacity (up to 4096) is the number of logical qubits, and a device need not have that many (alloc gives None when it runs short).
-- The move and borrow checks of qubits follow local bindings, as for the other move-only types; that is why storing them is forbidden (F2712). Multicore and interrupt safety follow the same rules as the other tables shared by all cores (F2601, F2603).
-- F2714 reports qubits that may be held when leaving on some path; no qubit leaks even without the warning (the destructor always gives them back).
+- The move and borrow checks of qubits follow local bindings, as for the other move-only types; that is why storing them is forbidden (F2732). Multicore and interrupt safety follow the same rules as the other tables shared by all cores (F2601, F2603).
+- F2734 reports qubits that may be held when leaving on some path; no qubit leaks even without the warning (the destructor always gives them back).

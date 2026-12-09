@@ -5331,12 +5331,12 @@
    "en": "a table of qubits; qubit and register handles are move-only (the no-cloning theorem enforced at compile time), gates are sent in batches from a command queue, and batch circuit runs are checked with tickets"
   },
   "detail": {
-   "ja": "`qpu_arena @q: Qubit[N];`（N は 1〜4096。`qpu_arena @q:;` は上限の 4096 本）。`@q.alloc()` が |0> の量子ビット `Option<Qubit<@q>>` を、`@q.alloc_reg(N)` が連続した N 本のレジスタ `Option<QReg<@q, N>>` を返す（装置に空きが無ければ None）。ゲートは量子ビットを `&mut` で借りる: 1 量子ビットの h x y z s sdg t tdg、角度（f64）を取る rx ry rz p、2 量子ビットの cx cy cz swap（`&mut 制御, &mut 標的`）と角度を取る cp crz。レジスタには各ゲートに `_at` を付け、添字で指す（`@q.h_at(&mut r, i)`・`@q.cx_at(&mut r, 制御, 標的)`。範囲外はパニック 0x000C）。同じ量子ビットを 2 回借りる `@q.cx(&mut a, &mut a)` は F0499、レジスタで制御と標的が同じ定数・同じ変数なら F2715（実行時に同じならパニック 0x0014）。`@q.measure(q)` は量子ビットを値で受け取って消し、古典ビット u8（0 / 1）を返す。`@q.measure_reg(r)` はレジスタを消して、量子ビット i の結果をビット i に並べた u64 を返す（64 本まで）。`@q.reset(q)`・`@q.reset_reg(r)` は測らずに |0> へ戻して手放す。消えた量子ビットを使うと F0382、`.clone()` は無い（複製不可能定理）。測定もリセットもされずに有効範囲を出た量子ビット・レジスタは |0> へリセットして返し、警告 F2714 を出す。ゲートはすぐには装置へ出ず、実行層のコマンドの列に積まれ、measure・measure_reg・reclaim_wait・列が満杯のときにまとめて送られる。`@q.dispatch(回路, ショット数)` は FASCON_QPU_CIRCUIT(番号) の回路の実行を出して引換券 `QpuFence<@q>`（[番号 32 | 添字 32]）を返し、`@q.reclaim(f)` は終わっていれば true（待たない）、`@q.reclaim_wait(f)` は終わるまで待つ（Sleep 効果: critical・irq では F2603、rcu_read では F3203）。生成 C は fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait だけを呼ぶ。PC では状態ベクトルのシミュレータ（最大 16 量子ビット、最初の alloc で 1 MiB を確保。FASCON_QPU_SEED で乱数を固定）が動き、環境変数 FASCON_QPU_LIB に共有ライブラリを指すと、計算をそちらへ任せる。",
-   "en": "`qpu_arena @q: Qubit[N];` (N is 1 to 4096; `qpu_arena @q:;` holds the maximum, 4096). `@q.alloc()` returns a qubit in |0> as `Option<Qubit<@q>>`, and `@q.alloc_reg(N)` a register of N contiguous qubits as `Option<QReg<@q, N>>` (None when the device has no room). Gates borrow qubits with `&mut`: one-qubit h x y z s sdg t tdg, rx ry rz p with an angle (f64), two-qubit cx cy cz swap (`&mut control, &mut target`) and cp crz with an angle. On a register, each gate gets `_at` and picks qubits by index (`@q.h_at(&mut r, i)`, `@q.cx_at(&mut r, control, target)`; out of range is panic 0x000C). Borrowing one qubit twice, `@q.cx(&mut a, &mut a)`, is F0499; on a register, control and target given as the same constant or the same variable are F2715 (equal at run time: panic 0x0014). `@q.measure(q)` takes the qubit by value, consumes it and returns a classical bit u8 (0 / 1); `@q.measure_reg(r)` consumes the register and returns a u64 with the result of qubit i in bit i (at most 64 qubits). `@q.reset(q)` and `@q.reset_reg(r)` return the qubits to |0> without reading them and give them up. Using a consumed qubit is F0382, and there is no `.clone()` (the no-cloning theorem). Qubits and registers that leave their scope without measure or reset are reset to |0> and returned, with warning F2714. Gates do not reach the device at once: they go into the command queue of the runtime and are sent together at measure, measure_reg and reclaim_wait, and when the queue is full. `@q.dispatch(circuit, shots)` queues a run of the circuit registered with FASCON_QPU_CIRCUIT(id) and returns a ticket `QpuFence<@q>` ([number 32 | index 32]); `@q.reclaim(f)` is true once it is done (no waiting) and `@q.reclaim_wait(f)` waits for it (the Sleep effect: F2603 in critical and irq, F3203 in rcu_read). The generated C calls only fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait. On the PC a state-vector simulator runs (up to 16 qubits, 1 MiB allocated at the first alloc; FASCON_QPU_SEED fixes the randomness), and with the environment variable FASCON_QPU_LIB naming a shared library the work goes to that library."
+   "ja": "`qpu_arena @q: Qubit[N];`（N は 1〜4096。`qpu_arena @q:;` は上限の 4096 本）。`@q.alloc()` が |0> の量子ビット `Option<Qubit<@q>>` を、`@q.alloc_reg(N)` が連続した N 本のレジスタ `Option<QReg<@q, N>>` を返す（装置に空きが無ければ None）。ゲートは量子ビットを `&mut` で借りる: 1 量子ビットの h x y z s sdg t tdg、角度（f64）を取る rx ry rz p、2 量子ビットの cx cy cz swap（`&mut 制御, &mut 標的`）と角度を取る cp crz。レジスタには各ゲートに `_at` を付け、添字で指す（`@q.h_at(&mut r, i)`・`@q.cx_at(&mut r, 制御, 標的)`。範囲外はパニック 0x000C）。同じ量子ビットを 2 回借りる `@q.cx(&mut a, &mut a)` は F0499、レジスタで制御と標的が同じ定数・同じ変数なら F2735（実行時に同じならパニック 0x0014）。`@q.measure(q)` は量子ビットを値で受け取って消し、古典ビット u8（0 / 1）を返す。`@q.measure_reg(r)` はレジスタを消して、量子ビット i の結果をビット i に並べた u64 を返す（64 本まで）。`@q.reset(q)`・`@q.reset_reg(r)` は測らずに |0> へ戻して手放す。消えた量子ビットを使うと F0382、`.clone()` は無い（複製不可能定理）。測定もリセットもされずに有効範囲を出た量子ビット・レジスタは |0> へリセットして返し、警告 F2734 を出す。ゲートはすぐには装置へ出ず、実行層のコマンドの列に積まれ、measure・measure_reg・reclaim_wait・列が満杯のときにまとめて送られる。`@q.dispatch(回路, ショット数)` は FASCON_QPU_CIRCUIT(番号) の回路の実行を出して引換券 `QpuFence<@q>`（[番号 32 | 添字 32]）を返し、`@q.reclaim(f)` は終わっていれば true（待たない）、`@q.reclaim_wait(f)` は終わるまで待つ（Sleep 効果: critical・irq では F2603、rcu_read では F3203）。生成 C は fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait だけを呼ぶ。PC では状態ベクトルのシミュレータ（最大 16 量子ビット、最初の alloc で 1 MiB を確保。FASCON_QPU_SEED で乱数を固定）が動き、環境変数 FASCON_QPU_LIB に共有ライブラリを指すと、計算をそちらへ任せる。",
+   "en": "`qpu_arena @q: Qubit[N];` (N is 1 to 4096; `qpu_arena @q:;` holds the maximum, 4096). `@q.alloc()` returns a qubit in |0> as `Option<Qubit<@q>>`, and `@q.alloc_reg(N)` a register of N contiguous qubits as `Option<QReg<@q, N>>` (None when the device has no room). Gates borrow qubits with `&mut`: one-qubit h x y z s sdg t tdg, rx ry rz p with an angle (f64), two-qubit cx cy cz swap (`&mut control, &mut target`) and cp crz with an angle. On a register, each gate gets `_at` and picks qubits by index (`@q.h_at(&mut r, i)`, `@q.cx_at(&mut r, control, target)`; out of range is panic 0x000C). Borrowing one qubit twice, `@q.cx(&mut a, &mut a)`, is F0499; on a register, control and target given as the same constant or the same variable are F2735 (equal at run time: panic 0x0014). `@q.measure(q)` takes the qubit by value, consumes it and returns a classical bit u8 (0 / 1); `@q.measure_reg(r)` consumes the register and returns a u64 with the result of qubit i in bit i (at most 64 qubits). `@q.reset(q)` and `@q.reset_reg(r)` return the qubits to |0> without reading them and give them up. Using a consumed qubit is F0382, and there is no `.clone()` (the no-cloning theorem). Qubits and registers that leave their scope without measure or reset are reset to |0> and returned, with warning F2734. Gates do not reach the device at once: they go into the command queue of the runtime and are sent together at measure, measure_reg and reclaim_wait, and when the queue is full. `@q.dispatch(circuit, shots)` queues a run of the circuit registered with FASCON_QPU_CIRCUIT(id) and returns a ticket `QpuFence<@q>` ([number 32 | index 32]); `@q.reclaim(f)` is true once it is done (no waiting) and `@q.reclaim_wait(f)` waits for it (the Sleep effect: F2603 in critical and irq, F3203 in rcu_read). The generated C calls only fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait. On the PC a state-vector simulator runs (up to 16 qubits, 1 MiB allocated at the first alloc; FASCON_QPU_SEED fixes the randomness), and with the environment variable FASCON_QPU_LIB naming a shared library the work goes to that library."
   },
   "constraints": {
-   "ja": "Qubit・QReg は保存できない（構造体・アリーナの要素・own・チャネル・static は F2712）。qpu_arena は for で回せず、`@q[h]` で読めない（F2711）。QReg の N は 1〜4096 で表の容量以下（F2710）。--qpu=off ではスタブで動く（F2713）。",
-   "en": "A Qubit or QReg cannot be stored (structs, arena elements, own, channels and statics are F2712). A qpu_arena cannot be iterated with for or read as `@q[h]` (F2711). The N of a QReg is 1 to 4096 and at most the table capacity (F2710). With --qpu=off it runs on a stub (F2713)."
+   "ja": "Qubit・QReg は保存できない（構造体・アリーナの要素・own・チャネル・static は F2732）。qpu_arena は for で回せず、`@q[h]` で読めない（F2731）。QReg の N は 1〜4096 で表の容量以下（F2730）。--qpu=off ではスタブで動く（F2733）。",
+   "en": "A Qubit or QReg cannot be stored (structs, arena elements, own, channels and statics are F2732). A qpu_arena cannot be iterated with for or read as `@q[h]` (F2731). The N of a QReg is 1 to 4096 and at most the table capacity (F2730). With --qpu=off it runs on a stub (F2733)."
   },
   "aliases": [
    "qpu_arena",
@@ -5364,7 +5364,7 @@
   ]
  },
  {
-  "name": "F2710",
+  "name": "F2730",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
@@ -5392,7 +5392,7 @@
   ]
  },
  {
-  "name": "F2711",
+  "name": "F2731",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
@@ -5420,7 +5420,7 @@
   ]
  },
  {
-  "name": "F2712",
+  "name": "F2732",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
@@ -5447,7 +5447,7 @@
   ]
  },
  {
-  "name": "F2713",
+  "name": "F2733",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
@@ -5474,7 +5474,7 @@
   ]
  },
  {
-  "name": "F2714",
+  "name": "F2734",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
@@ -5503,7 +5503,7 @@
   ]
  },
  {
-  "name": "F2715",
+  "name": "F2735",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"

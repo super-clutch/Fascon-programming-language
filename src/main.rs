@@ -241,8 +241,8 @@ fn parse_opts(args: &[String]) -> Opts {
                 let v = val();
                 universal::GPU_OFF.store(matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no" | "stub"), std::sync::atomic::Ordering::Relaxed);
             }
-            // `--qpu=off`: qpu_arena をスタブで動かす（シミュレータも QPU も使わず fascon_plat_qpu_* を呼ばない。F2713 の警告）
-            // `--qpu=off`: run qpu_arena on a stub (neither the simulator nor a QPU; no fascon_plat_qpu_* call; the F2713 warning)
+            // `--qpu=off`: qpu_arena をスタブで動かす（シミュレータも QPU も使わず fascon_plat_qpu_* を呼ばない。F2733 の警告）
+            // `--qpu=off`: run qpu_arena on a stub (neither the simulator nor a QPU; no fascon_plat_qpu_* call; the F2733 warning)
             "--qpu=off" => universal::QPU_OFF.store(true, std::sync::atomic::Ordering::Relaxed),
             "--qpu=on" => universal::QPU_OFF.store(false, std::sync::atomic::Ordering::Relaxed),
             "--qpu" => {
@@ -391,7 +391,7 @@ fn help(lang: Lang) {
   --gpu=off                gpu_arena の dispatch を CPU のスタブで同期に実行する（fascon_plat_gpu_* を呼ばない。F2707 の警告。
                            FASCON_GPU=off でも同じ）
   --qpu=off                qpu_arena をスタブで動かす（状態ベクトルのシミュレータも QPU も使わず fascon_plat_qpu_* を呼ばない。
-                           ゲートは何もせず、測定はいつも 0。F2713 の警告。FASCON_QPU=off でも同じ）。fascon run の実行時:
+                           ゲートは何もせず、測定はいつも 0。F2733 の警告。FASCON_QPU=off でも同じ）。fascon run の実行時:
                            FASCON_QPU_SEED = 測定の乱数の種、FASCON_QPU_LIB = 計算を任せる共有ライブラリ（.so / .dylib / .dll）
   --cpu <native|baseline>  fascon run: この PC の CPU 向けに C をコンパイルする（-march=native / -mcpu=native、既定: native）
   --target <x86_64|aarch64|portable>
@@ -462,7 +462,7 @@ Common options:
   --gpu=off                run gpu_arena dispatches synchronously on the CPU stub (no fascon_plat_gpu_* call; the F2707
                            warning; FASCON_GPU=off does the same)
   --qpu=off                run qpu_arena on a stub (neither the state-vector simulator nor a QPU, no fascon_plat_qpu_* call;
-                           gates do nothing and measurements always give 0; the F2713 warning; FASCON_QPU=off does the same).
+                           gates do nothing and measurements always give 0; the F2733 warning; FASCON_QPU=off does the same).
                            At run time of fascon run: FASCON_QPU_SEED = the seed of measurements, FASCON_QPU_LIB = a shared
                            library (.so / .dylib / .dll) that takes over the work
   --cpu <native|baseline>  fascon run: compile the C for this PC's CPU (-march=native / -mcpu=native, default: native)

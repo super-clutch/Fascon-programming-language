@@ -55,8 +55,8 @@ struct State {
     live: bool,
     vars: HashMap<BindId, VS>,
     proven: HashSet<(usize, BindId)>,
-    /// まだ量子ビットを持っているかもしれない `Qubit` / `QReg` のローカル（どれかの道で持っていれば入る。F2714）
-    /// `Qubit` / `QReg` locals that may still hold qubits (in when they do on some path; F2714)
+    /// まだ量子ビットを持っているかもしれない `Qubit` / `QReg` のローカル（どれかの道で持っていれば入る。F2734）
+    /// `Qubit` / `QReg` locals that may still hold qubits (in when they do on some path; F2734)
     held: HashSet<BindId>,
 }
 
@@ -177,10 +177,10 @@ pub struct Flow<'s, 'p> {
     lent: HashMap<BindId, Span>,
     /// copy_from_user で消費した `user T` の束縛（以後の使用は F3101） / `user T` bindings consumed by copy_from_user (later use is F3101)
     user_consumed: HashMap<BindId, Span>,
-    /// 開いている有効範囲ごとの `Qubit` / `QReg` のローカル（束縛と宣言の位置。F2714） / the `Qubit` / `QReg` locals of each
-    /// open scope (binding and declaration span; F2714)
+    /// 開いている有効範囲ごとの `Qubit` / `QReg` のローカル（束縛と宣言の位置。F2734） / the `Qubit` / `QReg` locals of each
+    /// open scope (binding and declaration span; F2734)
     qscopes: Vec<Vec<(BindId, Span)>>,
-    /// 到達しないコードを見ている深さ（そこでは F2714 を出さない） / the depth of visits to unreachable code (no F2714 there)
+    /// 到達しないコードを見ている深さ（そこでは F2734 を出さない） / the depth of visits to unreachable code (no F2734 there)
     dead_depth: u32,
 }
 
@@ -534,7 +534,7 @@ impl<'s, 'p> Flow<'s, 'p> {
                     if self.st.live && self.dead_depth == 0 && matches!(self.ty(e), Ty::Qubit(_) | Ty::QReg(..)) {
                         let d = self.s.t.display(self.ty(e));
                         self.err(
-                            Diag::warning("F2714", e.span, format!("この文の値 `{}` は measure も reset もされずに捨てられます（ここで自動的に |0> へリセットされ、スロットが返されます）", d), format!("the value `{}` of this statement is thrown away without measure or reset (it is reset to |0> here automatically and its slot returned)", d))
+                            Diag::warning("F2734", e.span, format!("この文の値 `{}` は measure も reset もされずに捨てられます（ここで自動的に |0> へリセットされ、スロットが返されます）", d), format!("the value `{}` of this statement is thrown away without measure or reset (it is reset to |0> here automatically and its slot returned)", d))
                                 .hint("量子ビットは `let q = ..` で受けてゲートを掛け、measure で測るか reset で手放します", "bind the qubit with `let q = ..`, apply gates, and measure it or give it up with reset"),
                         );
                     }
@@ -566,8 +566,8 @@ impl<'s, 'p> Flow<'s, 'p> {
         }
     }
 
-    /// 有効範囲 from から上を出るところ: まだ量子ビットを持っているかもしれないローカルを F2714（警告）で知らせる
-    /// leaving the scopes from `from` up: report the locals that may still hold qubits with F2714 (a warning)
+    /// 有効範囲 from から上を出るところ: まだ量子ビットを持っているかもしれないローカルを F2734（警告）で知らせる
+    /// leaving the scopes from `from` up: report the locals that may still hold qubits with F2734 (a warning)
     fn q_exit(&mut self, from: usize, at: Span) {
         if !self.st.live || self.dead_depth > 0 {
             return;
@@ -594,7 +594,7 @@ impl<'s, 'p> Flow<'s, 'p> {
             let (how_ja, how_en) = (how.clone(), how);
             self.err(
                 Diag::warning(
-                    "F2714",
+                    "F2734",
                     dsp,
                     format!("{} `{}` は measure も reset もされないまま有効範囲を出ます（そこで自動的に |0> へリセットされ、スロットが返されます）", what_ja, name),
                     format!("the {} `{}` leaves its scope without measure or reset (it is reset to |0> there automatically and its slot returned)", what_en, name),
@@ -1141,8 +1141,8 @@ impl<'s, 'p> Flow<'s, 'p> {
             }
             ExprKind::Assign { op, lhs, rhs } => {
                 self.expr(rhs, Use::Move);
-                // 量子ビットを持っているローカルへの代入: 前の量子ビットはここでリセットされる（F2714） / assigning to a local that
-                // holds qubits: the previous ones are reset here (F2714)
+                // 量子ビットを持っているローカルへの代入: 前の量子ビットはここでリセットされる（F2734） / assigning to a local that
+                // holds qubits: the previous ones are reset here (F2734)
                 let qlocal = match (&lhs.kind, self.s.res.get(&lhs.id)) {
                     (ExprKind::Path(_), Some(Res::Local(b))) if matches!(self.local(*b).map(|l| &l.ty), Some(Ty::Qubit(_) | Ty::QReg(..))) => Some(*b),
                     _ => None,
@@ -1151,7 +1151,7 @@ impl<'s, 'p> Flow<'s, 'p> {
                     if self.st.live && self.dead_depth == 0 && self.st.held.contains(&b) {
                         let name = self.local(b).map(|l| l.name.clone()).unwrap_or_default();
                         self.err(
-                            Diag::warning("F2714", lhs.span, format!("`{}` がまだ持っている量子ビットは、この代入で measure も reset もされずに置き換わります（自動的に |0> へリセットされます）", name), format!("the qubits `{}` still holds are replaced by this assignment without measure or reset (they are reset to |0> automatically)", name))
+                            Diag::warning("F2734", lhs.span, format!("`{}` がまだ持っている量子ビットは、この代入で measure も reset もされずに置き換わります（自動的に |0> へリセットされます）", name), format!("the qubits `{}` still holds are replaced by this assignment without measure or reset (they are reset to |0> automatically)", name))
                                 .hint("代入の前に measure で測るか、reset で手放してください", "measure them or give them up with reset before the assignment"),
                         );
                     }

@@ -1,4 +1,4 @@
-// expect: F2710
+// expect: F2730
 // measure_reg は結果を u64 で返すので 64 本まで: 100 本のレジスタは measure_reg で測れない
 // measure_reg returns a u64, so at most 64 qubits: a register of 100 qubits cannot be read with measure_reg
 qpu_arena @qpu: Qubit[128];

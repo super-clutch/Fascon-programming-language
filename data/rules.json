@@ -396,7 +396,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "math": {
    "ja": "qpu_arena q の容量 N は 1 ≤ N ≤ 4096。操作の名前 m は O = {alloc, measure, reset, dispatch, reclaim, reclaim_wait, len, capacity} とゲートの集合 G = {h, x, y, z, s, sdg, t, tdg, rx, ry, rz, p, cx, cy, cz, swap, cp, crz} の和に属さなければならない。G のどのゲートも U(2)（1 量子ビット）か U(4)（2 量子ビット）のユニタリで、θ を取るものは U(θ) の 1 径数族（RZ(θ) = diag(e^(-iθ/2), e^(iθ/2)) など）。",
    "en": "The capacity N of a qpu_arena q satisfies 1 ≤ N ≤ 4096. An operation name m must belong to O = {alloc, measure, reset, dispatch, reclaim, reclaim_wait, len, capacity} or to the gate set G = {h, x, y, z, s, sdg, t, tdg, rx, ry, rz, p, cx, cy, cz, swap, cp, crz}. Every gate of G is a unitary in U(2) (one qubit) or U(4) (two qubits); those taking θ are one-parameter families U(θ) (RZ(θ) = diag(e^(-iθ/2), e^(iθ/2)), ...)."
@@ -407,7 +407,7 @@
   }
  },
  {
-  "code": "F2711",
+  "code": "F2731",
   "math": {
    "ja": "量子ビットと引換券は表ごとの型: q : Qubit⟨Q⟩、f : QpuFence⟨Q⟩ は Q の操作にだけ渡せる（Q ≠ Q′ なら Qubit⟨Q⟩ ≢ Qubit⟨Q′⟩）。2 量子ビットのゲート U ∈ U(4) は同じレジスタ H_Q^(⊗n) の中でだけ働く。スロットを読む操作（for・@q[h]）は状態の観測になるので、型として無い（観測は measure だけ）。",
    "en": "Qubits and tickets are typed per table: q : Qubit⟨Q⟩ and f : QpuFence⟨Q⟩ may only be passed to operations of Q (Qubit⟨Q⟩ ≢ Qubit⟨Q′⟩ for Q ≠ Q′). A two-qubit gate U ∈ U(4) acts within one register H_Q^(⊗n). Operations reading slots (for, @q[h]) would amount to observing the state, so they do not exist in the type (measure is the only observation)."
@@ -418,7 +418,7 @@
   }
  },
  {
-  "code": "F2712",
+  "code": "F2732",
   "math": {
    "ja": "複製不可能定理: すべての |ψ⟩ について U(|ψ⟩ ⊗ |0⟩) = |ψ⟩ ⊗ |ψ⟩ となるユニタリ U は無い。そこで Qubit は線形（アフィン）な資源で、各値はちょうど 1 つの持ち主から高々 1 回消費される: Γ, q : Qubit ⊢ e のとき q は e の中で高々 1 回移動する。移動検査が追えるのはローカルの束縛だけなので、Qubit を含む型 τ は Store(τ)（構造体・アリーナ・own・チャネル・static）に現れてはならない。",
    "en": "No-cloning theorem: there is no unitary U with U(|ψ⟩ ⊗ |0⟩) = |ψ⟩ ⊗ |ψ⟩ for every |ψ⟩. Qubit is therefore a linear (affine) resource: every value is consumed at most once by exactly one owner; for Γ, q : Qubit ⊢ e, q is moved at most once in e. The move checker follows local bindings only, so a type τ containing Qubit must not occur in Store(τ) (structs, arenas, own, channels, statics)."
@@ -429,7 +429,7 @@
   }
  },
  {
-  "code": "F2713",
+  "code": "F2733",
   "math": {
    "ja": "--qpu=off のスタブの意味: alloc ↦ スロットの番号、どのゲート U ↦ 恒等写像 I、measure ↦ 0、dispatch(c, n) ↦ 回路 c をスタブの上で n 回（その場で）、f := 完了済み。一般に ⟦P⟧_stub ≠ ⟦P⟧_quantum（測定の分布が変わる）ので警告にする。",
    "en": "The meaning of the --qpu=off stub: alloc ↦ the slot number, every gate U ↦ the identity I, measure ↦ 0, dispatch(c, n) ↦ circuit c run n times on the stub (in place), f := complete. In general ⟦P⟧_stub ≠ ⟦P⟧_quantum (the measurement distribution changes), hence the warning."
@@ -440,7 +440,7 @@
   }
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "title": {
    "ja": "measure も reset もされずに有効範囲を出た量子ビット（警告）",
    "en": "a qubit leaving its scope without measure or reset (warning)"
@@ -451,7 +451,7 @@
   }
  },
  {
-  "code": "F2715",
+  "code": "F2735",
   "title": {
    "ja": "レジスタのゲートで制御と標的が同じ量子ビット",
    "en": "a register gate whose control and target are one qubit"

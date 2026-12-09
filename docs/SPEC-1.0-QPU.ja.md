@@ -7,11 +7,11 @@
 | 量子ビットの表と型 | `qpu_arena @q: Qubit[N];`、`Qubit<@q>`、`QReg<@q, N>`、`QpuFence<@q>` | §1 |
 | 1 本の量子ビットのゲートと測定（複製不可能定理の強制） | `@q.h(&mut a)`、`@q.cx(&mut a, &mut b)`、`@q.measure(a)`、`@q.reset(a)` | §2 |
 | 量子レジスタ（添字のゲートと for ループ） | `@q.alloc_reg(N)`、`@q.h_at(&mut r, i)`、`@q.cx_at(&mut r, i, j)`、`@q.measure_reg(r)`、`@q.reset_reg(r)` | §3 |
-| 有効範囲の出口の自動のリセットと警告 | F2714 | §4 |
+| 有効範囲の出口の自動のリセットと警告 | F2734 | §4 |
 | 回路のバッチ実行（QPU への非同期のオフロード） | `@q.dispatch(回路, ショット数)`、`@q.reclaim(f)`、`@q.reclaim_wait(f)` | §5 |
 | コマンドの列（自動のバッチ化）とプラットフォームの API | `f20_qpu_cmd_t`、`fascon_plat_qpu_*` の 6 つ | §6・§7 |
 | PC の状態ベクトルのシミュレータと外部の計算エンジン | `bsp/host`、`FASCON_QPU_SEED`、`FASCON_QPU_LIB` | §8 |
-| スタブ | `--qpu=off`（F2713）、`#[allow(qpu_stub)]` | §9 |
+| スタブ | `--qpu=off`（F2733）、`#[allow(qpu_stub)]` | §9 |
 
 ## 0. 不変条件（品質ゲート）
 
@@ -21,7 +21,7 @@
 | ライフタイム・ジェネリクス・生ポインタ・`unsafe`・0.1 専用の構文を足さない。新しいキーワードは文脈依存 | `qpu_arena` は項目の先頭で `qpu_arena 名前:` の形のときだけ。`Qubit`・`QReg`・`QpuFence` は同じ名前の構造体があればそちらが勝つ。`Qubit<@q>` の `<@q>` は `Id<@a>` と同じアリーナの引数、`QReg<@q, 8>` の `8` は配列の長さ（`[T; 8]`）と同じコンパイル時の整数で、どちらも型引数ではない。属性はふつうの `#[..]`（`#[allow(qpu_stub)]`） |
 | 外部クレートゼロ | `Cargo.toml` の依存は無いまま。大きなシミュレータとの連携は、実行時に共有ライブラリを読み込む `FASCON_QPU_LIB`（§8）で行う |
 | 生成 C はプラットフォームのフックだけを呼ぶ | 生成 C に量子 SDK・スレッドの API・インラインアセンブリを書かない。装置への道は runtime の `f20_qpu_*` から `fascon_plat_qpu_*` の 6 つだけ（§7）。`tests/run_tests.py` が生成 C と runtime の QPU の節を検査する |
-| 新しい番号は辞書・規則・修正に | F2710〜F2715 を `data/dictionary.json`（日英）・`data/rules.json`・`data/fixes.json` に。流用する F0382・F0499 の説明にも量子ビットとレジスタの場合を足した。`python3 tools/sync_dictionary.py && python3 tools/check_dictionary.py` |
+| 新しい番号は辞書・規則・修正に | F2730〜F2735 を `data/dictionary.json`（日英）・`data/rules.json`・`data/fixes.json` に。流用する F0382・F0499 の説明にも量子ビットとレジスタの場合を足した。`python3 tools/sync_dictionary.py && python3 tools/check_dictionary.py` |
 | パッケージの安全性ラベル | `src/pkg.rs` の `scan_text` が `qpu_arena`・`Qubit`・`QReg`・`QpuFence` を "Quantum / QPU offload" に分類する |
 | 厳格形の往復 | `--emit-strict-fascon` は `qpu_arena 名前: Qubit[N];`・`#[allow(qpu_stub)]`・`Qubit<..>`・`QReg<.., N>`・`QpuFence<..>`・ゲートの `&mut` を残し、厳格形をコンパイルし直すと同じ C になる |
 | オプトアウト | `--qpu=off`（FASCON_QPU=off）: シミュレータも外部のライブラリも使わないスタブ（§9） |
@@ -32,12 +32,12 @@
 
 ```fascon
 qpu_arena @qpu:;             // 容量を省くと上限の 4096 本を管理する
-qpu_arena @lab: Qubit[64];   // 論理量子ビット 64 本の表（容量は 1〜4096: F2710）
+qpu_arena @lab: Qubit[64];   // 論理量子ビット 64 本の表（容量は 1〜4096: F2730）
 qpu_arena @aux: [8];         // 要素の名前は省ける
 ```
 
 - 容量は**論理量子ビットの数**です。1 本の量子ビットは 1 本、レジスタ `QReg<@q, N>` は N 本と数え、合わせて容量を超える確保は None になります。装置（PC のシミュレータは 16 本）がそれだけ持つとは限らず、装置に空きが無いときも None です。
-- スロットの値は、プラットフォーム層が割り当てた**装置の量子ビットの番号と本数**（u64 の `[本数 32 | 番号 32]`）です。CPU からスロットを読み書きする道は無く（`@q[h]` と `for id in @q` は F2711）、量子ビットの状態が古典の値になるのは測定だけです。
+- スロットの値は、プラットフォーム層が割り当てた**装置の量子ビットの番号と本数**（u64 の `[本数 32 | 番号 32]`）です。CPU からスロットを読み書きする道は無く（`@q[h]` と `for id in @q` は F2731）、量子ビットの状態が古典の値になるのは測定だけです。
 - 表はふつうのアリーナと同じ世代つきの表（`.bss.fascon_arena`）で、全コアで 1 つの実体です（マルチコアの gpu_arena・dma_arena と同じ。2 つのルートから触るには `critical` が要る: F2601）。列（完全列化・写しの列）にはしません。
 - EL0 のユーザープログラムには書けません（F2803）。
 
@@ -49,16 +49,16 @@ let q1: Qubit<@qpu> = @qpu.alloc().unwrap();
 let reg: QReg<@qpu, 8> = @qpu.alloc_reg(8).unwrap();  // 連続した 8 本のレジスタ（|00000000>）
 ```
 
-- `@q.alloc()` は `Option<Qubit<@q>>`、`@q.alloc_reg(N)` は `Option<QReg<@q, N>>` を返します。N はコンパイル時の整数（リテラルか整数の static）で、1〜4096、かつ表の容量以下です（F2710。容量を超えるレジスタは決して確保できないので、コンパイル時に止める）。
+- `@q.alloc()` は `Option<Qubit<@q>>`、`@q.alloc_reg(N)` は `Option<QReg<@q, N>>` を返します。N はコンパイル時の整数（リテラルか整数の static）で、1〜4096、かつ表の容量以下です（F2730。容量を超えるレジスタは決して確保できないので、コンパイル時に止める）。
 - どちらも**アフィン型**（移動専用で、有効範囲の出口で自動的に解放される）です。**コピーできず、`.clone()` もありません**（F0599: 複製不可能定理）。値渡し・`let b = a;`・測定・リセットで移動し、移動した後の使用は F0382 です。
-- **保存できません**（F2712）: 置けるのはローカル・引数・戻り値と、その Option・配列だけです。構造体のフィールド（`#[wire]`・`#[stable_abi]` を含む）・アリーナの要素（shared arena・gc_arena を含む）・own・チャネル・static に置くと、ワイヤ・ABI・共有の表・GC を通して同じ量子ビットに 2 か所から届いてしまうからです。`extern "C"` の境界も渡れません（F3601）。
+- **保存できません**（F2732）: 置けるのはローカル・引数・戻り値と、その Option・配列だけです。構造体のフィールド（`#[wire]`・`#[stable_abi]` を含む）・アリーナの要素（shared arena・gc_arena を含む）・own・チャネル・static に置くと、ワイヤ・ABI・共有の表・GC を通して同じ量子ビットに 2 か所から届いてしまうからです。`extern "C"` の境界も渡れません（F3601）。
 - ゲートは量子ビット（レジスタ）を `&mut` で借ります。ゲートが書き換えるのは装置の状態で、ハンドルの値は変わらないので、`let q`（mut なし）のままでかまいません（`bind_mmio` のハンドルと同じ）。`&mut` は排他の印です。
-- 測定もリセットもされずに有効範囲を出た量子ビット・レジスタは、|0> へリセットして返します（§4。警告 F2714）。
+- 測定もリセットもされずに有効範囲を出た量子ビット・レジスタは、|0> へリセットして返します（§4。警告 F2734）。
 - `q.index()` はスロットの添字（u32）を返します（状態は読みません）。
 
 ### 1.3 `QpuFence<@q>`: 回路の実行の引換券
 
-コピーできる 64 ビットの値 `[番号 32 | 添字 32]`（dispatch の通し番号と、仕事の表の位置）です。dispatch だけが作り、整数から作る道はありません（F2711）。
+コピーできる 64 ビットの値 `[番号 32 | 添字 32]`（dispatch の通し番号と、仕事の表の位置）です。dispatch だけが作り、整数から作る道はありません（F2731）。
 
 ## 2. 1 本の量子ビットのゲートと測定
 
@@ -87,7 +87,7 @@ let m1: u8 = @qpu.measure(q1);
 | `alloc` | なし | `Option<Qubit<@q>>`（\|0>） |
 | `len` / `capacity` | なし | 持っている量子ビットの数（レジスタは N 本と数える） / 容量（usize） |
 
-ほかの名前（`cnot`・`hadamard`・`free` など）は F2710 です（自動修正が `cx`・`h`・`reset` を出します）。
+ほかの名前（`cnot`・`hadamard`・`free` など）は F2730 です（自動修正が `cx`・`h`・`reset` を出します）。
 
 ### 2.1 複製不可能定理をどこで止めるか
 
@@ -95,12 +95,12 @@ let m1: u8 = @qpu.measure(q1);
 | --- | --- | --- |
 | `@q.measure(a); @q.x(&mut a);` | F0382 | 測定（とリセット・受け渡し）で量子ビットは移動して消える |
 | `@q.cx(&mut a, &mut a)`、`&mut` の引数 `r` で `@q.swap(r, r)` | F0499 | 同じ量子ビットを 1 つの呼び出しで 2 回 `&mut` で借りた（自分自身との制御ゲート = 複製） |
-| `@q.cx_at(&mut r, i, i)`、`@q.cz_at(&mut r, 2, 2)` | F2715 | レジスタの中で制御と標的が同じ量子ビット（§3）。実行時に同じになればパニック 0x0014 |
+| `@q.cx_at(&mut r, i, i)`、`@q.cz_at(&mut r, 2, 2)` | F2735 | レジスタの中で制御と標的が同じ量子ビット（§3）。実行時に同じになればパニック 0x0014 |
 | `let b = a.clone();` | F0599 | 量子ビットとレジスタに clone は無い |
 | `fn f(r: &mut Qubit<@q>) { @q.measure(r) }` | F0507 | 借りた量子ビットは持ち主のもの。消すときは値で受け取る（レジスタの measure_reg も同じ） |
 | `fn f(a: &Qubit<@q>, b: &Qubit<@q>) { @q.cx(a, b) }` | F0596 | 共有参照は同じ量子ビットへ 2 つありうるので、ゲートは `&mut` だけ |
-| 構造体・アリーナ・own・チャネル・static への保存 | F2712 | 移動検査が追えない場所へ量子ビットが出る |
-| 別の qpu_arena の量子ビットを混ぜる・`Qubit<ふつうの表>`・`for`・`@q[h]` | F2711 | 量子ビットは表ごとの型。スロットを読むことは観測になる |
+| 構造体・アリーナ・own・チャネル・static への保存 | F2732 | 移動検査が追えない場所へ量子ビットが出る |
+| 別の qpu_arena の量子ビットを混ぜる・`Qubit<ふつうの表>`・`for`・`@q[h]` | F2731 | 量子ビットは表ごとの型。スロットを読むことは観測になる |
 
 `if let Some(q) = slot` のように Option の**場所**を対象にすると、`q` は場所への参照として束ねられるので、測るときは `if let Some(q) = slot.take()` で取り出してから渡します（own と同じ。参照から値で渡そうとすると F0507・F0515）。実行時にも、古いハンドル（来ないはずのもの）と、同じ量子ビットへの 2 量子ビットのゲートは `FASCON PANIC 0x0015` で止めます（二重の守り）。
 
@@ -121,24 +121,24 @@ let bits: u64 = @qpu.measure_reg(reg);        // レジスタ全体を消して�
 
 | メソッド | 引数 | 意味 |
 | --- | --- | --- |
-| `alloc_reg` | `N`（コンパイル時の整数） | `Option<QReg<@q, N>>`。連続した N 本の \|0..0>。N は 1〜4096 で容量以下（F2710） |
+| `alloc_reg` | `N`（コンパイル時の整数） | `Option<QReg<@q, N>>`。連続した N 本の \|0..0>。N は 1〜4096 で容量以下（F2730） |
 | `<ゲート>_at`（`h_at` `x_at` … `rz_at` `p_at`） | `&mut r, i [, θ]` | 1 量子ビットのゲートをレジスタの i 番目に |
 | `cx_at` `cy_at` `cz_at` `swap_at` `cp_at` `crz_at` | `&mut r, 制御, 標的 [, θ]` | 2 量子ビットのゲートをレジスタの 2 本に |
-| `measure_reg` | `r`（値） | 全体を測って u64（量子ビット i → ビット i）。64 本まで（それより大きいレジスタは F2710）。r は消える |
+| `measure_reg` | `r`（値） | 全体を測って u64（量子ビット i → ビット i）。64 本まで（それより大きいレジスタは F2730）。r は消える |
 | `reset_reg` | `r`（値） | 全体を測らずに \|0..0> へ戻して手放す。r は消える |
 
 - 添字は整数の式です（型は問わない。for ループの変数もそのまま渡せる）。実行時に範囲（0〜N-1）を確かめ、外なら `FASCON PANIC 0x000C`（配列と同じ）。定数で範囲外ならコンパイル時に F0608 です。
-- **2 量子ビットのゲートの制御と標的**: 同じ定数、または同じ変数（`cx_at(&mut r, i, i)`）なら F2715。実行時に計算した添字がたまたま同じになったら、装置へ送らずに `FASCON PANIC 0x0014` で止まります（gpu_arena の装置の失敗と同じ番号）。1 本の量子ビットどうしの F0499 に当たる検査を、レジスタの中の添字について行うものです。
-- レジスタと 1 本の量子ビットを取り違えると F2711（`@q.measure(reg)` には「measure_reg を使う」、`@q.h(&mut reg)` には「h_at を使う」と出る）。
+- **2 量子ビットのゲートの制御と標的**: 同じ定数、または同じ変数（`cx_at(&mut r, i, i)`）なら F2735。実行時に計算した添字がたまたま同じになったら、装置へ送らずに `FASCON PANIC 0x0014` で止まります（gpu_arena の装置の失敗と同じ番号）。1 本の量子ビットどうしの F0499 に当たる検査を、レジスタの中の添字について行うものです。
+- レジスタと 1 本の量子ビットを取り違えると F2731（`@q.measure(reg)` には「measure_reg を使う」、`@q.h(&mut reg)` には「h_at を使う」と出る）。
 - 引数として貸すときは `r: &mut QReg<@q, 4>`、渡して消すときは `r: QReg<@q, 4>` で、N は型の一部です（違う N は型が合わない）。
 
-## 4. 有効範囲の出口の自動のリセットと警告 F2714
+## 4. 有効範囲の出口の自動のリセットと警告 F2734
 
 Qubit・QReg を持つローカル・引数が、測定・リセット・受け渡しのどれもされないまま有効範囲を出ると、デストラクタ（有効範囲の出口の後始末。own・Dma・GpuBuf と同じ仕組み）が量子ビットを |0> へリセットし、スロットと装置の量子ビットを返します。**早い return・`?`・break・continue で出る道でも同じ**なので、量子ビットは漏れません。
 
 ```fascon
 fn maybe_measure(early: bool) -> u64 {
-    let r = @qpu.alloc_reg(4).unwrap();      // F2714（警告）: r は early の道で測られずに出る
+    let r = @qpu.alloc_reg(4).unwrap();      // F2734（警告）: r は early の道で測られずに出る
     @qpu.h_at(&mut r, 0);
     if early {
         return 99;                           // ここで r は自動的に reset_reg される
@@ -147,12 +147,12 @@ fn maybe_measure(early: bool) -> u64 {
 }
 ```
 
-ただし、測らずに捨てた状態は失われ（もつれた相手はそのとき崩れる）、意図しない捨て忘れのことが多いので、コンパイラは**警告 F2714** を出します。
+ただし、測らずに捨てた状態は失われ（もつれた相手はそのとき崩れる）、意図しない捨て忘れのことが多いので、コンパイラは**警告 F2734** を出します。
 
 - 警告は宣言の場所に出し、出口（`}`・return・`?`・break・アームの終わり）を注記で示します。どれかの道で量子ビットを持ったまま出るなら出します（前向きのデータフロー解析で「持っているかもしれない」を追い、合流では和を取る）。
 - 対象: 関数の終わり・ブロックの終わり・早い return・`?` によるエラーの返却・break・continue・`if let` / `match` のアームの終わり（値で束ねた量子ビット）・量子ビットを持つ変数への代入（前の量子ビット）・文の値として捨てる `@q.alloc().unwrap();`。
 - 出さないもの: `Option<Qubit<..>>` の場所（実行時に None かもしれない）、到達しないコード、測定・リセット・受け渡しを済ませた量子ビット。
-- 結果が要らないなら、出る前に `@q.reset(q)`（レジスタは `@q.reset_reg(r)`）と書けば意図がはっきりし、警告は消えます。クイックフィックスが出口の前にこの 1 行を差し込みます（言語サーバーと `fascon explain ファイル --line 行 --code F2714`）。
+- 結果が要らないなら、出る前に `@q.reset(q)`（レジスタは `@q.reset_reg(r)`）と書けば意図がはっきりし、警告は消えます。クイックフィックスが出口の前にこの 1 行を差し込みます（言語サーバーと `fascon explain ファイル --line 行 --code F2734`）。
 
 ## 5. 回路のバッチ実行（QPU への非同期のオフロード）
 
@@ -265,18 +265,18 @@ set FASCON_QPU_LIB=C:\path\to\qpu_backend.dll                      # Windows（L
 | measure / measure_reg | いつも 0 |
 | dispatch | 登録した回路を呼んだコアで、スタブのレジスタ（ゲートは何もせず、測定は 0）の上でその場で shots 回走らせ、すぐ完了する |
 
-コンパイラは qpu_arena ごとに 1 回警告します（F2713）。CI などでスタブで動かすのが意図どおりなら、その qpu_arena に `#[allow(qpu_stub)]` を付けると警告が消えます（自動修正もこれを差し込む）。
+コンパイラは qpu_arena ごとに 1 回警告します（F2733）。CI などでスタブで動かすのが意図どおりなら、その qpu_arena に `#[allow(qpu_stub)]` を付けると警告が消えます（自動修正もこれを差し込む）。
 
 ## 10. エラーと警告
 
 | 番号 | 重さ | いつ |
 | --- | --- | --- |
-| F2710 | エラー | qpu_arena の容量・`QReg` の N が 1〜4096 の外、レジスタが表の容量を超える、64 本を超えるレジスタの measure_reg、存在しない量子ゲート・操作 |
-| F2711 | エラー | 別の qpu_arena の `Qubit` / `QReg` / `QpuFence` を混ぜた、1 本の量子ビットとレジスタを取り違えた、引換券の代わりに整数などを渡した、qpu_arena でない表の `Qubit<@a>`、`for id in @q`、`@q[h]` |
-| F2712 | エラー | `Qubit` / `QReg` を構造体（`#[wire]`・`#[stable_abi]` を含む）・アリーナの要素（shared arena・gc_arena を含む）・own・チャネル・static に保存しようとした |
-| F2713 | 警告 | qpu_arena のあるプログラムを `--qpu=off` でコンパイルした（`#[allow(qpu_stub)]` で外れる） |
-| F2714 | 警告 | `Qubit` / `QReg` が measure / reset で消費されずに有効範囲を出て、自動的にリセットされた（§4） |
-| F2715 | エラー | レジスタの 2 量子ビットのゲートで、制御と標的が同じ定数・同じ変数（実行時に同じならパニック 0x0014） |
+| F2730 | エラー | qpu_arena の容量・`QReg` の N が 1〜4096 の外、レジスタが表の容量を超える、64 本を超えるレジスタの measure_reg、存在しない量子ゲート・操作 |
+| F2731 | エラー | 別の qpu_arena の `Qubit` / `QReg` / `QpuFence` を混ぜた、1 本の量子ビットとレジスタを取り違えた、引換券の代わりに整数などを渡した、qpu_arena でない表の `Qubit<@a>`、`for id in @q`、`@q[h]` |
+| F2732 | エラー | `Qubit` / `QReg` を構造体（`#[wire]`・`#[stable_abi]` を含む）・アリーナの要素（shared arena・gc_arena を含む）・own・チャネル・static に保存しようとした |
+| F2733 | 警告 | qpu_arena のあるプログラムを `--qpu=off` でコンパイルした（`#[allow(qpu_stub)]` で外れる） |
+| F2734 | 警告 | `Qubit` / `QReg` が measure / reset で消費されずに有効範囲を出て、自動的にリセットされた（§4） |
+| F2735 | エラー | レジスタの 2 量子ビットのゲートで、制御と標的が同じ定数・同じ変数（実行時に同じならパニック 0x0014） |
 | F0382 | エラー（流用） | measure / measure_reg・reset / reset_reg・受け渡しのあとの量子ビット・レジスタを使った |
 | F0499 | エラー（流用） | 2 量子ビットのゲートに同じ量子ビットを 2 回 `&mut` で渡した |
 | F0608 | エラー（流用） | `_at` のゲートの定数の添字がレジスタの外 |
@@ -293,37 +293,37 @@ set FASCON_QPU_LIB=C:\path\to\qpu_backend.dll                      # Windows（L
 - `fascon regions`: `arena qpu  Qubit[64]` の行に、スロットの値（装置の番号と本数）・コマンドの列を送る時・使うフック（`fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait`）・移動専用の約束を出します。
 - パッケージの安全性ラベル: `qpu_arena`・`Qubit`・`QReg`・`QpuFence` は "Quantum / QPU offload"。
 - 生成 C: 量子ビット・レジスタはふつうの Id と同じ表現（0 = None）、引換券は uint64_t。ゲートは `arena_<名前>_gate1(FASCON_QPU_H, q0, 0.0)`・`arena_<名前>_gate2_at(FASCON_QPU_CX, r, 8u, i, j, 0.0)` のような読める呼び出しになり、装置へ出す前にラッチを確かめます（コミット点）。
-- 言語サーバーと `fascon fix`: §12 の自動修正。`fascon explain` は F2710〜F2715 の数理的解説（`data/rules.json`）を出します。警告（F2713・F2714）も `--line` か `--code` で指せば説明します。
+- 言語サーバーと `fascon fix`: §12 の自動修正。`fascon explain` は F2730〜F2735 の数理的解説（`data/rules.json`）を出します。警告（F2733・F2734）も `--line` か `--code` で指せば説明します。
 - VS Code 拡張: `qpu_arena`・`Qubit`・`QReg`・`QpuFence` の色分けと、スニペット `qpu_arena`・`bell`・`qreg`・`qdispatch`・`FASCON_QPU_CIRCUIT`。
 
 ## 12. 自動修正（`data/fixes.json`）
 
 | 番号 | 修正 |
 | --- | --- |
-| F2710 | 容量を 64 にする（`Qubit[N]` → `Qubit[64]`）。`cnot` → `cx`、`hadamard` → `h`、`phase` → `p`、`cphase` → `cp`、`free` → `reset` |
-| F2711 | ふつうの表のハンドルなら `Qubit<a>` → `Id<a>` |
-| F2712 | 量子ビットの代わりに測った古典ビットを保存する（`Qubit<..>` → `u8`） |
-| F2713 | `#[allow(qpu_stub)]` を qpu_arena の前に差し込む |
-| F2714 | 有効範囲の出口（`}`・return・アームの終わり）の前に `@q.reset(q);`（レジスタは `@q.reset_reg(r);`）を差し込む。文の値として捨てる量子ビットは `@q.reset(@q.alloc().unwrap())` にする |
-| F2715 | 標的を次の量子ビットにする（`i, i` → `i, i + 1`） |
+| F2730 | 容量を 64 にする（`Qubit[N]` → `Qubit[64]`）。`cnot` → `cx`、`hadamard` → `h`、`phase` → `p`、`cphase` → `cp`、`free` → `reset` |
+| F2731 | ふつうの表のハンドルなら `Qubit<a>` → `Id<a>` |
+| F2732 | 量子ビットの代わりに測った古典ビットを保存する（`Qubit<..>` → `u8`） |
+| F2733 | `#[allow(qpu_stub)]` を qpu_arena の前に差し込む |
+| F2734 | 有効範囲の出口（`}`・return・アームの終わり）の前に `@q.reset(q);`（レジスタは `@q.reset_reg(r);`）を差し込む。文の値として捨てる量子ビットは `@q.reset(@q.alloc().unwrap())` にする |
+| F2735 | 標的を次の量子ビットにする（`i, i` → `i, i + 1`） |
 
 修正はコンパイルし直して検証します。
 
 ## 13. テスト
 
 - `tests/ok/qpu_bell_state.fsc`（+ `qpu_bell_state.qpu.c`）: ベル状態 256 回の相関、GHZ 状態、ゲートの恒等式（HZH = X、T^4 = Z、RX(π)、制御ゲートなど）、関数への貸し出しと受け渡し、Option の場所と take、有効範囲の終わりのリセット、16 本の上限、回路のバッチ実行（待たない reclaim・reclaim_wait・仕事の表を一周以上）。出力は乱数の種によらない。`--qpu=off` の出力は `qpu_bell_state.off.expected`。
-- `tests/ok/qpu_qft_reg.fsc`: `QReg<@qpu, 4>` の量子フーリエ変換と逆変換（16 通りの x がいつも戻る）、for ループの添字で 8 本のレジスタに GHZ 状態、測らずに早く return したレジスタの自動の解放（100 回くり返しても漏れない。F2714 の警告が出る）。
+- `tests/ok/qpu_qft_reg.fsc`: `QReg<@qpu, 4>` の量子フーリエ変換と逆変換（16 通りの x がいつも戻る）、for ループの添字で 8 本のレジスタに GHZ 状態、測らずに早く return したレジスタの自動の解放（100 回くり返しても漏れない。F2734 の警告が出る）。
 - `tests/qpu/seed.fsc`: 同じ `FASCON_QPU_SEED` で同じ並び（x86-64・i686・armv7 で同じビット）、別の種で別の並び。
-- `tests/qpu/drop_warn.fsc`: F2714 の 4 つの行（早い return・main の終わり・if let のアーム・文の値）と、測定・reset_reg・受け渡しのあとに警告が出ないこと。
+- `tests/qpu/drop_warn.fsc`: F2734 の 4 つの行（早い return・main の終わり・if let のアーム・文の値）と、測定・reset_reg・受け渡しのあとに警告が出ないこと。
 - `tests/qpu/self_index.fsc`: 実行時に制御と標的の添字が同じになると `FASCON PANIC 0x0014`。
 - `tests/qpu/plugin.fsc` + `plugin_backend.c`: `FASCON_QPU_LIB` で共有ライブラリに任せる（40 本のレジスタ、4 回の送信・77 個のコマンド）。読めないライブラリはパニック 0x0015。
-- `tests/run_tests.py` の qpu_arena の節: 生成 C と runtime が `fascon_plat_qpu_*` の 6 つだけを使い、ゲートは列に積むだけであること、ASan + UBSan と TSan（ベル状態とレジスタ）、gcc / clang の `-Werror`（シミュレータとスタブ）、`--qpu=off`（F2713・シミュレータをリンクしない）、`#[allow(qpu_stub)]`、regions、パッケージのラベル。
-- `tests/err/`: `f0382_qpu_use_after_measure.fsc`・`f0382_qpu_use_after_reset.fsc`・`f0382_qpu_reg_use_after_measure.fsc`・`f0499_qpu_self_cnot.fsc`・`f0499_qpu_self_swap_reborrow.fsc`・`f0507_qpu_measure_borrowed.fsc`・`f0507_qpu_reg_measure_borrowed.fsc`・`f0596_qpu_gate_shared_ref.fsc`・`f0599_qpu_clone.fsc`・`f0608_qpu_reg_index_const.fsc`・`f2603_qpu_wait_in_critical.fsc`・`f2603_qpu_wait_in_irq.fsc`・`f2710_qpu_capacity.fsc`・`f2710_qpu_unknown_gate.fsc`・`f2710_qpu_reg_size.fsc`・`f2710_qpu_reg_measure_wide.fsc`・`f2711_qpu_*.fsc`（6 本）・`f2712_qpu_*.fsc`（6 本）・`f2715_qpu_reg_self_cnot.fsc`・`f2715_qpu_reg_const_same.fsc`・`f3203_qpu_wait_in_rcu.fsc`。
+- `tests/run_tests.py` の qpu_arena の節: 生成 C と runtime が `fascon_plat_qpu_*` の 6 つだけを使い、ゲートは列に積むだけであること、ASan + UBSan と TSan（ベル状態とレジスタ）、gcc / clang の `-Werror`（シミュレータとスタブ）、`--qpu=off`（F2733・シミュレータをリンクしない）、`#[allow(qpu_stub)]`、regions、パッケージのラベル。
+- `tests/err/`: `f0382_qpu_use_after_measure.fsc`・`f0382_qpu_use_after_reset.fsc`・`f0382_qpu_reg_use_after_measure.fsc`・`f0499_qpu_self_cnot.fsc`・`f0499_qpu_self_swap_reborrow.fsc`・`f0507_qpu_measure_borrowed.fsc`・`f0507_qpu_reg_measure_borrowed.fsc`・`f0596_qpu_gate_shared_ref.fsc`・`f0599_qpu_clone.fsc`・`f0608_qpu_reg_index_const.fsc`・`f2603_qpu_wait_in_critical.fsc`・`f2603_qpu_wait_in_irq.fsc`・`f2730_qpu_capacity.fsc`・`f2730_qpu_unknown_gate.fsc`・`f2730_qpu_reg_size.fsc`・`f2730_qpu_reg_measure_wide.fsc`・`f2731_qpu_*.fsc`（6 本）・`f2732_qpu_*.fsc`（6 本）・`f2735_qpu_reg_self_cnot.fsc`・`f2735_qpu_reg_const_same.fsc`・`f3203_qpu_wait_in_rcu.fsc`。
 - 厳格形の往復は `tests/ok` のほかのファイルと同じく検査されます。Windows（Wine）でも、レジスタのプログラムと `FASCON_QPU_LIB`（DLL を LoadLibrary で読む）が同じ出力になることを確かめました。
 
 ## 14. 保証の範囲と限界
 
 - 確かめたのは PC の状態ベクトルのシミュレータ・スタブ・見本の計算エンジン（`plugin_backend.c`）だけで、実際の QPU やメーカーの SDK では動かしていません。ボードの QPU の層は利用者が §7 のフックで足します。
 - 組み込みのシミュレータは雑音のない理想の計算で、同時に 16 量子ビットまでです。表の容量（〜4096）は論理量子ビットの数で、装置がそれだけ持つとは限りません（足りなければ alloc が None）。
-- 量子ビットの移動・借用の検査は、ほかの移動専用の型と同じくローカルの束縛を追います。保存を禁じる（F2712）のはそのためです。マルチコアと割り込みの安全性は、ほかの全コアで 1 つの表と同じ規則（F2601・F2603）で決まります。
-- F2714 は「どれかの道で持ったまま出る」を知らせる警告で、量子ビットの漏れは警告が無くても起きません（デストラクタが必ず返す）。
+- 量子ビットの移動・借用の検査は、ほかの移動専用の型と同じくローカルの束縛を追います。保存を禁じる（F2732）のはそのためです。マルチコアと割り込みの安全性は、ほかの全コアで 1 つの表と同じ規則（F2601・F2603）で決まります。
+- F2734 は「どれかの道で持ったまま出る」を知らせる警告で、量子ビットの漏れは警告が無くても起きません（デストラクタが必ず返す）。

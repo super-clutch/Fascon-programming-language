@@ -120,7 +120,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_line",
   "pattern": "Qubit[{n}]",
   "replace": "Qubit[64]",
@@ -130,7 +130,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_span",
   "pattern": "cnot",
   "replace": "cx",
@@ -140,7 +140,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_span",
   "pattern": "hadamard",
   "replace": "h",
@@ -150,7 +150,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_span",
   "pattern": "phase",
   "replace": "p",
@@ -160,7 +160,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_span",
   "pattern": "cphase",
   "replace": "cp",
@@ -170,7 +170,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_span",
   "pattern": "free",
   "replace": "reset",
@@ -180,7 +180,7 @@
   }
  },
  {
-  "code": "F2711",
+  "code": "F2731",
   "kind": "replace_in_span",
   "pattern": "Qubit<{x}>",
   "replace": "Id<{x}>",
@@ -190,7 +190,7 @@
   }
  },
  {
-  "code": "F2712",
+  "code": "F2732",
   "kind": "replace_in_line",
   "pattern": "Qubit<{x}>",
   "replace": "u8",
@@ -200,7 +200,7 @@
   }
  },
  {
-  "code": "F2713",
+  "code": "F2733",
   "kind": "prefix_line_token",
   "token": "qpu_arena",
   "insert": "#[allow(qpu_stub)] ",
@@ -210,7 +210,7 @@
   }
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "insert_at_note",
   "pattern": "let {v} = {x}.alloc()",
   "insert": "{x}.reset({v});",
@@ -223,7 +223,7 @@
   ]
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "insert_at_note",
   "pattern": "let {v}: {t} = {x}.alloc()",
   "insert": "{x}.reset({v});",
@@ -236,7 +236,7 @@
   ]
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "insert_at_note",
   "pattern": "let {v} = {x}.alloc_reg(",
   "insert": "{x}.reset_reg({v});",
@@ -249,7 +249,7 @@
   ]
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "insert_at_note",
   "pattern": "let {v}: {t} = {x}.alloc_reg(",
   "insert": "{x}.reset_reg({v});",
@@ -262,7 +262,7 @@
   ]
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "insert_at_note",
   "pattern": "Some({v}) = {x}.alloc()",
   "insert": "{x}.reset({v});",
@@ -275,7 +275,7 @@
   ]
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "replace_in_span",
   "pattern": "{x}.alloc().unwrap()",
   "replace": "{x}.reset({x}.alloc().unwrap())",
@@ -285,7 +285,7 @@
   }
  },
  {
-  "code": "F2715",
+  "code": "F2735",
   "kind": "replace_in_span",
   "pattern": "{a}, {b}",
   "replace": "{a}, {b} + 1",

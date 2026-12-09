@@ -1,4 +1,4 @@
-// expect: F2712
+// expect: F2732
 // 全コアで共有する表に量子ビットを置けない / qubits cannot be kept in a table shared by every core
 qpu_arena @qpu: Qubit[8];
 shared arena @pool: Qubit<@qpu>[4];

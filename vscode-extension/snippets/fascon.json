@@ -572,7 +572,7 @@
       "qpu_arena @${1:qpu}: Qubit[${2:64}];",
       ""
     ],
-    "description": "量子ビットの表（容量 1〜4096: F2710。容量を省くと 4096）。Qubit・QReg は移動専用（コピー・clone なし: 複製不可能定理）/ a table of qubits (capacity 1 to 4096: F2710; 4096 when omitted); Qubit and QReg are move-only (no copy, no clone: the no-cloning theorem)"
+    "description": "量子ビットの表（容量 1〜4096: F2730。容量を省くと 4096）。Qubit・QReg は移動専用（コピー・clone なし: 複製不可能定理）/ a table of qubits (capacity 1 to 4096: F2730; 4096 when omitted); Qubit and QReg are move-only (no copy, no clone: the no-cloning theorem)"
   },
   "qpu: Bell state": {
     "prefix": "bell",
@@ -598,7 +598,7 @@
       "let ${5:bits}: u64 = @${1:qpu}.measure_reg(${2:r});",
       "$0"
     ],
-    "description": "量子レジスタ: 連続した N 本を alloc_reg で確保し、`_at` のゲートを添字で掛け、measure_reg で全体を測る（量子ビット i の結果がビット i。64 本まで）。制御と標的が同じ添字は F2715 / パニック 0x0014 / a quantum register: allocate N contiguous qubits with alloc_reg, apply `_at` gates by index and measure it whole with measure_reg (the result of qubit i in bit i; up to 64 qubits); the same index as control and target is F2715 / panic 0x0014"
+    "description": "量子レジスタ: 連続した N 本を alloc_reg で確保し、`_at` のゲートを添字で掛け、measure_reg で全体を測る（量子ビット i の結果がビット i。64 本まで）。制御と標的が同じ添字は F2735 / パニック 0x0014 / a quantum register: allocate N contiguous qubits with alloc_reg, apply `_at` gates by index and measure it whole with measure_reg (the result of qubit i in bit i; up to 64 qubits); the same index as control and target is F2735 / panic 0x0014"
   },
   "qpu: dispatch / reclaim_wait": {
     "prefix": "qdispatch",

@@ -1,4 +1,4 @@
-// expect: F2710
+// expect: F2730
 // 存在しない量子ゲート（制御 NOT は cx） / a quantum gate that does not exist (the controlled NOT is cx)
 qpu_arena @qpu: Qubit[8];
 fn main() {

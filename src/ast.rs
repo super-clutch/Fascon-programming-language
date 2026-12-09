@@ -182,8 +182,8 @@ pub struct ArenaDef {
     /// プラットフォーム層が割り当てた装置の量子ビット番号） / a table of qubits (handles are move-only `Qubit<@q>`, consumed
     /// by measure / reset; a slot holds the device qubit number assigned by the platform layer)
     pub qpu: bool,
-    /// qpu_arena の `#[allow(qpu_stub)]`: `--qpu=off` のスタブで動かすのは意図どおり（F2713 の警告を出さない） / `#[allow(qpu_stub)]`
-    /// on a qpu_arena: running on the `--qpu=off` stub is intended (no F2713 warning)
+    /// qpu_arena の `#[allow(qpu_stub)]`: `--qpu=off` のスタブで動かすのは意図どおり（F2733 の警告を出さない） / `#[allow(qpu_stub)]`
+    /// on a qpu_arena: running on the `--qpu=off` stub is intended (no F2733 warning)
     pub allow_qpu_stub: bool,
     /// `#[numa_node(n)]`（--target hpc: 共有の表を NUMA ノード n の物理メモリへ固定する） / `#[numa_node(n)]` (--target hpc:
     /// bind a shared table to the physical memory of NUMA node n)

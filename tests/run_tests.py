@@ -18,15 +18,15 @@
                     the PC emulation runs under ASan + UBSan and TSan, --gpu=off prints the same; regions and the package label
 - qpu_arena       : tests/ok/qpu_bell_state.fsc・qpu_qft_reg.fsc の生成 C が fascon_plat_qpu_* の 6 つだけを使い（量子 SDK・
                     スレッドの API・アセンブリを書かない）、ゲートはコマンドの列にまとめて送る。PC の状態ベクトルのシミュレータを
-                    ASan + UBSan と TSan で、-Werror（gcc / clang）で、--qpu=off のスタブ（F2713・シミュレータをリンクしない・
+                    ASan + UBSan と TSan で、-Werror（gcc / clang）で、--qpu=off のスタブ（F2733・シミュレータをリンクしない・
                     #[allow(qpu_stub)]）、tests/qpu/seed.fsc の乱数の種の固定（i686・armv7 でも同じビット）、tests/qpu/drop_warn.fsc
-                    の警告 F2714、tests/qpu/self_index.fsc のパニック 0x0014、FASCON_QPU_LIB（tests/qpu/plugin_backend.c を共有
+                    の警告 F2734、tests/qpu/self_index.fsc のパニック 0x0014、FASCON_QPU_LIB（tests/qpu/plugin_backend.c を共有
                     ライブラリにして読み込み、40 本のレジスタとバッチの数を確かめる）、regions とパッケージのラベル
                     the C of tests/ok/qpu_bell_state.fsc and qpu_qft_reg.fsc uses only the six fascon_plat_qpu_* hooks (no
                     quantum SDK, thread API or assembly) and sends gates in batches from a command queue; the PC state-vector
-                    simulator under ASan + UBSan and TSan and with -Werror (gcc / clang); the --qpu=off stub (F2713, no
+                    simulator under ASan + UBSan and TSan and with -Werror (gcc / clang); the --qpu=off stub (F2733, no
                     simulator linked, #[allow(qpu_stub)]); the fixed seed of tests/qpu/seed.fsc (the same bits on i686 and
-                    armv7); warning F2714 of tests/qpu/drop_warn.fsc; panic 0x0014 of tests/qpu/self_index.fsc; FASCON_QPU_LIB
+                    armv7); warning F2734 of tests/qpu/drop_warn.fsc; panic 0x0014 of tests/qpu/self_index.fsc; FASCON_QPU_LIB
                     (tests/qpu/plugin_backend.c built as a shared library and loaded: a 40-qubit register and the number of
                     batches); regions and the package label
 - --target hpc    : tests/ok/hpc_compute.fsc の生成 C（64 ビット Id・コアの入口のピン留めと NUMA の固定）と regions の HPC の節、
@@ -515,13 +515,13 @@ report(r.returncode == 0 and 'safety = "Low-Level / Hardware"' in toml and "GPU 
 
 # qpu_arena: 生成 C は runtime の f20_qpu_* を通して fascon_plat_qpu_* の 6 つだけを呼び、量子 SDK・スレッドの API・インライン
 # アセンブリを直接書かないこと。ゲートはコマンドの列に積み、測定のときにまとめて送る。PC の状態ベクトルのシミュレータを ASan + UBSan と TSan で走らせて ok/qpu_bell_state.expected と
-# 同じ出力。--qpu=off はスタブ（シミュレータをリンクしない・F2713 の警告・ok/qpu_bell_state.off.expected）、#[allow(qpu_stub)] で
+# 同じ出力。--qpu=off はスタブ（シミュレータをリンクしない・F2733 の警告・ok/qpu_bell_state.off.expected）、#[allow(qpu_stub)] で
 # 警告が消える。FASCON_QPU_SEED で測定の並びが固定され（x86-64 と i686 で同じビット）、種を変えると変わる。fascon regions の
 # 報告とパッケージの安全性ラベル（"Quantum / QPU offload"）
 # qpu_arena: the generated C calls only the six fascon_plat_qpu_* hooks (through f20_qpu_* of the runtime; gates are queued and
 # sent in batches at measurement) and writes no
 # quantum SDK, thread API or inline assembly itself. The PC state-vector simulator runs under ASan + UBSan and TSan with the
-# output of ok/qpu_bell_state.expected. --qpu=off is the stub (the simulator is not linked, warning F2713,
+# output of ok/qpu_bell_state.expected. --qpu=off is the stub (the simulator is not linked, warning F2733,
 # ok/qpu_bell_state.off.expected), and #[allow(qpu_stub)] lifts the warning. FASCON_QPU_SEED fixes the sequence of
 # measurements (the same bits on x86-64 and i686) and another seed changes it. Also the fascon regions report and the
 # package safety label ("Quantum / QPU offload")
@@ -561,8 +561,8 @@ rgen = open(os.path.join(rout, "qpu_qft_reg.fascon.c"), encoding="utf-8").read()
 rneed = ["arena_qpu_qalloc(4u)", "arena_qpu_gate2_at(FASCON_QPU_CP, ", "arena_qpu_gate1_at(FASCON_QPU_H, ", "arena_qpu_measure_reg(", "arena_qpu_qreset_reg(", "fascon_plat_kernel_panic(FASCON_PANIC_BOUNDS, ", "fascon_plat_kernel_panic(FASCON_PANIC_QPU_SELF, ", "f20_qpu_measure_reg(ARENA_qpu_QPU_ID, &arena_qpu_qpu_q, base, count)"]
 rbanned = [w for w in BANNED_C + QPU_SDK if re.search(w, c_code_only(rgen))]
 rmissing = [x for x in rneed if x not in rgen]
-report(bool(rgen) and not rbanned and not rmissing and "warning[F2714]" in r.stderr, "ok/qpu_qft_reg.fsc (C: registers with indexed gates, measure_reg / reset_reg, range check 0x000C and control = target 0x0014; F2714 for the early return)", "banned: %s, missing: %s, %s" % (rbanned, rmissing, r.stderr[-300:]))
-# F2714 の警告の行（宣言の行）と、警告の付かない量子ビット / the lines of the F2714 warnings (declarations) and qubits without one
+report(bool(rgen) and not rbanned and not rmissing and "warning[F2734]" in r.stderr, "ok/qpu_qft_reg.fsc (C: registers with indexed gates, measure_reg / reset_reg, range check 0x000C and control = target 0x0014; F2734 for the early return)", "banned: %s, missing: %s, %s" % (rbanned, rmissing, r.stderr[-300:]))
+# F2734 の警告の行（宣言の行）と、警告の付かない量子ビット / the lines of the F2734 warnings (declarations) and qubits without one
 r = run([FASCON, "check", os.path.join(ROOT, "tests", "qpu", "drop_warn.fsc"), "--json", "--lang", "en", "--engine", "1"])
 try:
     ds = [(d["code"], d["severity"], d["line"]) for d in json.loads(r.stdout)]
@@ -573,7 +573,7 @@ try:
     ds2 = json.loads(r2.stdout)
 except Exception:
     ds2 = None
-report(ds == [("F2714", "warning", 16), ("F2714", "warning", 24), ("F2714", "warning", 25), ("F2714", "warning", 30)] and ds2 == [], "qpu/drop_warn.fsc (F2714: early return, end of main, if-let arm, statement value; none after measure / reset_reg / a hand-off; quantum_bell.fsc has none)", "%s %s" % (ds, r2.stdout[:300]))
+report(ds == [("F2734", "warning", 16), ("F2734", "warning", 24), ("F2734", "warning", 25), ("F2734", "warning", 30)] and ds2 == [], "qpu/drop_warn.fsc (F2734: early return, end of main, if-let arm, statement value; none after measure / reset_reg / a hand-off; quantum_bell.fsc has none)", "%s %s" % (ds, r2.stdout[:300]))
 r = run([FASCON, "run", src, "--out-dir", os.path.join(tmp, "qpu-off"), "--qpu=off", "--lang", "en"]) if have_cc else None
 if r is not None:
     qoff = os.path.join(tmp, "qpu-off", "qpu_bell_state.fascon.c")
@@ -582,8 +582,8 @@ if r is not None:
     if shutil.which("nm") and os.path.isfile(exe):
         nm = run(["nm", exe])
         sim_linked = nm.returncode != 0 or re.search(r"\b(fascon_plat_qpu_|host_qpu_)", nm.stdout) is not None
-    ok = r.returncode == 0 and r.stdout == expected_off and "warning[F2713]" in r.stderr and os.path.isfile(qoff) and "#define FASCON2_QPU_OFF 1" in open(qoff, encoding="utf-8").read() and not sim_linked
-    report(ok, "ok/qpu_bell_state.fsc (--qpu=off: the stub, gates do nothing and measurements give 0, warning F2713, no simulator linked)", r.stderr[-400:] + r.stdout[-300:] + (" (simulator symbols found)" if sim_linked else ""))
+    ok = r.returncode == 0 and r.stdout == expected_off and "warning[F2733]" in r.stderr and os.path.isfile(qoff) and "#define FASCON2_QPU_OFF 1" in open(qoff, encoding="utf-8").read() and not sim_linked
+    report(ok, "ok/qpu_bell_state.fsc (--qpu=off: the stub, gates do nothing and measurements give 0, warning F2733, no simulator linked)", r.stderr[-400:] + r.stdout[-300:] + (" (simulator symbols found)" if sim_linked else ""))
 qs = os.path.join(tmp, "qpu-stub-ok")
 os.makedirs(qs, exist_ok=True)
 with open(os.path.join(qs, "allowed.fsc"), "w", encoding="utf-8") as fh:
@@ -591,7 +591,7 @@ with open(os.path.join(qs, "allowed.fsc"), "w", encoding="utf-8") as fh:
 r = run([FASCON, "check", os.path.join(qs, "allowed.fsc"), "--qpu=off", "--lang", "en", "--engine", "1"])
 r2 = run([FASCON, "build", os.path.join(qs, "allowed.fsc"), "--qpu=off", "--emit-strict-fascon", "--out-dir", os.path.join(qs, "out"), "--lang", "en", "--engine", "1"])
 strict_text = open(os.path.join(qs, "out", "allowed.strict.fsc"), encoding="utf-8").read() if os.path.isfile(os.path.join(qs, "out", "allowed.strict.fsc")) else ""
-report(r.returncode == 0 and "F2713" not in r.stderr and "#[allow(qpu_stub)]\nqpu_arena qpu: Qubit[64];" in strict_text, "ok/qpu_bell_state.fsc (#[allow(qpu_stub)] lifts F2713 and survives the strict form)", r.stderr[-300:] + r2.stderr[-300:])
+report(r.returncode == 0 and "F2733" not in r.stderr and "#[allow(qpu_stub)]\nqpu_arena qpu: Qubit[64];" in strict_text, "ok/qpu_bell_state.fsc (#[allow(qpu_stub)] lifts F2733 and survives the strict form)", r.stderr[-300:] + r2.stderr[-300:])
 if have_cc and shutil.which("gcc"):
     bad = []
     reg_expected = open(os.path.join(ROOT, "tests", "ok", "qpu_qft_reg.expected"), encoding="utf-8").read()

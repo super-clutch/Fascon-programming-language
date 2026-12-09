@@ -3347,8 +3347,8 @@
   "name": "qpu_arena / Qubit<@q> / QReg<@q, N> / QpuFence<@q>",
   "category": "量子計算・QPU（1.0）",
   "summary": "量子ビットの表。量子ビットとレジスタのハンドルは移動専用（複製不可能定理をコンパイル時に強制）、ゲートはコマンドの列にまとめて送り、回路のバッチ実行は引換券で確かめる",
-  "detail": "`qpu_arena @q: Qubit[N];`（N は 1〜4096。`qpu_arena @q:;` は上限の 4096 本）。`@q.alloc()` が |0> の量子ビット `Option<Qubit<@q>>` を、`@q.alloc_reg(N)` が連続した N 本のレジスタ `Option<QReg<@q, N>>` を返す（装置に空きが無ければ None）。ゲートは量子ビットを `&mut` で借りる: 1 量子ビットの h x y z s sdg t tdg、角度（f64）を取る rx ry rz p、2 量子ビットの cx cy cz swap（`&mut 制御, &mut 標的`）と角度を取る cp crz。レジスタには各ゲートに `_at` を付け、添字で指す（`@q.h_at(&mut r, i)`・`@q.cx_at(&mut r, 制御, 標的)`。範囲外はパニック 0x000C）。同じ量子ビットを 2 回借りる `@q.cx(&mut a, &mut a)` は F0499、レジスタで制御と標的が同じ定数・同じ変数なら F2715（実行時に同じならパニック 0x0014）。`@q.measure(q)` は量子ビットを値で受け取って消し、古典ビット u8（0 / 1）を返す。`@q.measure_reg(r)` はレジスタを消して、量子ビット i の結果をビット i に並べた u64 を返す（64 本まで）。`@q.reset(q)`・`@q.reset_reg(r)` は測らずに |0> へ戻して手放す。消えた量子ビットを使うと F0382、`.clone()` は無い（複製不可能定理）。測定もリセットもされずに有効範囲を出た量子ビット・レジスタは |0> へリセットして返し、警告 F2714 を出す。ゲートはすぐには装置へ出ず、実行層のコマンドの列に積まれ、measure・measure_reg・reclaim_wait・列が満杯のときにまとめて送られる。`@q.dispatch(回路, ショット数)` は FASCON_QPU_CIRCUIT(番号) の回路の実行を出して引換券 `QpuFence<@q>`（[番号 32 | 添字 32]）を返し、`@q.reclaim(f)` は終わっていれば true（待たない）、`@q.reclaim_wait(f)` は終わるまで待つ（Sleep 効果: critical・irq では F2603、rcu_read では F3203）。生成 C は fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait だけを呼ぶ。PC では状態ベクトルのシミュレータ（最大 16 量子ビット、最初の alloc で 1 MiB を確保。FASCON_QPU_SEED で乱数を固定）が動き、環境変数 FASCON_QPU_LIB に共有ライブラリを指すと、計算をそちらへ任せる。",
-  "constraints": "Qubit・QReg は保存できない（構造体・アリーナの要素・own・チャネル・static は F2712）。qpu_arena は for で回せず、`@q[h]` で読めない（F2711）。QReg の N は 1〜4096 で表の容量以下（F2710）。--qpu=off ではスタブで動く（F2713）。",
+  "detail": "`qpu_arena @q: Qubit[N];`（N は 1〜4096。`qpu_arena @q:;` は上限の 4096 本）。`@q.alloc()` が |0> の量子ビット `Option<Qubit<@q>>` を、`@q.alloc_reg(N)` が連続した N 本のレジスタ `Option<QReg<@q, N>>` を返す（装置に空きが無ければ None）。ゲートは量子ビットを `&mut` で借りる: 1 量子ビットの h x y z s sdg t tdg、角度（f64）を取る rx ry rz p、2 量子ビットの cx cy cz swap（`&mut 制御, &mut 標的`）と角度を取る cp crz。レジスタには各ゲートに `_at` を付け、添字で指す（`@q.h_at(&mut r, i)`・`@q.cx_at(&mut r, 制御, 標的)`。範囲外はパニック 0x000C）。同じ量子ビットを 2 回借りる `@q.cx(&mut a, &mut a)` は F0499、レジスタで制御と標的が同じ定数・同じ変数なら F2735（実行時に同じならパニック 0x0014）。`@q.measure(q)` は量子ビットを値で受け取って消し、古典ビット u8（0 / 1）を返す。`@q.measure_reg(r)` はレジスタを消して、量子ビット i の結果をビット i に並べた u64 を返す（64 本まで）。`@q.reset(q)`・`@q.reset_reg(r)` は測らずに |0> へ戻して手放す。消えた量子ビットを使うと F0382、`.clone()` は無い（複製不可能定理）。測定もリセットもされずに有効範囲を出た量子ビット・レジスタは |0> へリセットして返し、警告 F2734 を出す。ゲートはすぐには装置へ出ず、実行層のコマンドの列に積まれ、measure・measure_reg・reclaim_wait・列が満杯のときにまとめて送られる。`@q.dispatch(回路, ショット数)` は FASCON_QPU_CIRCUIT(番号) の回路の実行を出して引換券 `QpuFence<@q>`（[番号 32 | 添字 32]）を返し、`@q.reclaim(f)` は終わっていれば true（待たない）、`@q.reclaim_wait(f)` は終わるまで待つ（Sleep 効果: critical・irq では F2603、rcu_read では F3203）。生成 C は fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait だけを呼ぶ。PC では状態ベクトルのシミュレータ（最大 16 量子ビット、最初の alloc で 1 MiB を確保。FASCON_QPU_SEED で乱数を固定）が動き、環境変数 FASCON_QPU_LIB に共有ライブラリを指すと、計算をそちらへ任せる。",
+  "constraints": "Qubit・QReg は保存できない（構造体・アリーナの要素・own・チャネル・static は F2732）。qpu_arena は for で回せず、`@q[h]` で読めない（F2731）。QReg の N は 1〜4096 で表の容量以下（F2730）。--qpu=off ではスタブで動く（F2733）。",
   "remedy": "",
   "aliases": [
    "qpu_arena",
@@ -3376,7 +3376,7 @@
   ]
  },
  {
-  "name": "F2710",
+  "name": "F2730",
   "category": "量子計算・QPU（1.0）",
   "summary": "qpu_arena・量子レジスタの量子ビットの数が 1〜4096 の外（か表の容量を超える）、または存在しない量子ゲート・操作",
   "detail": "qpu_arena の容量（論理量子ビットの数）と量子レジスタ `QReg<@q, N>` の N は 1〜4096。レジスタは表の容量を超えられない（確保がいつも None になる）。measure_reg は結果を u64 で返すので 64 本まで。qpu_arena の操作は alloc・alloc_reg・measure・measure_reg・reset・reset_reg・dispatch・reclaim・reclaim_wait・len・capacity と、ゲート h x y z s sdg t tdg rx ry rz p cx cy cz swap cp crz（レジスタには `_at` を付けたもの）だけで、それ以外の名前（cnot・hadamard・free など）は無い。",
@@ -3389,7 +3389,7 @@
   ]
  },
  {
-  "name": "F2711",
+  "name": "F2731",
   "category": "量子計算・QPU（1.0）",
   "summary": "qpu_arena の量子ビット・レジスタ・引換券の誤用（別の表のもの・型違い・qpu_arena でない表・for・添字）",
   "detail": "`Qubit<@q>`・`QReg<@q, N>`・`QpuFence<@q>` は、出てきた qpu_arena にだけ使える。別の qpu_arena の量子ビット・レジスタをゲート・measure・reset に渡した（別の QPU の量子ビットどうしはもつれさせられない）、1 本の量子ビットの操作にレジスタを（レジスタの操作に 1 本の量子ビットを）渡した、引換券の代わりに整数などを reclaim に渡した、qpu_arena でない表を `Qubit<..>` に書いた、qpu_arena を for で回した、`@q[h]` で読み書きしようとした（量子ビットの状態は測定でしか取り出せない）、のどれか。",
@@ -3402,7 +3402,7 @@
   ]
  },
  {
-  "name": "F2712",
+  "name": "F2732",
   "category": "量子計算・QPU（1.0）",
   "summary": "Qubit・QReg を構造体・アリーナの要素・own・チャネル・static に保存しようとした（第二級・移動の制限）",
   "detail": "量子ビット・レジスタのハンドルは第二級の移動専用の値で、ローカル・引数・戻り値と、その Option・配列にだけ置ける。構造体のフィールド（`#[wire]`・`#[stable_abi]` を含む）、アリーナの要素（shared arena・gc_arena を含む）、own（ヒープ）、チャネルの要素、static に置くと、ワイヤ・ABI・共有の表・GC を通して同じ量子ビットに 2 か所から届き、複製不可能定理（量子ビットの持ち主は 1 つ）を移動検査が追えなくなる。",
@@ -3414,7 +3414,7 @@
   ]
  },
  {
-  "name": "F2713",
+  "name": "F2733",
   "category": "量子計算・QPU（1.0）",
   "summary": "`--qpu=off` なのに qpu_arena を使っている（警告）",
   "detail": "`--qpu=off`（FASCON_QPU=off）では QPU にもシミュレータにも出さない。スタブ: alloc はスロットの番号を装置の番号にし、ゲートは何もせず、measure はいつも 0、dispatch は FASCON_QPU_CIRCUIT(番号) の回路を呼んだコアでスタブの上でその場で走らせ、すぐ完了する。生成 C は fascon_plat_qpu_* を呼ばず、シミュレータはリンクされない。",
@@ -3426,7 +3426,7 @@
   ]
  },
  {
-  "name": "F2714",
+  "name": "F2734",
   "category": "量子計算・QPU（1.0）",
   "summary": "量子ビット・レジスタが measure も reset もされずに有効範囲を出て、自動的にリセットされた（警告）",
   "detail": "`Qubit<@q>`・`QReg<@q, N>` を持つローカル・引数が、どれかの道で measure / measure_reg・reset / reset_reg も、ほかへの受け渡しもされずに有効範囲を出る（関数の終わり・ブロックの終わり・早い return・break・continue・if let / match のアームの終わり・量子ビットを持つ変数への代入・文の値として捨てる）。そこではデストラクタ（有効範囲の出口の後始末）が量子ビットを |0> へリセットしてスロットと装置へ返すので、リークもしないし安全も崩れないが、測らずに捨てた状態は失われる（もつれた相手はそのとき崩れる）。意図しない捨て忘れのことが多いので警告にする。警告は宣言の場所に出し、出口は注記で示す。",
@@ -3440,7 +3440,7 @@
   ]
  },
  {
-  "name": "F2715",
+  "name": "F2735",
   "category": "量子計算・QPU（1.0）",
   "summary": "レジスタの 2 量子ビットのゲートで、制御と標的が同じ定数・同じ変数（同じ量子ビットへの制御ゲート）",
   "detail": "`@q.cx_at(&mut r, i, i)`・`@q.cz_at(&mut r, 2, 2)` のように、レジスタの 2 量子ビットのゲート（cx_at cy_at cz_at swap_at cp_at crz_at）の制御と標的が同じ量子ビットを指す。1 本の量子ビットどうしなら同じ変数を 2 回 `&mut` で借りる F0499 になるが、レジスタは 1 つの `&mut` の中で添字で指すので、添字が同じ定数・同じ変数ならここで止める。自分自身への制御ゲートは量子ビットの複製に当たり、複製不可能定理に反する。添字が実行時に計算され、たまたま同じになったときは、パニック 0x0014 で安全に止まる（装置へは送られない）。",

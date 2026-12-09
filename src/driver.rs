@@ -1054,8 +1054,8 @@ fn layout_summary(t: &Tables, lang: Lang, ptr_bits: u32, ts_layout: &[(String, V
                 "  {:<17} {}\n",
                 "",
                 lang.pick(
-                    "Qubit・QReg は移動専用（コピー・clone なし: 複製不可能定理）。measure / measure_reg・reset / reset_reg で消え、消えずに有効範囲を出た量子ビットは |0> へリセットして返す（警告 F2714）",
-                    "Qubit and QReg are move-only (no copy, no clone: the no-cloning theorem); measure / measure_reg and reset / reset_reg consume them, and qubits leaving their scope unconsumed are reset to |0> and returned (warning F2714)",
+                    "Qubit・QReg は移動専用（コピー・clone なし: 複製不可能定理）。measure / measure_reg・reset / reset_reg で消え、消えずに有効範囲を出た量子ビットは |0> へリセットして返す（警告 F2734）",
+                    "Qubit and QReg are move-only (no copy, no clone: the no-cloning theorem); measure / measure_reg and reset / reset_reg consume them, and qubits leaving their scope unconsumed are reset to |0> and returned (warning F2734)",
                 )
             ));
         }
@@ -1411,8 +1411,8 @@ pub fn explain(cm: &Compiled, line: Option<usize>, code: Option<&str>, lang: Lan
         let l = cm.src.line_of(d.span.lo) + 1;
         line.map_or(true, |x| x == l || x == l - 1) && code.map_or(true, |c| c == d.code)
     };
-    // エラーが先。行か番号で指した警告（F2714 など）は、当てはまるエラーが無ければそれを説明する / errors first; a warning
-    // picked by line or code (F2714, say) is explained when no error matches
+    // エラーが先。行か番号で指した警告（F2734 など）は、当てはまるエラーが無ければそれを説明する / errors first; a warning
+    // picked by line or code (F2734, say) is explained when no error matches
     let d = cm
         .diags
         .iter()

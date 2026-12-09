@@ -1,4 +1,4 @@
-// expect: F2711
+// expect: F2731
 // qpu_arena のスロットは @q[h] で読めない（状態は測定でしか取り出せない） / the slots of a qpu_arena cannot be read as @q[h]
 // (a state comes out through measurement only)
 qpu_arena @qpu: Qubit[8];

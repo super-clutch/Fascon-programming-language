@@ -1,4 +1,4 @@
-// expect: F2712
+// expect: F2732
 // 量子ビットは構造体に保存できない（第二級の移動専用の値） / a qubit cannot be stored in a struct (a second-class move-only value)
 qpu_arena @qpu: Qubit[8];
 struct Pair {

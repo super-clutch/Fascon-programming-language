@@ -428,7 +428,7 @@ impl Server {
         o.gen_c = false;
         // 修正のある警告（F3901: #[allow(hpc_io)]、F2707: ふつうの arena）も / warnings that have fixes too (F3901:
         // #[allow(hpc_io)], F2707: an ordinary arena)
-        for d in cm.diags.iter().filter(|d| (d.is_error() || matches!(d.code, "F3901" | "F2707" | "F2713" | "F2714")) && d.code != "F2601" && d.code != "F2613") {
+        for d in cm.diags.iter().filter(|d| (d.is_error() || matches!(d.code, "F3901" | "F2707" | "F2733" | "F2734")) && d.code != "F2601" && d.code != "F2613") {
             for (f, verified) in crate::fixrules::fixes_for(d, &cm.src, &o) {
                 let (l0, c0) = cm.src.line_col_utf16(f.lo);
                 let (l1, c1) = cm.src.line_col_utf16(f.hi);

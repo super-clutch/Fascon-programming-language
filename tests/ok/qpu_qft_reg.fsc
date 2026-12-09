@@ -3,7 +3,7 @@
 //   - 逆量子フーリエ変換: フーリエ基底の状態（各量子ビットに H と位相）を 16 通りの x へ戻す（確率 1 で決まる）
 //   - 量子フーリエ変換: |x> を変換し、各量子ビットの位相を外して H を掛けるといつも 0
 //   - for ループの添字で 8 本のレジスタに GHZ 状態（測るといつも 0 か 255）
-//   - 測らずに早く return したレジスタは自動的にリセットされて返る（F2714 の警告）。100 回くり返しても漏れない
+//   - 測らずに早く return したレジスタは自動的にリセットされて返る（F2734 の警告）。100 回くり返しても漏れない
 //     （16 量子ビットのシミュレータは、漏れれば 4 回で足りなくなる）
 // test: quantum registers QReg (alloc_reg, h_at / x_at / p_at / cx_at / cp_at / swap_at, measure_reg) and the automatic
 // release on an early return
@@ -11,7 +11,7 @@
 //     values of x (with probability 1)
 //   - the quantum Fourier transform of |x>, with each phase removed and H applied, always gives 0
 //   - a GHZ state on a register of 8 qubits through for-loop indices (always 0 or 255 when measured)
-//   - a register left unmeasured by an early return is reset and returned automatically (warning F2714); 100 rounds
+//   - a register left unmeasured by an early return is reset and returned automatically (warning F2734); 100 rounds
 //     leak nothing (the 16-qubit simulator would run out after 4 leaked registers)
 
 qpu_arena @qpu: Qubit[16];
@@ -94,8 +94,8 @@ fn x_to_fourier(x: u32) -> u64 {
     @qpu.measure_reg(r)
 }
 
-// 早い return: 測らずに出るレジスタは、ここで自動的に |0> へリセットされて返る（F2714 の警告が出る）
-// an early return: the register leaving unmeasured is reset to |0> and returned here automatically (warning F2714)
+// 早い return: 測らずに出るレジスタは、ここで自動的に |0> へリセットされて返る（F2734 の警告が出る）
+// an early return: the register leaving unmeasured is reset to |0> and returned here automatically (warning F2734)
 fn maybe_measure(early: bool) -> u64 {
     let r = @qpu.alloc_reg(4).unwrap();
     @qpu.h_at(&mut r, 0);
