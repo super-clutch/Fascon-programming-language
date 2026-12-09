@@ -1,0 +1,31 @@
+// plugin.fsc — FASCON_QPU_LIB: 共有ライブラリ（tests/qpu/plugin_backend.c）へ計算を任せる。組み込みのシミュレータ（16 本）を
+// 超える 40 本のレジスタも確保でき、ゲートはまとめて（バッチで）届く。tests/run_tests.py がライブラリを作り、出力と、
+// ライブラリが数えた送信の回数・コマンドの数を確かめる
+// FASCON_QPU_LIB: the work goes to a shared library (tests/qpu/plugin_backend.c). A register of 40 qubits, more than the
+// 16 of the built-in simulator, can be allocated, and gates arrive in batches. tests/run_tests.py builds the library and
+// checks the output and the numbers of batches and commands the library counted
+qpu_arena @qpu: Qubit[64];
+
+fn main() {
+    let r: QReg<@qpu, 40> = @qpu.alloc_reg(40).unwrap();
+    @qpu.x_at(&mut r, 0);
+    for i in 0..39 {
+        @qpu.cx_at(&mut r, i, i + 1);
+    }
+    @qpu.reset_reg(r);
+    let a = @qpu.alloc().unwrap();
+    let b = @qpu.alloc().unwrap();
+    @qpu.x(&mut a);
+    @qpu.cx(&mut a, &mut b);
+    @qpu.swap(&mut a, &mut b);
+    print_int(@qpu.measure(a) as i64);
+    print_int(@qpu.measure(b) as i64);
+    let w: QReg<@qpu, 20> = @qpu.alloc_reg(20).unwrap();
+    for i in 0..20 {
+        if i % 2 == 0 {
+            @qpu.x_at(&mut w, i);
+        }
+    }
+    print_int(@qpu.measure_reg(w) as i64);
+    print_int(@qpu.len() as i64);
+}

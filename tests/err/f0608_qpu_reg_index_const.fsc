@@ -1,0 +1,9 @@
+// expect: F0608
+// 4 本のレジスタの添字 4 は範囲外（0〜3）。定数ならコンパイル時に分かる
+// index 4 is outside a register of 4 qubits (0 to 3); with a constant it is known at compile time
+qpu_arena @qpu: Qubit[8];
+fn main() {
+    let reg = @qpu.alloc_reg(4).unwrap();
+    @qpu.h_at(&mut reg, 4);
+    @qpu.reset_reg(reg);
+}

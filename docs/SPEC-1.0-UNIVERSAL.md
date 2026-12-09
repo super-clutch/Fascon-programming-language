@@ -26,12 +26,17 @@ diagrams in code and the assembly. Every version name stays **Fascon 1.0 (1.0.0)
 
 Selection order: `// fascon-target:` in the file → `--target` / `--profile` → `FASCON_PROFILE` → `board.profile` → classic.
 
+**32-bit CPUs (December 2026).** `--target i686 | armv7 | armv7m | armv6m | riscv32` combines with classic and rtos
+(`--target rtos+armv7m`, `// fascon-target: rtos+riscv32`). generic-os and hpc are built on 64-bit Ids and 64-bit virtual
+address reservations and cannot be combined with a 32-bit CPU (**F2107**). See 3.1 and "32-bit targets" in SPEC-1.0.md.
+
 ## 2. Language additions
 
 `Result<T, E>` and `?`; `catch_fault { .. }` (latched faults → `Result<T, FaultError>` with local cleanup); `user [u8; N]` /
 `user Str` with one-time `copy_from_user(buf)?` (F3101 double read); `#[syscall(N)]` / `#[trap]`; `dma own T`
 (`dma_alloc` / `submit_dma` / `complete_dma`, F3401–F3403); `bind_mmio(Regs, addr)` (F3404); `atomic { .. }` (F3201);
-`rcu_read { .. }` (F3202); the Sleep effect (F3203); `#[secret]` (F3301–F3304); `#[on_drop(f)]` (F3505), `#[no_column]`,
+`rcu_read { .. }` (F3202); the Sleep effect (F3203); `#[secret]` (F3301–F3304; with `select`, `declassify`, `random_bytes` and
+crypto mode, F3305–F3307: see "Constant-time cryptography" in SPEC-1.0.md); `#[on_drop(f)]` (F3505), `#[no_column]`,
 `#[stable_abi]` (F3502; **Id<@a> fields are F3501**); `#[asm(..)]` and `extern "C"` (F3503, F3601); `import a::b;`
 (F3701–F3703); `gc_arena` (section 5). Drop order for types with both `#[on_drop]` and `#[secret]`: **1. on_drop →
 2. volatile zeroing + barrier → 3. free**.
@@ -40,6 +45,44 @@ Selection order: `// fascon-target:` in the file → `--target` / `--profile` �
 
 32-bit Ids, arenas in `.fascon_arena`, recursion rejected (F3001, Tarjan over the call graph including function-pointer
 candidates), and `fascon stack` proves the worst-case stack from GCC `-fcallgraph-info=su,da`.
+
+### 3.1 32-bit CPUs (ILP32, December 2026)
+
+Most microcontroller RTOSes run on 32-bit CPUs (Cortex-M, RV32). `--target armv6m | armv7m | riscv32` (and their `rtos+`
+combinations) and, for PCs, `--target i686 | armv7` make C in which usize, isize and pointers are 4 bytes.
+
+| CPU | `--target` value (aliases) | Vectors | popcount / ctz | C compiler of `fascon stack` |
+|---|---|---|---|---|
+| IA-32 (Pentium 4 or later) | `i686` (`i386`, `i586`, `ia32`, `x86-32`) | 128-bit SSE2 (SWAR with `-mno-sse`) | POPCNT when present, BSF | `gcc -m32 -msse2 -mfpmath=sse` |
+| ARMv7-A (Cortex-A7 / A9 / A15) | `armv7` (`armv7a`, `armhf`, `cortex-a9`, ...) | 128-bit NEON (float adds in scalar VFP), SWAR without NEON | RBIT + CLZ, SWAR popcount | `arm-none-eabi-gcc -march=armv7-a` |
+| ARMv7-M (Cortex-M3 / M4 / M7) | `armv7m` (`thumbv7em`, `cortex-m4`, ...) | SWAR | RBIT + CLZ, SWAR popcount | `arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb` |
+| ARMv6-M (Cortex-M0 / M0+) | `armv6m` (`thumbv6m`, `cortex-m0`, ...) | SWAR | SWAR (no CLZ, no RBIT) | `arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb` |
+| RV32 (I / IMAC / GC) | `riscv32` (`rv32i`, `rv32imac`, `rv32gc`, ...) | SWAR (the V extension is not used) | instructions with Zbb, SWAR otherwise | `riscv32-unknown-elf-gcc` or `riscv64-unknown-elf-gcc -march=rv32imac -mabi=ilp32` |
+
+- **Arenas and Ids.** Ids are the same uint32_t "generation 32-K | index K" as on 64-bit targets, with K ≤ 20 on 32 bits (at
+  least 12 generation bits). A capacity above 2^20 is **F2105**; one table above PTRDIFF_MAX (2^31 − 1 bytes) or all tables
+  above 2 GiB is **F2106** (both at compile time).
+- **Bit columns and scan functions.** A 64-slot word is handled as two uint32_t halves with no 64-bit shifts. A filtered bulk
+  update chooses per half: 0 → skipped / all ones → unmasked / 1–3 bits → sparse (ctz and h & (h − 1)) / 4+ bits → dense.
+  The dense path of CPUs without SIMD is a branch-free scalar loop whose lane masks are `0 - ((h >> j) & 1)`. i686 has 8
+  general registers, so the sum and pick scan functions unroll into 2 accumulators instead of 4 to avoid spills.
+- **Overflow and the latch.** The flags of the 32-bit `__builtin_add_overflow` go straight into the latch `_flt` and stop
+  at the commit point. Only u64 / i64 values use a register pair (sums keep the existing form that adds 32-bit halves and
+  recombines them at the end).
+- **`fascon stack`** measures frames with a GCC for the 32-bit ABI of that CPU and prints an `ABI:` line, for example
+  `ABI: 32-bit ILP32, 4-byte pointers (armv7m: arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -ffreestanding)`; functions outside
+  the unit (the platform layer and libgcc / libatomic entry points such as `__aeabi_uldivmod` or `__atomic_load_8`) get a
+  budget (512 B by default).
+- **Microcontrollers without a C library.** With `-DFASCON_STUB_LINUX_USER` the reference platform layer
+  `bsp/portable-stub/fascon2_plat_stub.c` uses Linux system calls only (`_start` calls `fascon_stub_start()`), so Cortex-M0 /
+  M3 and RV32I / IMAC ELFs run directly on qemu-arm / qemu-riscv32 (the tests compare the output of 34 programs with 64 bits
+  this way). On 32 bits only, the `FASCON2_FREESTANDING` part of the runtime places weak libatomic entry points
+  (`__atomic_load_8` and so on, only for sizes the CPU has no instructions for); they mask interrupts around a plain access,
+  which is indivisible on one core. A board with several such cores replaces them with strong definitions (a hardware
+  spinlock and the like) in its board layer.
+- **Not combined:** generic-os and hpc (F2107). Multi-core (`spawn_on`, per-core arenas) on 32-bit bare metal needs a board
+  BSP that provides each core with a thread pointer (`__aeabi_read_tp` on ARM, `tp` on RISC-V); the reference platform layer
+  is single-core.
 
 ## 4. generic-os
 
@@ -152,9 +195,28 @@ Generated C of existing programs against the original 1.0.0 executable: 84/84 id
 `tests/run_tests.py --qemu`: all pass (GC tests on the PC and on QEMU, error tests F2621–F2625 /
 F3501 / F3505, HAL, generic-os BSP, guard-page overflow, board packages on raspi3b and virt).
 
+32-bit CPUs (December 2026): `tests/ok` with `--target i686` (`gcc -m32`) and `--target armv7` (qemu-arm) gives the 64-bit
+output (44 programs; the 7 others are the intended errors: F2107 for generic-os / hpc and F2105 for a capacity of 2^21).
+34 programs, GC, library and universal-OS syntax included, give the same output on Cortex-M0 / M3 and RV32I / IMAC without
+a C library. The latch harness, the column test and the overflow panic run on i686 and armv7; `fascon stack` on i686,
+armv7m and riscv32 (ELF32). The 64-bit generated C of existing programs is unchanged (243 programs × 11 modes). New error
+codes: **F2105** (capacity above 2^20 on 32 bits), **F2106** (a table beyond the 32-bit address space), **F2107** (a 32-bit
+CPU with generic-os / hpc).
+
+Cryptography (December 2026): `tests/ok/crypto_kat.fsc` (NIST ACVP for FIPS 202 / 203 / 204, RFC 7748, RFC 8439, GCM) prints
+the same on x86-64, AArch64, i686, armv7, Cortex-M0 / M3, RV32 and on rtos / generic-os / hpc; on QEMU the API round trips use
+RNDR (AArch64 generic-os, `-cpu max`) and RDRAND (x86_64 virtual BIOS), and on cortex-a72 without RNDR `random_bytes` returns
+EIO. The stack wiping is checked with a probe (gcc / clang, ASan + UBSan), and `fascon stack lib/crypto/ml_kem.fsc --target
+armv7m --limit 16384` proves 5,896 bytes. Programs without `crypto::` keep their generated C (246 programs × 11 modes).
+
 ## 9. Not done / not verified
 
 Concurrent marking with a write barrier for shared gc arenas; boot on physical Raspberry Pi boards and RISC-V hardware (QEMU
 raspi3b, and since 2026-11 the RISC-V board boots 4 harts on QEMU virt); interrupts / tasks / EL0 in the generic BSP; real page
 tables behind the `f20_aspace` process tables of generic-os (EL0 / ring 3 tasks have per-ASID / per-CR3 page tables since
-2026-11); the macOS executable is cross-compiled and was not run; the Windows one was run only under Wine.
+2026-11); the macOS executable is cross-compiled and was not run; the Windows one was run only under Wine. The 32-bit CPUs
+were checked on QEMU user mode (qemu-arm, qemu-riscv32) and with `-m32` on x86-64 only, not on real microcontrollers or
+boards; 32-bit bare-metal multi-core and generic-os / hpc on 32 bits are out of scope (3.1). Cryptography: constant time was reviewed in the generated C, not
+measured statistically (dudect and the like); power / electromagnetic side channels and fault injection are out of scope; the
+random sources were run as RNDR / RDRAND under QEMU only, and microcontroller TRNGs are expected to replace the weak hook
+`fascon_plat_csprng_fill` in a board port (portable-stub defaults to -1 = EIO).

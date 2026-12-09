@@ -94,6 +94,7 @@ let w = @parts.reclaim_wait(f);            // 待つ。Sleep 効果
 | F2706 | 別の gpu_arena のハンドル・引換券、引換券の代わりの整数やハンドル、gpu_arena でない表の `GpuBuf<@x>`、`for id in @g`、Id の操作（get・contains・validate など） |
 | F2707（警告） | gpu_arena のあるプログラムを `--gpu=off` でコンパイルした |
 | F0382 | `dispatch` や `free` のあとにハンドルを使った |
+| F0507 | ハンドルが参照を通して `dispatch` や `free` に届いた: 借りた引数（`h: &GpuBuf<@g>`）や Option の場所の束縛（`if let Some(h) = slot`）。値で受け取るか、`slot.take()` で場所から取り出す（`ERRATA-1.0.md` の 5） |
 
 ### 3.3 プラットフォームの API
 
@@ -127,6 +128,10 @@ FASCON_GPU_KERNEL(1) {
 ### 3.5 `--gpu=off`
 
 `--gpu=off`（FASCON_GPU=off）は `FASCON2_GPU_OFF` を定義します。dispatch は登録されたカーネルを呼んだコアでその場で走らせ（登録が無ければ何もしない）、完了済みの引換券を返します。`fascon_plat_gpu_*` は呼ばず、スレッドのライブラリも要りません。コンパイラは gpu_arena ごとに 1 回警告します（F2707）。
+
+### 3.6 量子ビットへの横展開
+
+同じ仕組み（全コアで 1 つの表・移動専用のハンドル・コピーできる引換券・`fascon_plat_*` のフック・`--*=off` のスタブ）を量子ビットへ広げたのが `qpu_arena`（`Qubit<@q>`・`QReg<@q, N>`・`QpuFence<@q>`）で、複製不可能定理をコンパイル時に強制します。`SPEC-1.0-QPU.ja.md` にあります。
 
 ## 4. `--target hpc`
 

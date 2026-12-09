@@ -116,6 +116,10 @@ fn sites(s: &Sema, body: &Block) -> (Vec<(Span, String, String)>, Vec<(Span, Str
                     let n = &s.t.arenas[*a].name;
                     io.push((e.span, format!("gpu_arena `{}` の gpu_dispatch / reclaim", n), format!("gpu_dispatch / reclaim on the gpu_arena `{}`", n)));
                 }
+                MethodKind::QpuAlloc(a) | MethodKind::QpuGate(a, _) | MethodKind::QpuMeasure(a) | MethodKind::QpuReset(a) | MethodKind::QpuDispatch(a) | MethodKind::QpuReclaim(a) | MethodKind::QpuReclaimWait(a) | MethodKind::QpuAllocReg(a, _) | MethodKind::QpuGateAt(a, _, _) | MethodKind::QpuMeasureReg(a, _) | MethodKind::QpuResetReg(a, _) => {
+                    let n = &s.t.arenas[*a].name;
+                    io.push((e.span, format!("qpu_arena `{}` の QPU の操作（量子ビット・ゲート・測定・回路の実行）", n), format!("a QPU operation on the qpu_arena `{}` (qubits, gates, measurement, circuit runs)", n)));
+                }
                 MethodKind::MmioFill(_) | MethodKind::MmioPut(_) | MethodKind::MmioFillRect(_) => io.push((e.span, "MMIO の一括書き込み".to_string(), "a bulk MMIO write".to_string())),
                 MethodKind::ArenaAlloc(a) if s.t.arenas[*a].gc => {
                     let n = &s.t.arenas[*a].name;

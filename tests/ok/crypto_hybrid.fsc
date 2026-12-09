@@ -1,0 +1,114 @@
+// crypto::hybrid_kem（TLS 1.3 の X25519MLKEM768）を OpenSSL と突き合わせる: クライアントの key_share、OpenSSL が作った
+// ServerHello の key_share からの共有の秘密、決まった種での server_encaps（OpenSSL で開けて確かめた値）、往復、入力の検査
+// crypto::hybrid_kem (TLS 1.3 X25519MLKEM768) checked against OpenSSL: the client key_share, the shared secret from a
+// ServerHello key_share OpenSSL made, server_encaps with a fixed seed (values opened and checked with OpenSSL), the round
+// trip and the input checks
+
+import crypto::hybrid_kem;
+import crypto::sha3;
+
+const HEXD: [u8; 16] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66];
+
+// OpenSSL が作った ServerHello の key_share（暗号文 1088 || 一時的な X25519 の公開鍵 32）の 64 ビットの語 / the words of a
+// ServerHello key_share OpenSSL made (ciphertext 1088 || ephemeral X25519 public key 32)
+const SERVER_SHARE: [u64; 140] = [
+    0xcc4c35dde126bb63, 0x6899b925bba68a8c, 0xcd02bc520ea39f95, 0xcc5c9c7bc1634baf,
+    0x3eee982aaca0d65c, 0x13b1617e9fcf69fb, 0xa3b87ee943de3791, 0xf9ee9e5f38a43b96,
+    0xccbafb8ae7609915, 0x1b0404346a581299, 0xb05b93ab864b6cc1, 0xc2393ef28e48f6a3,
+    0x6104706ea0f996fe, 0xc2be35b6dfab4165, 0x8ef282a689b937d0, 0x7f8b5e92428e9c55,
+    0xdbc1282778e05c00, 0x9aa0914230d26868, 0x6bda30fd7ea382ab, 0x367e6d5b80edccea,
+    0x4fe7ea3366cd8aa3, 0x9ad6fe01fe3bdbe3, 0xb4d02d75abaa3807, 0x77809fb67e9a31b0,
+    0xdc7bf4e07b8def74, 0x20ed67255221e294, 0xbda8efffdf1508c4, 0x346e1cbde4074594,
+    0x3d3e211b4514c364, 0xdcfe54b9e1538009, 0x82226b486825a862, 0xc2a3827479c09212,
+    0x11dad4fcbd416072, 0xcabf3a42669088cf, 0xdeaebb0b99f83387, 0x7755b11769a4e2ef,
+    0xca45568c5e8a9986, 0x97d95bbcb2c7452e, 0x5244edbeac540a8e, 0xd0909b94bcd8a71c,
+    0xe391987f75328fa6, 0xf08e71d1da0a9fdc, 0x5bda26c7a1f3c27e, 0x4269b32585b9ac29,
+    0x0b4bc81bd1d130a5, 0x677d8403b306413a, 0xba04fecb0560cc6b, 0xf38441f603c661ef,
+    0x15fbe0b7636b8261, 0x029efff527155e03, 0x41e0b3c4769676c9, 0xb0e91b6835695fc6,
+    0x8b45cf1423301ac1, 0x8d96cb15a75cde33, 0xce2965d2f0c8443a, 0x1c5ffa9292b90a20,
+    0xa7150d949644c4d0, 0x7242f1fca122c763, 0x83471199bd4b2b3a, 0x4e1aca79ce19ac3d,
+    0x52585c51e3f8c5f4, 0x09d767d327eee216, 0x805ab1dcd62441fa, 0xb4d5405a2471f12c,
+    0x592ade59c4f8ca84, 0x87b0d5f94e53ba5e, 0x8d08566d9e83b476, 0x13a890293dd52a46,
+    0xdfb931689b9fb0ba, 0xc64a09670e9c1c8b, 0xbf37ee8a003f6c8f, 0xd0da4eeb69829007,
+    0x847d438c2aeaa612, 0xe052fa06c8d9030f, 0x96a235add092c342, 0x2e3ee22d373e32e1,
+    0x34016ce612afe9bc, 0x57c3b309aa232919, 0xdcddf3f4721d75f0, 0xb0e6e20f4313b25a,
+    0x368ac8ab27ad743a, 0x1724fb5ed2637734, 0xe17314e5d465120c, 0xb5e32b7488a6092a,
+    0x533727dde2d9f7c5, 0x7a91d963f030b79f, 0x74f867b3650147a4, 0x1255f3d2a48f9613,
+    0x2dbb6469941463c7, 0x5fe6924458e4cfec, 0x7a3f4a65999ee020, 0x0a40b04abd797e5d,
+    0xa2bbda1ed9c6542b, 0x60a146854ca1610d, 0x48e549a5772f11be, 0x99cf474ddefef5ca,
+    0xb7d85e844708f87a, 0x278e5ff4460a9d14, 0x7a7af7228df92639, 0x684102fbb3c1759f,
+    0xc8580e2a980f08f8, 0xc67b02750c9c0d79, 0x882aeb1fcde8b4c5, 0x98aa4035739aa7f1,
+    0xbe5434bf106f661b, 0xd3f138e85a3c06e7, 0xe1b05ff6bfaabbad, 0x811b2fbac7ec31e4,
+    0x20c470ba9aae3e7a, 0xc4e1ac8ca21aa368, 0xb3ccf110c12f296d, 0x489da8354eed9640,
+    0x24495d4bdae8cdca, 0x4bb38966ac15a37b, 0x62fec650e203f4bc, 0x4b748912e587f500,
+    0x2d10df729e00bf5c, 0x492dc6f3c1a7cc77, 0x30769655acf3075f, 0x64a1c87a4a909a21,
+    0xd860b6349e1a4bd6, 0x3440936fb67f2fa3, 0x648164a66c95eb0d, 0xdfb1f3b38323e475,
+    0x5e0f3b87268b70f9, 0x5afc32dee8e6c6f5, 0x6ab1c6c8dd6cc205, 0xc809405da312b9c3,
+    0xe6f2c47516396303, 0xadb564a0697bd099, 0xa40dea65e43a8f13, 0x209872114561e075,
+    0xac852b5171b5d6ae, 0x1738d598a5f9decb, 0x595217a73da98f26, 0x2a9af99604d95e83,
+    0x8d6ae0889de2d3e0, 0x1db737fb738978a3, 0x7aede243cbf8a032, 0x5e36c891f27eb235,
+];
+
+// 秘密（共有の秘密など）も、検査のためにダイジェストを公開して表示する / show the SHA3-256 digest, released for the test
+// (for shared secrets too)
+fn digest(label: Str, b: &[u8]) {
+    let mut h: [u8; 32] = [0; 32];
+    sha3::sha3_256(b, &mut h);
+    put(label);
+    put(" ");
+    let mut line: [u8; 64] = [0; 64];
+    for i in 0..32 {
+        let v = declassify(h[i]);
+        line[2 * i] = HEXD[(v >> 4) as usize];
+        line[2 * i + 1] = HEXD[(v & 15) as usize];
+    }
+    put_bytes(&line);
+    put("\n");
+}
+
+fn main() {
+    let seed: [u8; 96] = [0x01, 0x04, 0x07, 0x0a, 0x0d, 0x10, 0x13, 0x16, 0x19, 0x1c, 0x1f, 0x22, 0x25, 0x28, 0x2b, 0x2e, 0x31, 0x34, 0x37, 0x3a, 0x3d, 0x40, 0x43, 0x46, 0x49, 0x4c, 0x4f, 0x52, 0x55, 0x58, 0x5b, 0x5e, 0x07, 0x0c, 0x11, 0x16, 0x1b, 0x20, 0x25, 0x2a, 0x2f, 0x34, 0x39, 0x3e, 0x43, 0x48, 0x4d, 0x52, 0x57, 0x5c, 0x61, 0x66, 0x6b, 0x70, 0x75, 0x7a, 0x7f, 0x84, 0x89, 0x8e, 0x93, 0x98, 0x9d, 0xa2, 0x09, 0x14, 0x1f, 0x2a, 0x35, 0x40, 0x4b, 0x56, 0x61, 0x6c, 0x77, 0x82, 0x8d, 0x98, 0xa3, 0xae, 0xb9, 0xc4, 0xcf, 0xda, 0xe5, 0xf0, 0xfb, 0x06, 0x11, 0x1c, 0x27, 0x32, 0x3d, 0x48, 0x53, 0x5e];
+    let mut share: [u8; 1216] = [0; 1216];
+    let mut sk = hybrid_kem::HybridSecret { dk: [0; 2400], x: [0; 32] };
+    hybrid_kem::client_keygen_internal(&mut share, &mut sk, &seed);
+    digest("client key_share (ek || X25519 public key) sha3-256", &share);
+    let mut srv: [u8; 1120] = [0; 1120];
+    for i in 0..1120 {
+        srv[i] = ((SERVER_SHARE[i >> 3] >> (((i & 7) * 8) as u64)) & 0xff) as u8;
+    }
+    let mut ss: [u8; 64] = [0; 64];
+    let r = hybrid_kem::client_decaps(&sk, &srv, &mut ss);
+    print_int(if r.is_ok() { 1 } else { 0 });
+    digest("shared secret from the OpenSSL key_share sha3-256", &ss);
+    let s2: [u8; 64] = [0x04, 0x15, 0x26, 0x37, 0x48, 0x59, 0x6a, 0x7b, 0x8c, 0x9d, 0xae, 0xbf, 0xd0, 0xe1, 0xf2, 0x03, 0x14, 0x25, 0x36, 0x47, 0x58, 0x69, 0x7a, 0x8b, 0x9c, 0xad, 0xbe, 0xcf, 0xe0, 0xf1, 0x02, 0x13, 0x06, 0x19, 0x2c, 0x3f, 0x52, 0x65, 0x78, 0x8b, 0x9e, 0xb1, 0xc4, 0xd7, 0xea, 0xfd, 0x10, 0x23, 0x36, 0x49, 0x5c, 0x6f, 0x82, 0x95, 0xa8, 0xbb, 0xce, 0xe1, 0xf4, 0x07, 0x1a, 0x2d, 0x40, 0x53];
+    let mut sh: [u8; 1120] = [0; 1120];
+    let mut sss: [u8; 64] = [0; 64];
+    let re = hybrid_kem::server_encaps_internal(&share, &mut sh, &mut sss, &s2);
+    print_int(if re.is_ok() { 1 } else { 0 });
+    digest("server key_share (ct || X25519 public key) sha3-256", &sh);
+    digest("server shared secret sha3-256", &sss);
+    let mut ssc: [u8; 64] = [0; 64];
+    let rc = hybrid_kem::client_decaps(&sk, &sh, &mut ssc);
+    print_str("round trip");
+    print_int(if rc.is_ok() && declassify(ssc == sss) { 1 } else { 0 });
+    // 法の検査に通らない ek（係数が q 以上） / an ek failing the modulus check (a coefficient at least q)
+    let mut bad: [u8; 1216] = [0; 1216];
+    for i in 0..1216 {
+        bad[i] = share[i];
+    }
+    bad[0] = 0xff;
+    bad[1] = 0x0f;
+    let rb = hybrid_kem::server_encaps_internal(&bad, &mut sh, &mut sss, &s2);
+    print_str("ek failing the modulus check");
+    print_int(match rb { Ok(_) => 0, Err(e) => e.code() });
+    // X25519 の公開鍵が 0（小さな位数の点） / an all-zero X25519 public key (a low-order point)
+    for i in 0..2 {
+        bad[i] = share[i];
+    }
+    for i in 0..32 {
+        bad[1184 + i] = 0;
+    }
+    let rz = hybrid_kem::server_encaps_internal(&bad, &mut sh, &mut sss, &s2);
+    print_str("low-order X25519 point");
+    print_int(match rz { Ok(_) => 0, Err(e) => e.code() });
+}

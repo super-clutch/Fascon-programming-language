@@ -73,6 +73,7 @@ fascon explain <file> [--line N] [--code F2101]
 fascon fix <file> [--in-place]         検証済みの自動修正（既定の出力: <名前>.fixed.fsc）
 fascon regions <file>                  リージョンの確定結果、アリーナごとの Id の分け方（K）と寿命、検査の扱い
 fascon run <file> [--screenshot out.png] [--cpu native|baseline]
+fascon stack <file> [--target T] [--limit バイト] [--ext-budget バイト]   スタックの最大消費量の証明（main のないファイルはすべての関数を入口として）
 fascon qemu <file> [--target x86_64|aarch64] [--headless] [--screenshot out.png] [--frames N] [--timeout 秒] [--build-only] [--cc gcc|clang]
 fascon bios <file> [--target x86_64|aarch64]   1 つのソースから x86_64 と AArch64 の仮想 BIOS の像（*.bios.bin）を作る
 fascon example [kernel|gui|dual|bios|rust|app] [--out <file>]
@@ -83,7 +84,7 @@ fascon doctor
 fascon lsp                             言語サーバー（stdio）
 ```
 
-共通オプション: `--lang ja|en`、`--engine auto|1|0.1`、`--out-dir <dir>`、`--ptr-bits 32|64`、`--columns on|mirrored|off`、`--nontemporal auto|on|off`、`--fast-math`、`--gpu=on|off`、`--target x86_64|aarch64|portable|rtos|generic-os|hpc`、`--topology cores=N,smt=K,numa=M`、`--reframing rust|off`、`--emit-strict-fascon`（`--名前=値` の形でも書けます）。
+共通オプション: `--lang ja|en`、`--engine auto|1|0.1`、`--out-dir <dir>`、`--ptr-bits 32|64`、`--columns on|mirrored|off`、`--nontemporal auto|on|off`、`--fast-math`、`--gpu=on|off`、`--target x86_64|aarch64|portable|rtos|generic-os|hpc|i686|armv7|armv7m|armv6m|riscv32`（`rtos+armv7m` のように `+` でつなげる）、`--topology cores=N,smt=K,numa=M`、`--reframing rust|off`、`--emit-strict-fascon`（`--名前=値` の形でも書けます）。
 
 - `--target x86_64|aarch64|portable`（既定 portable。環境変数 `FASCON_TARGET`）: `port_io` の読み書きの C の形。`x86_64` は `in` / `out` 命令（`com1 = c;` → `out dx, al`）、`aarch64` はコンパイラが MMIO へ写す（COM1 → PL011）、`portable` は両方と PC 実行を `#if` で選ぶ。`fascon qemu` では起動先も決まります（x86_64 / aarch64 は Fascon の仮想 BIOS）。
 - `--reframing rust|off`（既定: ファイル先頭の `#![reframing(rust)]` に従う。環境変数 `FASCON_REFRAMING`）: ふつうの Rust の構文を Fascon へ書き換えてからコンパイルする（docs/SPEC-1.0-EXT.ja.md §6）。
@@ -93,7 +94,10 @@ fascon lsp                             言語サーバー（stdio）
 - `--nontemporal auto|on|off`（既定 auto。環境変数 `FASCON_NONTEMPORAL`）: 完全列化の列への一括上書きのループ（本体がすべて `@a[id].f = 値;`）で非時間的ストア（x86-64 の MOVNTI など）を使うか。`auto` は列が 8 MiB 以上で、表が割り込みハンドラ・タスクと共有されず、後ろの文（次のループまで）が同じ列を読まないときだけ。`on` はいつも（大きな表の列の走査にプリフェッチも）。どちらもループの出口に `F20_SFENCE()` を置きます。`off` は使いません（docs/PERF-1.0.ja.md の 5-4）。
 - `--fast-math`（環境変数 `FASCON_FAST_MATH=1`）: プログラム全体を `#[fast_math]` として扱う。浮動小数点の総和と最小 / 最大の選択が、f32 / f64 の完全列化の列の上の並列レーン（4 本のベクトル累計・IEEE-754 の順序の鍵）で走ってよくなります。付けなければ `#[fast_math]` を付けたループと関数だけで、ほかは書いた順のままビット一致です（docs/SPEC-1.0-HPC.ja.md §1）。
 - `--gpu=on|off`（既定 on。環境変数 `FASCON_GPU=off`）: `off` では `gpu_arena` の dispatch が呼んだコアでその場で走り（`FASCON_GPU_KERNEL(番号)` で登録した C の関数。無ければ何もしない）、すぐ完了します。生成 C は `fascon_plat_gpu_*` を呼びません（警告 F2707）。`fascon run` はソースの隣の `<名前>.gpu.c` を一緒にビルドします（docs/SPEC-1.0-HPC.ja.md §3）。
+- `--qpu=on|off`（既定 on。環境変数 `FASCON_QPU=off`）: `off` では `qpu_arena` がスタブで動きます（ゲートは何もせず、測定はいつも 0、dispatch は `FASCON_QPU_CIRCUIT(番号)` の回路を呼んだコアでスタブの上でその場で走らせる）。生成 C は `fascon_plat_qpu_*` を呼ばず、状態ベクトルのシミュレータはリンクされません（警告 F2713。qpu_arena に `#[allow(qpu_stub)]` を付けると消える）。`fascon run` はソースの隣の `<名前>.qpu.c`（量子回路）を一緒にビルドし、PC では最大 16 量子ビットのシミュレータが動きます（状態の約 1 MiB は最初の alloc のときに確保）。環境変数 `FASCON_QPU_SEED`（10 進か 0x の 16 進）で測定の乱数を固定できます（同じ種なら OS・CPU が違っても同じ結果）。環境変数 `FASCON_QPU_LIB` に共有ライブラリ（Linux は .so、macOS は .dylib、Windows は .dll）を指すと、`fascon_plat_qpu_*` と同じ名前の関数をそこから読み込み、17 量子ビット以上の計算などをそちらへ任せます（docs/SPEC-1.0-QPU.ja.md の §8）。
 - `--target hpc`（または `// fascon-target: hpc`）と `--topology cores=N,smt=K,numa=M[,layout=adjacent]`（または `// fascon-topology: ..`。既定 cores=128 smt=2 numa=8）: HPC のプロファイル。64 ビット Id、どの表も 2 MiB 境界（MADV_HUGEPAGE）、main と spawn_on の入口でコアを物理コアへピン留めし、コアごとのメモリをそのコアの NUMA ノードへ固定し、F3901〜F3903 を検査します。`fascon regions` に計算ノードの形とコアごとの役割が出ます（docs/SPEC-1.0-HPC.ja.md §4）。
+- `--target i686|armv7|armv7m|armv6m|riscv32`（または `// fascon-target: i686`、`rtos+armv7m` のような組み合わせも。環境変数 `FASCON_TARGET`）: 32 ビットの CPU（ILP32: usize・isize・ポインタが 4 バイト）向けの C。生成 C は `--ptr-bits 32` の C の先頭に `#define FASCON2_ILP32 1` と `#define FASCON2_CPU32_<CPU> 1` を足したもので、ランタイムが 32 ビットの走査関数（ビット列の語を uint32_t の半語 2 つで扱う・SSE2 / NEON の 128 ビットか SWAR・i686 は累算器 2 本）を選びます。1 アリーナは 1,048,576 スロットまで（F2105）、表は 32 ビットの番地空間の中（F2106）、generic-os と hpc とは組み合わせられません（F2107）。`fascon regions` の 1 行目にターゲットのビット幅、`fascon stack` に 32 ビットの ABI（`ABI:` の行）が出ます。`fascon run` は i686 を `cc -m32` で（32 ビットの libatomic があれば `-latomic` も）、armv7 を `arm-linux-gnueabihf-gcc` か clang で作り（ARM でない PC では qemu-arm で動かす）、Cortex-M（armv7m・armv6m）と RV32（riscv32）はベアメタルなので `fascon build` の C を `bsp/portable-stub` かボードの BSP と一緒にビルドします。別名は `i386`・`ia32`・`armhf`・`cortex-m4`・`cortex-m0`・`rv32imac` など（`fascon dict -- --target`。docs/SPEC-1.0.ja.md の「32 ビットのターゲット」、docs/SPEC-1.0-UNIVERSAL.ja.md の 3.1）。
+- 暗号: `import crypto::sha3;`（ほかに `aead`・`x25519`・`ml_kem`・`ml_dsa`・`hybrid_kem`・`ffi_bridge`）で、埋め込みの定数時間のライブラリを取り込み、そのプログラムは暗号モードになります。`#[secret]` の値をふつうのコードのまま追い、秘密どうしの `==` は定数時間になり、秘密に依存する分岐・添字・除算と `declassify(v)` のない公開を F3302・F3305・F3306・F3307 で知らせます（F3305 には `fascon explain` が `select` の書き換えを出す）。`random_bytes(&mut buf)?` はプラットフォームの暗号論的乱数（`fascon_plat_csprng_fill`。乱数源のないボードでは EIO）。`fascon stack lib/crypto/ml_kem.fsc --target armv7m --limit 16384` でライブラリのスタックを Cortex-M3 について証明できます。`crypto::ffi_bridge` で C のライブラリとつなぐときは、生成 C を `bsp/ffi/fascon_ffi_mbedtls.c`（`-lmbedcrypto`）か `bsp/ffi/fascon_ffi_bearssl.c`（`-lbearssl`）と `-Ibsp/ffi` でビルドします。docs/SPEC-1.0.ja.md の「定数時間の暗号」。
 - `--cpu native|baseline`（`fascon run`、既定 native）: `native` は生成 C を `-march=native`（x86-64）/ `-mcpu=native`（AArch64）でコンパイルし、列の走査がその PC の最も広いベクトル（AVX2 / AVX-512 / NEON）を使います。フラグを受け付けないコンパイラなら、フラグなしでやり直します。`baseline` はアーキテクチャの基本の命令だけ（x86-64 なら SSE2）で、古い CPU でも動く実行ファイルになります。
 
 ### どちらのエンジンで処理されるか
@@ -155,6 +159,13 @@ x86_64 の起動は `qemu-system-x86_64 -M pc -m 2G -bios <bin> -nic none -no-re
 | `FASCON PANIC 0x0014` | `gpu_arena` の dispatch ができなかった: その番号のカーネルが登録されていない（`<名前>.gpu.c` の `FASCON_GPU_KERNEL(番号)`）か、プラットフォームがスロットの配列を受け付けなかった |
 | `[host] gpu: no kernel registered with id N` | ソースの隣の `<名前>.gpu.c` に `FASCON_GPU_KERNEL(N) { .. }` を足す（または `--gpu=off` で走らせる） |
 | F2705 / F2706 | gpu_arena の要素に own・Id・Str・bool・Option・参照・関数ポインタがある、または別の gpu_arena のハンドル・引換券を使った |
+| `FASCON PANIC 0x0015` | `qpu_arena`: 回路の dispatch ができなかった（その番号の回路が `<名前>.qpu.c` の `FASCON_QPU_CIRCUIT(番号)` に無い）、`FASCON_QPU_LIB` の共有ライブラリを読めない・関数が足りない（理由は直前の `[host] qpu:` の行）、または古い量子ビットのハンドル・同じ量子ビットへの 2 量子ビットのゲート（ふつうは移動検査が先に止める） |
+| `FASCON PANIC 0x0014`（qpu_arena） | レジスタの 2 量子ビットのゲート（`cx_at` など）で、実行時に制御と標的の添字が同じになった。別々の添字を渡す（同じ定数・同じ変数ならコンパイル時に F2715） |
+| `[host] qpu: no circuit registered with id N` | ソースの隣の `<名前>.qpu.c` に `FASCON_QPU_CIRCUIT(N) { .. }` を足す |
+| `alloc()`・`alloc_reg(N)` が None（PC） | PC のシミュレータが同時に持てる量子ビットは 16 本まで。使い終わった量子ビット・レジスタを measure / reset する。もっと要るときは `FASCON_QPU_LIB` で大きな計算エンジンを読み込む |
+| F2710 / F2711 / F2712 | qpu_arena・`QReg` の量子ビットの数（1〜4096、レジスタは表の容量まで、measure_reg は 64 本まで）・存在しないゲート、別の qpu_arena の量子ビット・レジスタ・引換券・for・`@q[h]`、量子ビットとレジスタの取り違え、量子ビットを構造体・アリーナ・own・チャネル・static に保存しようとした |
+| 警告 F2714 | 量子ビット・レジスタが measure も reset もされずに有効範囲を出た（早い return を含む）。自動的にリセットされるので漏れはしないが、結果が要らないなら出る前に `@q.reset(q)`（レジスタは `@q.reset_reg(r)`）と書く。`fascon explain ファイル --line 行 --code F2714` に差し込む 1 行が出る |
+| F2715 | `cx_at(&mut r, i, i)` のように、レジスタの 2 量子ビットのゲートで制御と標的が同じ定数・同じ変数 |
 | F3901 / F3902 / F3903（`--target hpc`） | 計算コアから I/O・動的な確保・写しの表ごとの作り直しが届く、または計算ノードの形の外のコア・NUMA ノード（`fascon regions` の HPC の節を見る） |
 
 ## 6. ソースからビルドする
@@ -164,4 +175,4 @@ cargo build --release                       # target/release/fascon（Rust 1.74 
 python3 tests/run_tests.py target/release/fascon --qemu
 ```
 
-`tests/run_tests.py` は、エラー検出・実行結果・列のテスト（`tests/cols/cols.fsc` を `--columns on`・`mirrored`・`off` で）・完全列化のテスト（`tests/ok/tsoa_*.fsc`。浮動小数点と条件付き一括更新のものも含め、`--columns` と `--nontemporal` のすべての組み合わせで）・条件付き一括更新の走査関数とスカラの模型の比較（-O2 と ASan / UBSan）・浮動小数点の出力（ビットの並み 40 万個）・gpu_arena の真似の ASan / UBSan と TSan・`--target hpc` の C と報告・`tests/cols/colfuzz.py` が作るランダムなプログラム（`--tsoa`・`--float`・`--rmw` のものも）をそれぞれの設定で走らせた比較（`--fuzz N`、既定 8 本）・例（PC での実行と、BIOS なし QEMU での起動）・厳格形の往復・`--target` ごとの C の形、`--qemu` では x86_64 と AArch64 の仮想 BIOS での起動（GUI の画面とキー入力を含む）を確かめます。既存のすべてのプログラム（例とテストを、列の既定・mirrored・off の 3 つのモードで）の生成 C が `tests/golden_c.json` に記録したものと同じか（注釈と空白を除く）は `python3 tools/compare_c.py` で、2 つの版の直接の比較は `python3 tools/compare_c.py <新しい fascon> <古い fascon> <file>...` で確かめられます。ベンチマークは `bench/RESULTS.md` を参照してください。
+`tests/run_tests.py` は、エラー検出・実行結果・列のテスト（`tests/cols/cols.fsc` を `--columns on`・`mirrored`・`off` で）・完全列化のテスト（`tests/ok/tsoa_*.fsc`。浮動小数点と条件付き一括更新のものも含め、`--columns` と `--nontemporal` のすべての組み合わせで）・条件付き一括更新の走査関数とスカラの模型の比較（-O2 と ASan / UBSan）・浮動小数点の出力（ビットの並み 40 万個）・gpu_arena の真似と qpu_arena の状態ベクトルのシミュレータの ASan / UBSan と TSan・`--target hpc` の C と報告・`tests/cols/colfuzz.py` が作るランダムなプログラム（`--tsoa`・`--float`・`--rmw` のものも）をそれぞれの設定で走らせた比較（`--fuzz N`、既定 8 本）・例（PC での実行と、BIOS なし QEMU での起動）・厳格形の往復・`--target` ごとの C の形、`--qemu` では x86_64 と AArch64 の仮想 BIOS での起動（GUI の画面とキー入力を含む）を確かめます。既存のすべてのプログラム（例とテストを、列の既定・mirrored・off の 3 つのモードで）の生成 C が `tests/golden_c.json` に記録したものと同じか（注釈と空白を除く）は `python3 tools/compare_c.py` で、2 つの版の直接の比較は `python3 tools/compare_c.py <新しい fascon> <古い fascon> <file>...` で確かめられます。ベンチマークは `bench/RESULTS.md` を参照してください。

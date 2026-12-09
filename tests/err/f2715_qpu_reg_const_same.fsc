@@ -1,0 +1,10 @@
+// expect: F2715
+// 定数の添字で制御と標的が同じ量子ビット（2 と 2）を指す
+// constant indices pick the same qubit (2 and 2) as control and target
+qpu_arena @qpu: Qubit[8];
+fn main() {
+    let reg = @qpu.alloc_reg(4).unwrap();
+    @qpu.h_at(&mut reg, 2);
+    @qpu.cz_at(&mut reg, 2, 2);
+    print_int(@qpu.measure_reg(reg) as i64);
+}

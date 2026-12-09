@@ -180,7 +180,7 @@
         },
         {
           "name": "storage.modifier.universal.fascon",
-          "match": "\\b(dma|user|shared|gc_arena|task_arena|dma_arena|gpu_arena|user_mem|chan|irq|syscall|trap)\\b"
+          "match": "\\b(dma|user|shared|gc_arena|task_arena|dma_arena|gpu_arena|qpu_arena|user_mem|chan|irq|syscall|trap)\\b"
         },
         {
           "name": "keyword.control.fascon",
@@ -220,7 +220,7 @@
       "patterns": [
         {
           "name": "support.type.universal.fascon",
-          "match": "\\b(Result|FaultError|Id|Dma|GpuBuf|GpuFence|Str|Option)\\b"
+          "match": "\\b(Result|FaultError|Id|Dma|GpuBuf|GpuFence|Qubit|QReg|QpuFence|Str|Option)\\b"
         },
         {
           "name": "storage.type.primitive.fascon",
@@ -244,7 +244,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.universal.fascon",
-          "match": "\\b(gc_collect|promote_to_gc|bind_mmio|dma_alloc|submit_dma|complete_dma|copy_from_user|copy_to_user|ct_eq|cpu_id|cpu_count|spawn_on|cpu_relax|schedule|sleep_until)\\b(?=\\s*\\()"
+          "match": "\\b(gc_collect|promote_to_gc|bind_mmio|dma_alloc|submit_dma|complete_dma|copy_from_user|copy_to_user|ct_eq|select|declassify|random_bytes|cpu_id|cpu_count|spawn_on|cpu_relax|schedule|sleep_until)\\b(?=\\s*\\()"
         },
         {
           "name": "support.function.builtin.fascon",
@@ -314,6 +314,17 @@
           "captures": {
             "1": {
               "name": "storage.type.gpu-arena.fascon"
+            },
+            "2": {
+              "name": "variable.other.region.arena.fascon"
+            }
+          }
+        },
+        {
+          "match": "\\b(qpu_arena)\\s+(@?[A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.qpu-arena.fascon"
             },
             "2": {
               "name": "variable.other.region.arena.fascon"

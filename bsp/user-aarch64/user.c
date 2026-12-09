@@ -74,3 +74,13 @@ void fascon_user_start(void) {
     fascon2_main();
     fascon_plat_exit(0);
 }
+
+#if defined(FASCON2_CRYPTO)
+/* ユーザープログラム（EL0 / Ring 3）にはエントロピー源を置かない（-1 → random_bytes は EIO）。鍵はカーネルで作って渡す
+ * user programs (EL0 / ring 3) get no entropy source (-1 → random_bytes is EIO); make keys in the kernel and hand them over */
+int fascon_plat_csprng_fill(uint8_t *buf, size_t len) {
+    (void)buf;
+    (void)len;
+    return -1;
+}
+#endif /* FASCON2_CRYPTO */

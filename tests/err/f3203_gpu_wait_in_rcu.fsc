@@ -9,7 +9,7 @@ fn main() {
         rcu_read {
             back = @g.reclaim_wait(f);
         }
-        if let Some(b) = back {
+        if let Some(b) = back.take() {
             @g.free(b);
         }
     }

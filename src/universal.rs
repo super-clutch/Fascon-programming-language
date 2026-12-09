@@ -9,9 +9,10 @@
 //!   writes, allocations and frees inside `rcu_read { }` (including calls of functions with those effects)
 //! - F3203: Sleep 効果の呼び出しを `rcu_read` / `atomic` / `#[trap]` の中で、または第二級参照が生きている間に行う
 //!   a Sleep call inside `rcu_read` / `atomic` / `#[trap]`, or while a second-class reference is live
-//! - F3301〜F3304: `#[secret]` の複製・出力（F3301）、秘密に依存する分岐・比較・番地（F3302）、asm のオペランド（F3303）、
-//!   `ct_eq` の型（F3304）/ copies and output of secrets, secret-dependent branches / comparisons / addresses, asm operands,
-//!   the operand types of `ct_eq`
+//! - F3301〜F3306: `#[secret]` の複製・出力（F3301）、秘密に依存する分岐・比較（F3302）、asm のオペランド（F3303）、
+//!   `ct_eq` / `select` の型（F3304）、添字（F3305）、/ と %（F3306）。暗号モードのプログラムでは secret.rs が代わりに調べる
+//!   copies and output of secrets, secret-dependent branches / comparisons, asm operands, the operand types of `ct_eq` /
+//!   `select`, indices, / and %; programs in crypto mode are checked by secret.rs instead
 //! - F3402: 構造体のフィールドに `dma own T` を直接置いた（`Option<dma own T>` にする）/ a bare `dma own T` struct field
 //! - F3501・F3502: `#[on_drop(f)]` の関数の形、`#[stable_abi]` のフィールドの型 / the shape of `#[on_drop(f)]` functions and the
 //!   field types of `#[stable_abi]` structs
@@ -96,6 +97,11 @@ pub static FAST_MATH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// `--gpu=off`: gpu_arena の dispatch を CPU のスタブで同期に実行する（fascon_plat_gpu_* を呼ばない。F2707 の警告）
 /// run gpu_arena dispatches synchronously on the CPU stub (no fascon_plat_gpu_* call; the F2707 warning)
 pub static GPU_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--qpu=off`: qpu_arena を状態ベクトルのシミュレータ・QPU へ出さず、スタブで動かす（fascon_plat_qpu_* を呼ばない。ゲートは
+/// 何もせず、測定はいつも 0、dispatch は登録した回路をスタブの上でその場で走らせる。F2713 の警告）
+/// run qpu_arena on a stub instead of the state-vector simulator or a QPU (no fascon_plat_qpu_* call; gates do nothing,
+/// measurements always give 0, dispatch runs the registered circuit in place on the stub; the F2713 warning)
+pub static QPU_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 型が（構造体・配列・Option・own・Result を通して）条件に合う型を含むか / whether a type contains (through structs,
 /// arrays, Option, own and Result) a type matching the predicate
@@ -201,7 +207,7 @@ fn direct_sleep(s: &Sema, e: &Expr) -> (bool, bool) {
         _ => {}
     }
     if let Some(k) = s.methods.get(&e.id) {
-        if matches!(k, MethodKind::TaskYield(_) | MethodKind::TaskExit(_) | MethodKind::ChanSend(_) | MethodKind::ChanRecvWait(_) | MethodKind::GpuReclaimWait(_)) {
+        if matches!(k, MethodKind::TaskYield(_) | MethodKind::TaskExit(_) | MethodKind::ChanSend(_) | MethodKind::ChanRecvWait(_) | MethodKind::GpuReclaimWait(_) | MethodKind::QpuReclaimWait(_)) {
             return (true, false);
         }
     }
@@ -367,7 +373,9 @@ fn struct_rules(s: &Sema, diags: &mut Vec<Diag>) {
                 }
                 id_in(&f.ty, 0)
             };
-            if info.stable_abi && has_id {
+            // 量子ビットを含むフィールドは F2712 だけを出す / a field holding a qubit gets F2712 only
+            let qubit = s.has_qubit(&f.ty);
+            if info.stable_abi && has_id && !qubit {
                 let d = s.t.display(&f.ty);
                 diags.push(
                     Diag::error(
@@ -383,7 +391,7 @@ fn struct_rules(s: &Sema, diags: &mut Vec<Diag>) {
                 );
             }
             // F3502: #[stable_abi] のフィールドは C の ABI で意味が固定された型だけ / only ABI-stable field types
-            if info.stable_abi && !has_id && !abi_stable(s, &f.ty, 0) {
+            if info.stable_abi && !has_id && !qubit && !abi_stable(s, &f.ty, 0) {
                 let d = s.t.display(&f.ty);
                 diags.push(
                     Diag::error(
@@ -458,6 +466,8 @@ struct Walk<'a, 'p> {
     secret: HashSet<BindId>,
     seen: HashSet<(u32, &'static str)>,
     fname: String,
+    /// 暗号モード（#[secret] の検査は secret.rs が行う） / crypto mode (secret.rs does the #[secret] checks)
+    crypto: bool,
 }
 
 impl<'a, 'p> Walk<'a, 'p> {
@@ -481,7 +491,8 @@ impl<'a, 'p> Walk<'a, 'p> {
                 }
             }
         }
-        Walk { s, info, diags: Vec::new(), rcu: Vec::new(), atomic: Vec::new(), trap: f.trap_v2, critical: Vec::new(), irq: f.irq.is_some(), refs, secret, seen: HashSet::new(), fname: f.name.clone() }
+        let crypto = crate::secret::crypto_mode(s);
+        Walk { s, info, diags: Vec::new(), rcu: Vec::new(), atomic: Vec::new(), trap: f.trap_v2, critical: Vec::new(), irq: f.irq.is_some(), refs, secret, seen: HashSet::new(), fname: f.name.clone(), crypto }
     }
 
     fn err(&mut self, d: Diag) {
@@ -577,7 +588,10 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             ExprKind::If { cond, .. } => self.branch_on(cond, "if"),
             ExprKind::While { cond, .. } => self.branch_on(cond, "while"),
-            ExprKind::Binary(op, l, r) => {
+            ExprKind::Binary(op, l, r) if !self.crypto => {
+                if matches!(op, BinOp::Div | BinOp::Rem) && (self.tainted(l) || self.tainted(r)) {
+                    self.f3306(e.span, op.text());
+                }
                 let cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or);
                 if cmp && (self.tainted(l) || self.tainted(r)) {
                     let (oj, oe) = if matches!(op, BinOp::And | BinOp::Or) { ("短絡評価（&& / ||）は分岐です", "short-circuit evaluation (&& / ||) is a branch") } else { ("比較の結果で分岐すると、かかる時間から値が漏れます", "branching on the comparison leaks the value through timing") };
@@ -592,16 +606,17 @@ impl<'a, 'p> Walk<'a, 'p> {
                     );
                 }
             }
-            ExprKind::Index(base, idx) => {
+            ExprKind::Index(base, idx) if !self.crypto => {
                 if self.tainted(idx) {
                     self.err(
-                        Diag::error("F3302", idx.span, "#[secret] の値を添字（番地の計算）に使っています（キャッシュの当たり外れから値が漏れます）", "a #[secret] value is used as an index (an address computation); cache timing would leak it")
-                            .hint("表を引く代わりに、全要素を定数時間で選ぶ（マスクして足す）書き方にしてください", "instead of a table lookup, select over every element in constant time (mask and add)"),
+                        Diag::error("F3305", idx.span, "#[secret] の値を添字（番地の計算）に使っています（キャッシュの当たり外れから値が漏れます）", "a #[secret] value is used as an index (an address computation); cache timing would leak it")
+                            .hint("表を引く代わりに、全要素を読んで `select(ct_eq(&k, &i), t[k], acc)` で選ぶ定数時間の書き方にしてください", "instead of a table lookup, read every element and pick with `select(ct_eq(&k, &i), t[k], acc)` in constant time")
+                            .note(e.span, "この表引き（全要素を読む select の引き方に直せます）", "this lookup (it can read every element and pick with select)"),
                     );
                 }
                 let _ = base;
             }
-            ExprKind::Assign { op: _, lhs, rhs } => {
+            ExprKind::Assign { op, lhs, rhs } => {
                 // rcu_read の中の書き込み（アリーナのスロット） / a write inside rcu_read (to an arena slot)
                 if let Some(&r) = self.rcu.last() {
                     if self.arena_root(lhs).is_some() {
@@ -609,8 +624,11 @@ impl<'a, 'p> Walk<'a, 'p> {
                     }
                 }
                 // 秘密の値を秘密でない場所へ写す / copying a secret into a non-secret place
-                if self.tainted(rhs) && !self.tainted(lhs) && !self.secret_move(rhs) {
+                if !self.crypto && self.tainted(rhs) && !self.tainted(lhs) && !self.secret_move(rhs) {
                     self.f3301_copy(rhs.span, "秘密でない場所への代入", "an assignment to a non-secret place");
+                }
+                if !self.crypto && matches!(op, Some(BinOp::Div) | Some(BinOp::Rem)) && (self.tainted(rhs) || self.tainted(lhs)) {
+                    self.f3306(e.span, if *op == Some(BinOp::Div) { "/=" } else { "%=" });
                 }
             }
             ExprKind::Ref { mutable: true, inner } => {
@@ -621,7 +639,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 }
             }
             ExprKind::Return(Some(x)) => {
-                if self.tainted(x) && !self.secret_move(x) {
+                if !self.crypto && self.tainted(x) && !self.secret_move(x) {
                     self.f3301_copy(x.span, "戻り値として外へ写す", "copying it out as the return value");
                 }
             }
@@ -747,7 +765,9 @@ impl<'a, 'p> Walk<'a, 'p> {
                 }
                 // 秘密の値を値渡しで写す / passing a secret by value copies it
                 let ps: Vec<Ty> = gf.params.iter().map(|p| p.ty.clone()).collect();
-                if gf.asm.is_some() {
+                if self.crypto {
+                    // 暗号モードの秘密の検査は secret.rs / crypto-mode secret checks live in secret.rs
+                } else if gf.asm.is_some() {
                     for a in args {
                         if self.tainted(a) {
                             self.err(
@@ -783,7 +803,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             Some(CallKind::Builtin(b)) => {
                 let out = matches!(b, Builtin::PrintInt | Builtin::PrintStr | Builtin::PutInt | Builtin::PutHex | Builtin::PutStr | Builtin::PutBytes | Builtin::Put | Builtin::Panic | Builtin::Exit | Builtin::CopyToUser);
-                if out {
+                if out && !self.crypto {
                     for a in args {
                         if self.tainted(a) {
                             self.err(
@@ -804,7 +824,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             Some(CallKind::Some) | Some(CallKind::Ok) | Some(CallKind::Err) => {
                 for a in args {
-                    if self.tainted(a) && !self.secret_move(a) {
+                    if !self.crypto && self.tainted(a) && !self.secret_move(a) {
                         self.f3301_copy(a.span, "Option / Result への詰め込み", "packing it into an Option / Result");
                     }
                 }
@@ -868,6 +888,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 MethodKind::ArenaGetMut(_) => Some(("書き換えのための借用（get_mut）", "a borrow for writing (get_mut)")),
                 MethodKind::DmaLend(_) | MethodKind::DmaReclaim(_) => Some(("DMA の貸し出し・回収", "a DMA lend / reclaim")),
                 MethodKind::GpuDispatch(_) | MethodKind::GpuReclaim(_) => Some(("GPU への貸し出し・回収", "a GPU dispatch / reclaim")),
+                MethodKind::QpuAlloc(_) | MethodKind::QpuGate(..) | MethodKind::QpuMeasure(_) | MethodKind::QpuReset(_) | MethodKind::QpuDispatch(_) | MethodKind::QpuReclaim(_) | MethodKind::QpuAllocReg(..) | MethodKind::QpuGateAt(..) | MethodKind::QpuMeasureReg(..) | MethodKind::QpuResetReg(..) => Some(("QPU の操作（量子ビットの確保・ゲート・測定・回路の実行）", "a QPU operation (qubit allocation, a gate, a measurement or a circuit run)")),
                 MethodKind::ChanSend(_) | MethodKind::ChanRecv(_) | MethodKind::ChanRecvWait(_) => Some(("チャネルの操作", "a channel operation")),
                 _ => None,
             };
@@ -932,8 +953,18 @@ impl<'a, 'p> Walk<'a, 'p> {
         );
     }
 
+    fn f3306(&mut self, sp: Span, op: &str) {
+        self.err(
+            Diag::error("F3306", sp, format!("#[secret] の値に `{}` を使っています（除算の命令はかかる時間が値で変わります）", op), format!("`{}` is used on a #[secret] value (division instructions take value-dependent time)", op))
+                .hint(
+                    "定数での割り算・剰余は `wrapping_mul` とシフトの Barrett / Montgomery 還元にしてください",
+                    "turn division and remainder by a constant into a Barrett / Montgomery reduction with `wrapping_mul` and shifts",
+                ),
+        );
+    }
+
     fn let_secret(&mut self, l: &LetStmt, init: &Expr) {
-        if self.secret.contains(&l.bind) {
+        if self.crypto || self.secret.contains(&l.bind) {
             return; // #[secret] let（または秘密の構造体の型）/ a #[secret] let (or of a secret struct type)
         }
         if self.tainted(init) && !self.secret_move(init) {
@@ -952,7 +983,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     fn branch_on(&mut self, cond: &Expr, what: &str) {
-        if self.tainted(cond) {
+        if !self.crypto && self.tainted(cond) {
             self.err(
                 Diag::error(
                     "F3302",
@@ -1028,7 +1059,7 @@ pub fn spectre_taint(s: &Sema, fi: usize) -> HashSet<ExprId> {
         fn outside_ty(t: &Ty) -> bool {
             match t {
                 Ty::DmaOwn(_) | Ty::MmioBind(_) | Ty::Slice(_) | Ty::User(_) | Ty::Dma(_) | Ty::GpuBuf(_) => true,
-                Ty::Ref(_, i) => Self::outside_ty(i),
+                Ty::Ref(_, i) => T::outside_ty(i),
                 _ => false,
             }
         }

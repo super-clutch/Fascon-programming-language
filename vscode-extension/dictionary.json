@@ -229,14 +229,15 @@
   "name": "F0382",
   "category": "エラーコード",
   "summary": "移動した後の値を使った（Use-After-Move）",
-  "detail": "`own T`（と own を含む値）は移動専用で、値渡しの引数・代入・`spawn_on` の引数・チャネルの `send` で所有権が移る。移動した後（プログラムの順で下）で同じ変数を使った。match の一部の腕だけで移動しても、match の後で使えば F0382（和集合ルール）。ループの中の移動は、次の周回での使用で F0382。",
+  "detail": "`own T`（と own を含む値）は移動専用で、値渡しの引数・代入・`spawn_on` の引数・チャネルの `send` で所有権が移る。移動した後（プログラムの順で下）で同じ変数を使った。match の一部の腕だけで移動しても、match の後で使えば F0382（和集合ルール）。ループの中の移動は、次の周回での使用で F0382。量子ビット `Qubit<@q>` も移動専用で、`@q.measure(q)`・`@q.reset(q)` で消える。消えた量子ビットを使うのも F0382（複製不可能定理: 測定で状態は壊れ、`.clone()` も無い）。量子レジスタ `QReg<@q, N>` も同じで、`@q.measure_reg(r)`・`@q.reset_reg(r)` で消える。",
   "constraints": "暗黙のコピーは無い。移動した変数は、代入し直すまで使えない。",
-  "remedy": "最後の使用の後で移動する、参照（`&x`）で渡す、または `.clone()` で明示的に複製する。`fascon explain` が、移動した所から使った所までの時系列を示す。",
+  "remedy": "最後の使用の後で移動する、参照（`&x`）で渡す、または `.clone()` で明示的に複製する。`fascon explain` が、移動した所から使った所までの時系列を示す。量子ビットは複製できないので、測った古典ビット（u8）を使うか、新しい量子ビットを alloc する。",
   "aliases": [
    "use after move",
    "移動後使用",
    "moved",
-   "move"
+   "move",
+   "Qubit after measure"
   ]
  },
  {
@@ -361,14 +362,15 @@
   "name": "F0499",
   "category": "エラーコード",
   "summary": "同じ呼び出しで同じ場所を 2 回 `&mut` で借りた",
-  "detail": "1 つの呼び出しの実引数で、同じ場所（またはその一部）を `&mut` で 2 回借りた。同じアリーナの 2 つのスロット（`&mut a[x], &mut a[y]`）も、Id が同じかもしれないので含む。参照は第二級なので、借用は呼び出しの間だけ存在し、衝突はその呼び出しの中で静的に決まる。",
+  "detail": "1 つの呼び出しの実引数で、同じ場所（またはその一部）を `&mut` で 2 回借りた。同じアリーナの 2 つのスロット（`&mut a[x], &mut a[y]`）も、Id が同じかもしれないので含む。参照は第二級なので、借用は呼び出しの間だけ存在し、衝突はその呼び出しの中で静的に決まる。2 量子ビットのゲートで同じ量子ビットを 2 回借りる `@q.cx(&mut a, &mut a)` もこれで、自分自身との制御ゲートは量子ビットの複製に当たる（複製不可能定理）。",
   "constraints": "ある時点で、同じ場所への可変借用は 1 つだけ。",
-  "remedy": "呼び出しを分ける、または別々のフィールドを渡す（`&mut a.x, &mut a.y` はよい）。アリーナの 2 つのスロットは、値を読み出してから書き戻す。",
+  "remedy": "呼び出しを分ける、または別々のフィールドを渡す（`&mut a.x, &mut a.y` はよい）。アリーナの 2 つのスロットは、値を読み出してから書き戻す。2 量子ビットのゲートには別々の量子ビットを渡す。",
   "aliases": [
    "double borrow",
    "可変借用",
    "&mut",
-   "二重借用"
+   "二重借用",
+   "self CNOT"
   ]
  },
  {
@@ -399,9 +401,9 @@
   "name": "F0507",
   "category": "エラーコード",
   "summary": "フィールド・参照先・static・own の中身からの移動",
-  "detail": "構造体のフィールド、参照の先（`*r`）、static から所有権を取り出そうとした（部分的な移動は禁止）。own の場所の束縛（`match w.ok { b => .. }`・`if let Some(b) = w.status`）を通して own そのものを差し替えようとした場合も含む（束縛は `&mut w.ok` と同じく own の中身を指す）。構造体でない own の中身（`*b`）からコピーできない値（構造体・Str など）を取り出す場合、own のフィールドを移動で取り出す場合（`let b = ctx.buffer;`）も含む（own が空になるため）。",
+  "detail": "構造体のフィールド、参照の先（`*r`）、static から所有権を取り出そうとした（部分的な移動は禁止）。own の場所の束縛（`match w.ok { b => .. }`・`if let Some(b) = w.status`）を通して own そのものを差し替えようとした場合も含む（束縛は `&mut w.ok` と同じく own の中身を指す）。構造体でない own の中身（`*b`）からコピーできない値（構造体・Str など）を取り出す場合、own のフィールドを移動で取り出す場合（`let b = ctx.buffer;`）も含む（own が空になるため）。移動専用のハンドル（Qubit・QReg・GpuBuf・Dma）を参照を通して手放す場合も含む: 量子ビットの measure・reset、レジスタの measure_reg・reset_reg、gpu_arena のハンドルの dispatch・free、dma_arena のハンドルの lend・free は値で受け取るので、借りた引数（`h: &mut Dma<@b>`）や Option の場所の束縛（`if let Some(h) = slot`）は渡せない（装置やアリーナがもう持っているハンドルが持ち主の手元に残るため）。",
   "constraints": "暗黙のコピーは無い。",
-  "remedy": "`.clone()` で明示的に複製する。own を差し替えるときは元の場所へ代入する（`w.ok = own Button { .. }`）。own の中身は `*b` でコピーして読む（`let v = *ctx.buffer;`）か、own ごと移動する（`*` を付けない）。",
+  "remedy": "`.clone()` で明示的に複製する。own を差し替えるときは元の場所へ代入する（`w.ok = own Button { .. }`）。own の中身は `*b` でコピーして読む（`let v = *ctx.buffer;`）か、own ごと移動する（`*` を付けない）。ハンドルは値で受け取る（`h: Dma<@b>`）か、Option の場所から先に取り出す（`if let Some(h) = slot.take()`）。",
   "aliases": [
    "move out",
    "部分移動",
@@ -1580,6 +1582,33 @@
   "aliases": []
  },
  {
+  "name": "F2105",
+  "category": "エラーコード",
+  "summary": "32 ビットのターゲットでアリーナの容量が 1〜1,048,576 の外（Id の添字は 20 ビットまで）",
+  "detail": "`--target i686 / armv7 / armv7m / armv6m / riscv32`（または `// fascon-target:`）では、Id = [世代 32-K | 添字 K] を汎用レジスタ 1 本に収め、世代に 12 ビット以上（1 スロット 4,095 回の再利用）を残すため、K は 20 まで。容量 1,048,577 以上のアリーナはエラー。64 ビットのターゲットの上限（16,777,216）は変わらない。",
+  "constraints": "",
+  "remedy": "容量を 1,048,576 以下にするか、表を複数のアリーナに分ける。",
+  "aliases": []
+ },
+ {
+  "name": "F2106",
+  "category": "エラーコード",
+  "summary": "32 ビットのターゲットでアリーナの表が 32 ビットの番地空間に収まらない",
+  "detail": "32 ビットのターゲットでは、1 つのアリーナの表（スロット・生存 / 世代 / リンク・列）は 1 つの C の物の上限 PTRDIFF_MAX（2,147,483,647 バイト）まで、すべての表の合計は 2 GiB まで。大きさは `fascon regions` の計算（完全列化の表はスロットに残る部分 + 列）。添字の計算（スロット × 大きさ）も 32 ビットのまま収まる。",
+  "constraints": "",
+  "remedy": "容量を減らすか、要素を小さくする（大きな配列は own T にして所有リージョンへ）、表を分ける。",
+  "aliases": []
+ },
+ {
+  "name": "F2107",
+  "category": "エラーコード",
+  "summary": "32 ビットの CPU と --target generic-os / hpc は組み合わせられない",
+  "detail": "generic-os と hpc は 64 ビットの Id（[世代 32 | 添字 32]）と 64 ビットの仮想番地の予約（アリーナの表を高い番地に固定）を前提にするので、32 ビット（ILP32）の CPU では使えない。32 ビットでは既定の 1.0 か rtos（--target rtos+armv7m など）を使う。",
+  "constraints": "",
+  "remedy": "`--target i686`（既定の 1.0）か `--target rtos+armv7m` にする。",
+  "aliases": []
+ },
+ {
   "name": "F2201",
   "category": "エラーコード",
   "summary": "固定番地リージョンの範囲外（コンパイル時に検出）",
@@ -2646,8 +2675,8 @@
  {
   "name": "#[secret]",
   "category": "ユニバーサル OS 拡張（1.0）",
-  "summary": "秘密の値（鍵など）: 複製・出力・秘密に依存する分岐を禁止し、破棄で揮発性の 0 埋め",
-  "detail": "構造体・フィールド・`#[secret] let` に付ける。秘密でない場所への写し・値渡し・出力は F3301、秘密に依存する if / match / while / 比較 / && / 添字は F3302（定数時間の `ct_eq(&a, &b)` を使う）、asm のオペランドは F3303、ct_eq の型の不一致は F3304。破棄のすべての経路で fascon_secure_zero（volatile の格納 + 番地を入力に取る asm + バリア: DSE で消えない）。#[on_drop] と併用すると 1. on_drop → 2. 0 埋め + バリア → 3. 解放 の順。",
+  "summary": "秘密の値（鍵など）: 複製・出力・秘密に依存する分岐・添字・除算を禁止し、破棄で揮発性の 0 埋め",
+  "detail": "構造体・フィールド・`#[secret] let` に付ける。秘密でない場所への写し・値渡し・出力は F3301、秘密に依存する if / match / while / 比較 / && は F3302（定数時間の `ct_eq(&a, &b)` か `select(c, a, b)` を使う）、asm のオペランドは F3303、ct_eq / select の型の不一致は F3304、添字は F3305、/ と % は F3306。破棄のすべての経路で fascon_secure_zero（volatile の格納 + 番地を入力に取る asm + バリア: DSE で消えない）。#[on_drop] と併用すると 1. on_drop → 2. 0 埋め + バリア → 3. 解放 の順。crypto:: を取り込んだプログラムは暗号モードになり、秘密は型だけでなく値の流れでも追う（「暗号モード」の項）。",
   "constraints": "",
   "remedy": "",
   "aliases": [
@@ -2658,7 +2687,126 @@
    "F3303",
    "F3304",
    "constant time",
-   "定数時間"
+   "定数時間",
+   "select"
+  ]
+ },
+ {
+  "name": "暗号モード",
+  "category": "暗号（1.0）",
+  "summary": "crypto:: を取り込んだプログラムの秘密の自動保証（値の流れの追跡・定数時間の ==・すべての出口での消去）",
+  "detail": "`import crypto::..` があると有効になる（既存のプログラムの生成 C は変わらない）。秘密の源（#[secret] の型・random_bytes の出力）から、代入・演算・関数の要約（引数の区画ごとの流れ。構造体は 1 段目のフィールドごと）をたどって印を伝え、秘密に依存する分岐（F3302）・添字（F3305）・除算（F3306）・宣言のない公開（F3307）を調べる。秘密どうしの `==` / `!=` は定数時間の比較（fascon_ct_eq_u64 / fascon_ct_memeq）になり、結果の bool も秘密。秘密を持つローカル・引数は、通常の戻り・早期リターン・`?` のすべての出口で消す（配列・構造体は fascon_secure_zero、整数は 0 を入れて asm の壁）。crypto:: の外から秘密を扱う crypto:: の関数を呼んだ関数は、出口でライブラリが使ったスタック（見積もり。C コンパイラが退避した一時値を含む）を 0 で消す。",
+  "constraints": "自分で書いた関数の中で C コンパイラが退避した一時値は、名前の付いた変数の消去の対象外（スタックの掃除は crypto:: の呼び出しの分）。",
+  "remedy": "",
+  "aliases": [
+   "crypto mode",
+   "constant time",
+   "定数時間",
+   "スタックの掃除",
+   "stack scrub",
+   "FASCON_SCRUB_BYTES"
+  ]
+ },
+ {
+  "name": "select",
+  "category": "暗号（1.0）",
+  "summary": "`select(c, a, b)`: 分岐のない三項選択（c が真なら a、偽なら b）",
+  "detail": "c は bool、a と b は同じ整数型か bool。C ではマスク演算（fascon_ct_select_u64: 32 ビットのマスクを asm の壁に通して作り、(a & m) | (b & ~m)）になり、分岐命令を出さない。ML-KEM の暗黙の拒否・X25519 のはしご・定数時間の表引き（全要素を読んで `acc = select(ct_eq(&k, &i), t[k], acc)`）に使う。同じ名前の関数を自分で書くと、そちらが優先される。",
+  "constraints": "配列・構造体は選べない（F3304。要素ごとに select する）。",
+  "remedy": "",
+  "aliases": [
+   "CMOV",
+   "CSEL",
+   "マスク演算",
+   "mask arithmetic"
+  ]
+ },
+ {
+  "name": "declassify",
+  "category": "暗号（1.0）",
+  "summary": "`declassify(v)`: アルゴリズムの上で公開してよい値の宣言（秘密の印を外す）",
+  "detail": "値はそのまま（C では何も足さない）。暗号文・タグ・公開鍵・公開の行列の種 ρ・棄却サンプリングの判定など、仕様で公開される値にだけ書く。暗号モードでは、宣言のない秘密を出力・main / syscall / extern \"C\" から返す・extern \"C\" へ渡す・#[secret] でない表へ置くと F3307。同じ名前の関数を自分で書くと、そちらが優先される。",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "分類解除",
+   "declassification"
+  ]
+ },
+ {
+  "name": "random_bytes",
+  "category": "暗号（1.0）",
+  "summary": "`random_bytes(&mut buf)?`: 暗号論的乱数で埋める（import 不要。Result<(), FaultError>）",
+  "detail": "プラットフォームの `int fascon_plat_csprng_fill(uint8_t *buf, size_t len)`（0 = 成功、負 = エントロピー源の異常）を呼ぶ。異常ならバッファを 0 で消して Err(EIO)（パニックしない）。出力は秘密として扱われる。実装: bsp/host（Linux の getrandom、なければ /dev/urandom・BSD / macOS の arc4random_buf・Windows の RtlGenRandom）、AArch64 の BSP（RNDR）、x86_64 の BSP（RDRAND）、portable-stub（Linux のユーザー空間の getrandom。ほかは -1）。",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "fascon_plat_csprng_fill",
+   "CSPRNG",
+   "乱数",
+   "entropy"
+  ]
+ },
+ {
+  "name": "crypto::sha3 / crypto::aead / crypto::x25519",
+  "category": "標準ライブラリ",
+  "summary": "SHA-3 / SHAKE（FIPS 202）・AES-256-GCM / ChaCha20-Poly1305・X25519（RFC 7748）",
+  "detail": "sha3: `sha3_256` / `sha3_512` / `shake128` / `shake256` と、状態 `Keccak { s: [u64; 25], .. }` の `absorb` / `squeeze`。aead: `aes256_gcm_seal` / `_open`、`chacha20_poly1305_seal` / `_open`（鍵は #[secret] の `Aes256Key` / `ChaChaKey`。開くときのタグは定数時間で比べ、合わなければ平文を 0 で消して EINVAL）。AES は表を引かないビットスライス（Boyar–Peralta の S-box）、GHASH はマスク演算。x25519: `x25519` / `x25519_base` / `public_key` / `keygen` / `shared`（共有の秘密が 0 なら EINVAL）。どれも非再帰・固定のフレーム。",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "sha3",
+   "shake",
+   "aead",
+   "AES-GCM",
+   "ChaCha20-Poly1305",
+   "x25519"
+  ]
+ },
+ {
+  "name": "crypto::ml_kem / crypto::ml_dsa",
+  "category": "標準ライブラリ",
+  "summary": "ポスト量子暗号: ML-KEM-768 / 1024（FIPS 203）と ML-DSA-65（FIPS 204）",
+  "detail": "ml_kem: `keygen768` / `encaps768` / `decaps768`（と 1024、種から作る `_internal`）。鍵は #[secret] の `MlKem768Secret { dk: [u8; 2400] }` と `MlKem768Public { ek: [u8; 1184] }`。encaps は ek の法の検査（EINVAL）、decaps は暗黙の拒否を select で分岐なしに行う。行列 A はその場で作る。ml_dsa: `keygen65` / `sign65`（ヘッジ付き）/ `sign65_deterministic` / `verify65`（ctx は 255 バイトまで）、鍵 4032 / 1952 バイト・署名 3309 バイト。棄却の判定は全係数をマスクで調べてから 1 回だけ declassify。NIST ACVP の既知解に一致。",
+  "constraints": "ML-DSA-65 の署名は 30 KB 余りのスタックを使う（`fascon stack` で確かめる）。",
+  "remedy": "",
+  "aliases": [
+   "ml_kem",
+   "ML-KEM",
+   "Kyber",
+   "ml_dsa",
+   "ML-DSA",
+   "Dilithium",
+   "PQC",
+   "ポスト量子暗号"
+  ]
+ },
+ {
+  "name": "crypto::hybrid_kem",
+  "category": "標準ライブラリ",
+  "summary": "X25519 + ML-KEM-768 のハイブリッド鍵交換（TLS 1.3 の X25519MLKEM768 = 0x11EC）",
+  "detail": "固定長のバッファだけの API: `client_keygen(&mut [u8; 1216], &mut HybridSecret)`（ClientHello の key_share = ek || X25519 の公開鍵）、`server_encaps(&[u8; 1216], &mut [u8; 1120], &mut [u8; 64])`（ServerHello の key_share = ct || X25519 の公開鍵と、共有の秘密 = ML-KEM の秘密 || X25519 の秘密）、`client_decaps(&HybridSecret, &[u8; 1120], &mut [u8; 64])`。並びは draft-ietf-tls-ecdhe-mlkem のとおり ML-KEM が先。不正な ek・小さな位数の点は EINVAL。",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "hybrid_kem",
+   "X25519MLKEM768",
+   "TLS 1.3",
+   "key_share"
+  ]
+ },
+ {
+  "name": "crypto::ffi_bridge",
+  "category": "標準ライブラリ",
+  "summary": "外部の C の暗号ライブラリ（BearSSL・mbedTLS など）との #[stable_abi] の表による橋渡し",
+  "detail": "extern \"C\" を渡れるのは整数・bool・Id だけなので、バイト列は #[stable_abi] の表（公開の `ffi_bufs`、#[secret] の `ffi_keys`）に置き、C へは Id を渡す。C は公開された関数（C の名前は `crypto_ffi_bridge__ffi_get` など）でバイトを写し、`crypto_ffi_bridge__c_sha256` などを実装する（実装例: bsp/ffi/fascon_ffi_mbedtls.c・fascon_ffi_bearssl.c、見出しは bsp/ffi/fascon_ffi.h）。包み: `sha256` / `aes256_gcm_seal` / `_open` / `chacha20_poly1305_seal` / `_open` / `x25519`。鍵が C へ出るのは `ffi_key_get` の 1 か所の declassify だけで、公開の表へ秘密を置くと F3307。",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "ffi_bridge",
+   "BearSSL",
+   "mbedTLS",
+   "fascon_ffi"
   ]
  },
  {
@@ -2827,6 +2975,39 @@
   "aliases": [
    "?"
   ]
+ },
+ {
+  "name": "F3305",
+  "category": "エラーコード",
+  "summary": "#[secret] の値を添字に使った",
+  "detail": "表・配列・アリーナの添字（番地の計算）に秘密が入っている。読んだ番地がキャッシュの当たり外れ（時間）から漏れる。暗号モードでは秘密から計算した値（伝播した印）も対象。",
+  "constraints": "",
+  "remedy": "全要素を同じ順に読み、`acc = select(ct_eq(&k, &i), t[k], acc)` で 1 つを選ぶ（`fascon explain` が検証済みの書き換えを出す）。",
+  "aliases": [
+   "secret index",
+   "秘密の添字"
+  ]
+ },
+ {
+  "name": "F3306",
+  "category": "エラーコード",
+  "summary": "#[secret] の値の / と %",
+  "detail": "除算命令は多くの CPU で被演算子の大きさにより早く終わる（可変時間）。秘密が関わる `/` と `%`（`/=` と `%=` も）を禁じる。",
+  "constraints": "",
+  "remedy": "法が 2 のべき乗ならシフトと `&`、それ以外は wrapping_mul とシフトの Barrett 還元か Montgomery 還元で書く（lib/crypto/ml_kem.fsc の barrett / mont_reduce が例）。",
+  "aliases": [
+   "secret division",
+   "秘密の除算"
+  ]
+ },
+ {
+  "name": "F3307",
+  "category": "エラーコード",
+  "summary": "declassify のない秘密の公開（暗号モード）",
+  "detail": "秘密の印が付いた値を、出力の組み込み（print_*・put*・panic など）へ渡した、main / syscall / trap / extern \"C\" の関数から返した、extern \"C\" の関数・装置（MMIO・DMA・chan）へ渡した、#[secret] でない表・static へ置いた。",
+  "constraints": "",
+  "remedy": "仕様の上で公開してよい値なら `declassify(v)` で宣言する。そうでなければ、表を #[secret] にするか、値を外へ出さない。",
+  "aliases": []
  },
  {
   "name": "F3401 / F3402 / F3403 / F3404",
@@ -3035,17 +3216,23 @@
  {
   "name": "条件付き一括更新（Masked Column RMW）",
   "category": "浮動小数点・列（1.0）",
-  "summary": "`for id in @a { if 条件 { @a[id].f += x / = x } }` を、条件のビット列を語ごとに読む分岐なしのベクトル更新にする",
-  "detail": "f が完全列化の列（u32・u64・i32・i64、#[fast_math] の下では f32・f64）、条件が条件のビット列にでき、x がループの中で変わらない値（リテラル・ローカル・static・定数）のとき、f20_col_masked_add_* / f20_col_masked_set_* が 64 スロットずつ処理する: 0 の語は列の行に触れずに飛ばし、全部 1 の語はマスクなしのベクトル演算（8 MiB 以上なら非時間的ストア）、それ以外はビットをレーンへ広げた述語付きの演算でその場で更新する。整数の加算はレーンごとにあふれを確かめ、あふれる語は元に戻してから逐次のループで続ける（同じ場所・同じ panic）。",
+  "summary": "`for id in @a { if 条件 { @a[id].f += x / = x } }` を、条件のビット列を語ごとに読む分岐なしの更新にする（密 / 疎のハイブリッド）",
+  "detail": "f が完全列化の列（u32・u64・i32・i64、#[fast_math] の下では f32・f64）、条件が条件のビット列にでき、x がループの中で変わらない値（リテラル・ローカル・static・定数）のとき、f20_col_masked_add_* / f20_col_masked_set_* が 64 スロットずつ処理する: 0 の語は列の行に触れずに飛ばし（マスクスキップ）、全部 1 の語はマスクなしのベクトル演算（8 MiB 以上なら非時間的ストア）、立っているビットが 3 個以下の語は疎の道（ctz で選ばれたスロットだけを取り出し、h & (h - 1) で消しながら更新。整数の加算のあふれは CPU のフラグ）、4 個以上の語は密の道（ビットをレーンへ広げた述語付きのベクトル演算）でその場で更新する。AVX-512 では常に密の道、浮動小数点の加算は疎の道を使わない。整数の加算はあふれを確かめ、あふれる語は元に戻してから逐次のループで続ける（同じ場所・同じ panic）。32 ビットのターゲットでは 32 スロットの半語ごとに uint32_t のマスクで同じ道を選ぶ（SIMD がなければ SWAR）。",
   "constraints": "共有アリーナ・割り込みやタスクと共有する表・dma / gpu / gc / bump / task のアリーナは対象外。",
-  "remedy": "`fascon regions` の「masked column RMW」に、列・ビット列・走査関数・ストアの種類が出る。`--columns off` で逐次のループに戻る。",
+  "remedy": "`fascon regions` の「masked column RMW」に、列・ビット列・走査関数・ストアの種類と、語ごとの道（0 / 全部 1 / 疎 / 密）の内訳が出る。`-DF20_RMW_SPARSE=0` で疎の道を止められる。`--columns off` で逐次のループに戻る。",
   "aliases": [
    "masked RMW",
    "Masked Column RMW",
    "f20_col_masked_add",
    "f20_col_masked_set",
    "条件付き一括更新",
-   "predicated SIMD"
+   "predicated SIMD",
+   "Filtered RMW",
+   "フィルタ付き RMW",
+   "dense / sparse",
+   "疎の道",
+   "sparse path",
+   "F20_RMW_SPARSE"
   ]
  },
  {
@@ -3099,6 +3286,30 @@
   ]
  },
  {
+  "name": "--target i686 / armv7 / riscv32（32 ビット ILP32）",
+  "category": "ユニバーサル OS 拡張（1.0）",
+  "summary": "32 ビット（ILP32）の CPU 向けにコンパイルする（i686・armv7・armv7m・armv6m・riscv32）。64 ビットの生成 C は 1 バイトも変わらない",
+  "detail": "usize / isize / ポインタは 4 バイト。Id は汎用レジスタ 1 本の 32 ビット [世代 32-K | 添字 K]（K ≤ 20 = 世代 12 ビット以上: 世代の検査と番兵スロットへのマスクが 32 ビットの演算 1〜2 回）。生成 C は移植可能な C のままで、先頭に FASCON2_ILP32 と CPU の印を足す。ランタイムは 64 スロットのビット列の語を uint32_t の半語 2 つで扱い（__builtin_ctz・h & (h - 1)）、i686 ではベクトルを 128 ビット（SSE2: xmm 8 本）に抑えてスタックへの退避を防ぎ、SIMD のない CPU（Cortex-M0 / M3・RV32I）では SWAR（ビット演算だけのマスク・popcount・ctz）にする。整数のあふれの検査は __builtin_add_overflow など（CPU のキャリー / オーバーフローのフラグ）で、i64 / u64 だけがレジスタの組の演算になる。`fascon stack` は その CPU の 32 ビットの ABI の GCC でフレームを測る。`fascon run` は i686（cc -m32）と armv7（clang + qemu-arm）を PC で動かす。",
+  "constraints": "アリーナの容量は 1,048,576 まで（F2105）、表は 32 ビットの番地空間へ（1 つ 2 GiB 未満・合計 2 GiB まで: F2106）。generic-os / hpc とは組み合わせられない（F2107）。fascon qemu は 64 ビットの像だけ。",
+  "remedy": "`fascon build app.fsc --target armv7m`（`// fascon-target: rtos+armv7m` でも）、`fascon run app.fsc --target i686`、`fascon stack app.fsc --target riscv32`。ベアメタルの C は bsp/portable-stub（-DFASCON_STUB_LINUX_USER なら qemu-arm / qemu-riscv32 でも動く）を雛形に。",
+  "aliases": [
+   "i686",
+   "armv7",
+   "armv7m",
+   "armv6m",
+   "riscv32",
+   "ILP32",
+   "32-bit",
+   "32 ビット",
+   "--target i686",
+   "--target armv7",
+   "--target riscv32",
+   "FASCON2_ILP32",
+   "F20_MASK32",
+   "SWAR"
+  ]
+ },
+ {
   "name": "F2705",
   "category": "HPC・アクセラレータ（1.0）",
   "summary": "gpu_arena の要素が POD でない",
@@ -3130,6 +3341,115 @@
   "remedy": "装置へ出すときは `--gpu=off` を外す。CPU だけで使う表なら、ふつうの `arena` にする。",
   "aliases": [
    "--gpu=off warning"
+  ]
+ },
+ {
+  "name": "qpu_arena / Qubit<@q> / QReg<@q, N> / QpuFence<@q>",
+  "category": "量子計算・QPU（1.0）",
+  "summary": "量子ビットの表。量子ビットとレジスタのハンドルは移動専用（複製不可能定理をコンパイル時に強制）、ゲートはコマンドの列にまとめて送り、回路のバッチ実行は引換券で確かめる",
+  "detail": "`qpu_arena @q: Qubit[N];`（N は 1〜4096。`qpu_arena @q:;` は上限の 4096 本）。`@q.alloc()` が |0> の量子ビット `Option<Qubit<@q>>` を、`@q.alloc_reg(N)` が連続した N 本のレジスタ `Option<QReg<@q, N>>` を返す（装置に空きが無ければ None）。ゲートは量子ビットを `&mut` で借りる: 1 量子ビットの h x y z s sdg t tdg、角度（f64）を取る rx ry rz p、2 量子ビットの cx cy cz swap（`&mut 制御, &mut 標的`）と角度を取る cp crz。レジスタには各ゲートに `_at` を付け、添字で指す（`@q.h_at(&mut r, i)`・`@q.cx_at(&mut r, 制御, 標的)`。範囲外はパニック 0x000C）。同じ量子ビットを 2 回借りる `@q.cx(&mut a, &mut a)` は F0499、レジスタで制御と標的が同じ定数・同じ変数なら F2715（実行時に同じならパニック 0x0014）。`@q.measure(q)` は量子ビットを値で受け取って消し、古典ビット u8（0 / 1）を返す。`@q.measure_reg(r)` はレジスタを消して、量子ビット i の結果をビット i に並べた u64 を返す（64 本まで）。`@q.reset(q)`・`@q.reset_reg(r)` は測らずに |0> へ戻して手放す。消えた量子ビットを使うと F0382、`.clone()` は無い（複製不可能定理）。測定もリセットもされずに有効範囲を出た量子ビット・レジスタは |0> へリセットして返し、警告 F2714 を出す。ゲートはすぐには装置へ出ず、実行層のコマンドの列に積まれ、measure・measure_reg・reclaim_wait・列が満杯のときにまとめて送られる。`@q.dispatch(回路, ショット数)` は FASCON_QPU_CIRCUIT(番号) の回路の実行を出して引換券 `QpuFence<@q>`（[番号 32 | 添字 32]）を返し、`@q.reclaim(f)` は終わっていれば true（待たない）、`@q.reclaim_wait(f)` は終わるまで待つ（Sleep 効果: critical・irq では F2603、rcu_read では F3203）。生成 C は fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait だけを呼ぶ。PC では状態ベクトルのシミュレータ（最大 16 量子ビット、最初の alloc で 1 MiB を確保。FASCON_QPU_SEED で乱数を固定）が動き、環境変数 FASCON_QPU_LIB に共有ライブラリを指すと、計算をそちらへ任せる。",
+  "constraints": "Qubit・QReg は保存できない（構造体・アリーナの要素・own・チャネル・static は F2712）。qpu_arena は for で回せず、`@q[h]` で読めない（F2711）。QReg の N は 1〜4096 で表の容量以下（F2710）。--qpu=off ではスタブで動く（F2713）。",
+  "remedy": "",
+  "aliases": [
+   "qpu_arena",
+   "Qubit",
+   "QpuFence",
+   "QPU",
+   "quantum",
+   "量子ビット",
+   "量子回路",
+   "no-cloning",
+   "複製不可能定理",
+   "FASCON_QPU_CIRCUIT",
+   "fascon_plat_qpu",
+   "FASCON_QPU_SEED",
+   "--qpu=off",
+   "QReg",
+   "alloc_reg",
+   "measure_reg",
+   "reset_reg",
+   "h_at",
+   "cx_at",
+   "FASCON_QPU_LIB",
+   "flush_batch",
+   "量子レジスタ"
+  ]
+ },
+ {
+  "name": "F2710",
+  "category": "量子計算・QPU（1.0）",
+  "summary": "qpu_arena・量子レジスタの量子ビットの数が 1〜4096 の外（か表の容量を超える）、または存在しない量子ゲート・操作",
+  "detail": "qpu_arena の容量（論理量子ビットの数）と量子レジスタ `QReg<@q, N>` の N は 1〜4096。レジスタは表の容量を超えられない（確保がいつも None になる）。measure_reg は結果を u64 で返すので 64 本まで。qpu_arena の操作は alloc・alloc_reg・measure・measure_reg・reset・reset_reg・dispatch・reclaim・reclaim_wait・len・capacity と、ゲート h x y z s sdg t tdg rx ry rz p cx cy cz swap cp crz（レジスタには `_at` を付けたもの）だけで、それ以外の名前（cnot・hadamard・free など）は無い。",
+  "constraints": "",
+  "remedy": "容量・N を 1〜4096 にする（PC のシミュレータが同時に持てるのは 16 本まで。それを超える確保は None。FASCON_QPU_LIB の計算エンジンならもっと持てる）。64 本を超えるレジスタは分けて測る。制御 NOT は `cx`、アダマールは `h`、位相は `p` / `cp`、量子ビットを手放すのは `reset`（か `measure`）。",
+  "aliases": [
+   "qpu_arena capacity",
+   "unknown gate",
+   "存在しないゲート"
+  ]
+ },
+ {
+  "name": "F2711",
+  "category": "量子計算・QPU（1.0）",
+  "summary": "qpu_arena の量子ビット・レジスタ・引換券の誤用（別の表のもの・型違い・qpu_arena でない表・for・添字）",
+  "detail": "`Qubit<@q>`・`QReg<@q, N>`・`QpuFence<@q>` は、出てきた qpu_arena にだけ使える。別の qpu_arena の量子ビット・レジスタをゲート・measure・reset に渡した（別の QPU の量子ビットどうしはもつれさせられない）、1 本の量子ビットの操作にレジスタを（レジスタの操作に 1 本の量子ビットを）渡した、引換券の代わりに整数などを reclaim に渡した、qpu_arena でない表を `Qubit<..>` に書いた、qpu_arena を for で回した、`@q[h]` で読み書きしようとした（量子ビットの状態は測定でしか取り出せない）、のどれか。",
+  "constraints": "",
+  "remedy": "量子ビットは alloc が、レジスタは alloc_reg が、引換券は dispatch が返す。2 量子ビットのゲートは同じ qpu_arena の量子ビットどうしで掛ける。レジスタの量子ビットには `_at` のゲート、レジスタ全体には measure_reg / reset_reg を使う。ふつうの表のハンドルなら `Id<@a>` と書く。量子ビットはローカル（か Option の配列）に持ち、結果は measure の u8 で読む。",
+  "aliases": [
+   "Qubit misuse",
+   "QpuFence misuse",
+   "qpu_arena for"
+  ]
+ },
+ {
+  "name": "F2712",
+  "category": "量子計算・QPU（1.0）",
+  "summary": "Qubit・QReg を構造体・アリーナの要素・own・チャネル・static に保存しようとした（第二級・移動の制限）",
+  "detail": "量子ビット・レジスタのハンドルは第二級の移動専用の値で、ローカル・引数・戻り値と、その Option・配列にだけ置ける。構造体のフィールド（`#[wire]`・`#[stable_abi]` を含む）、アリーナの要素（shared arena・gc_arena を含む）、own（ヒープ）、チャネルの要素、static に置くと、ワイヤ・ABI・共有の表・GC を通して同じ量子ビットに 2 か所から届き、複製不可能定理（量子ビットの持ち主は 1 つ）を移動検査が追えなくなる。",
+  "constraints": "",
+  "remedy": "量子ビットはローカルに持ち、保存するのは測った古典ビット（u8、レジスタなら u64）にする。量子ビットを関数に貸すときは `&mut Qubit<@q>`（`&mut QReg<@q, N>`）の引数で、渡して消すときは `Qubit<@q>`（`QReg<@q, N>`）の引数で。",
+  "aliases": [
+   "Qubit stored",
+   "Qubit field"
+  ]
+ },
+ {
+  "name": "F2713",
+  "category": "量子計算・QPU（1.0）",
+  "summary": "`--qpu=off` なのに qpu_arena を使っている（警告）",
+  "detail": "`--qpu=off`（FASCON_QPU=off）では QPU にもシミュレータにも出さない。スタブ: alloc はスロットの番号を装置の番号にし、ゲートは何もせず、measure はいつも 0、dispatch は FASCON_QPU_CIRCUIT(番号) の回路を呼んだコアでスタブの上でその場で走らせ、すぐ完了する。生成 C は fascon_plat_qpu_* を呼ばず、シミュレータはリンクされない。",
+  "constraints": "",
+  "remedy": "量子の結果が要るときは `--qpu=off` を外す（PC では状態ベクトルのシミュレータが動く）。スタブで動かすのが意図どおり（CI など）なら、qpu_arena に `#[allow(qpu_stub)]` を付ける。",
+  "aliases": [
+   "--qpu=off warning",
+   "allow(qpu_stub)"
+  ]
+ },
+ {
+  "name": "F2714",
+  "category": "量子計算・QPU（1.0）",
+  "summary": "量子ビット・レジスタが measure も reset もされずに有効範囲を出て、自動的にリセットされた（警告）",
+  "detail": "`Qubit<@q>`・`QReg<@q, N>` を持つローカル・引数が、どれかの道で measure / measure_reg・reset / reset_reg も、ほかへの受け渡しもされずに有効範囲を出る（関数の終わり・ブロックの終わり・早い return・break・continue・if let / match のアームの終わり・量子ビットを持つ変数への代入・文の値として捨てる）。そこではデストラクタ（有効範囲の出口の後始末）が量子ビットを |0> へリセットしてスロットと装置へ返すので、リークもしないし安全も崩れないが、測らずに捨てた状態は失われる（もつれた相手はそのとき崩れる）。意図しない捨て忘れのことが多いので警告にする。警告は宣言の場所に出し、出口は注記で示す。",
+  "constraints": "Option<Qubit<..>> の場所（実行時に None かもしれない）と、到達しないコードには出さない。",
+  "remedy": "結果が要るなら出る前に measure（レジスタは measure_reg）する。要らないなら出る前に `@q.reset(q)`（レジスタは `@q.reset_reg(r)`）と書く。早い return の道でも同じ（クイックフィックスが出口の前に reset を入れる）。",
+  "aliases": [
+   "qubit dropped",
+   "auto reset",
+   "量子ビットの捨て忘れ",
+   "自動リセット"
+  ]
+ },
+ {
+  "name": "F2715",
+  "category": "量子計算・QPU（1.0）",
+  "summary": "レジスタの 2 量子ビットのゲートで、制御と標的が同じ定数・同じ変数（同じ量子ビットへの制御ゲート）",
+  "detail": "`@q.cx_at(&mut r, i, i)`・`@q.cz_at(&mut r, 2, 2)` のように、レジスタの 2 量子ビットのゲート（cx_at cy_at cz_at swap_at cp_at crz_at）の制御と標的が同じ量子ビットを指す。1 本の量子ビットどうしなら同じ変数を 2 回 `&mut` で借りる F0499 になるが、レジスタは 1 つの `&mut` の中で添字で指すので、添字が同じ定数・同じ変数ならここで止める。自分自身への制御ゲートは量子ビットの複製に当たり、複製不可能定理に反する。添字が実行時に計算され、たまたま同じになったときは、パニック 0x0014 で安全に止まる（装置へは送られない）。",
+  "constraints": "",
+  "remedy": "制御と標的には別々の添字を渡す（鎖なら `cx_at(&mut r, i, i + 1)` のように隣を標的にする）。",
+  "aliases": [
+   "self cx_at",
+   "register self control",
+   "同じ量子ビットの制御ゲート"
   ]
  },
  {

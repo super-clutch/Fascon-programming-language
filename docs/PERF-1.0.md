@@ -1,6 +1,6 @@
 # Fascon 1.0 — branch-free traversal, cache-line layout, huge pages and columns (November 2026 update)
 
-2026-11-06, columns added 2026-11-07, True SoA added 2026-11-21, masked column RMW and float columns added 2026-11-25 · Fascon 1.0.0 (version unchanged) · 日本語: [PERF-1.0.ja.md](PERF-1.0.ja.md)
+2026-11-06, columns added 2026-11-07, True SoA added 2026-11-21, masked column RMW and float columns added 2026-11-25, the dense / sparse hybrid and 32-bit targets added 2026-12-04 · Fascon 1.0.0 (version unchanged) · 日本語: [PERF-1.0.ja.md](PERF-1.0.ja.md)
 
 This note describes the changes made to the 1.0.0 compiler, runtime and BSP to speed up table traversal (`for id in @a`). For each of the three suspected causes (branches, false sharing, TLB misses) it gives what the 1.0.0 code actually did, what changed, the generated C and assembly, and the measurements. Phase 4 then removes what was left: the bytes each scan reads.
 
@@ -15,6 +15,7 @@ This note describes the changes made to the 1.0.0 compiler, runtime and BSP to s
 | Bytes read per task (what remained after phases 1–3) | Every scan read the whole 32-byte slot, however few of its bytes the reduction used | Columns (phase 4): each reduction scans a column of exactly the values it reads (8 or 4 bytes, or 1 bit per task); the compiler keeps the columns in step at every write |
 | Writes to a field a column reads took about 2× (the dual write of phase 4) | Mirrored columns wrote both the slot and the column, and the working set exceeded L2 | True SoA (phase 5): eligible fields leave the slot and their column is the only copy (one write); bulk overwrites of large columns use non-temporal stores; write-heavy fields that cannot be True SoA get no mirrored columns |
 | A conditional write (`if cond { @a[id].f += x }`) still walked the live bitmap slot by slot (phase 5: 0.97–1.90× C) | The general loop: ctz, a filter test and a checked add per live slot | Masked column RMW (phase 6): the filter bit column is read one 64-slot word at a time; zero words are skipped, all-one words are a plain vector add, mixed words a predicated vector add with per-lane overflow checks; float columns under `#[fast_math]` |
+| A filter that selects few slots (`prio == 7`, one task in 40) still cost 32 vector operations per mixed word on SSE2 (phase 6) | The predicated vector add for every mixed word | The dense / sparse hybrid (phase 7): words with 1–3 selected slots are updated slot by slot (ctz + `r & (r − 1)`, overflow from the CPU flags); 32-bit targets (ILP32) run the same scans on uint32_t halves (SSE2 / NEON or SWAR) |
 
 Measured on x86-64 ([bench/RESULTS.md](../bench/RESULTS.md), ns per task): filtered counts and pick_next went from 1.10–1.31 ns to 0.69–0.73 ns, sparse tables from 0.48–0.51 ns to 0.07 ns, and the plain sum scan from 0.71–0.74 ns to 0.57–0.63 ns, which is 1.2–1.3 cycles at 2.10 GHz and inside the target (0.48–0.70 ns). The plain sum had no branch to remove: its gain comes from 2 MiB pages, and what was left was the bandwidth of reading 32 bytes per task.
 
@@ -717,6 +718,128 @@ Same host type as phase 5 (Intel Xeon @ 2.10 GHz, KVM, 2 vCPUs, 2 MiB L2 per cor
 - **Only loop-invariant values** (`x` a literal, a local, a static or a constant) are taken; `@a[id].f += @a[id].g` keeps the general loop.
 - **No AArch64 / RISC-V timings**; the kernels compile there (vector extensions), but were measured on x86-64 only.
 
+## Phase 7 — the dense / sparse hybrid of filtered RMW and 32-bit targets (December 2026)
+
+The masked column RMW of phase 6 ran every word that is neither 0 nor all ones through the predicated vector add, however few of its slots were selected (the first limit in 6-4: 32 vector operations per 64 slots for a 64-bit column on SSE2). With a filter such as `prio == 7`, which selects one task in 40, nearly all of that work adds zero and writes the value back. Phase 7 picks a path per word from the number of selected slots, and makes the same scan functions work on 32-bit CPUs (ILP32; "32-bit targets" in docs/SPEC-1.0.md).
+
+**About the premise of the task.** The "11.01 cycles (hand-written C: 9.96) for `write: vruntime += 1, runnable tasks` with 4,194,304 tasks" quoted in the task is from the 5-7 table of phase 5 (GCC native). Phase 6 had already brought that row to 0.95–2.27 cycles on another host (0.24–0.57× C). About a quarter of the tasks are selected in that row and nearly every word has 4 or more set bits, so it stays on the dense path in phase 7 too. What phase 7 speeds up is the write under a sparse filter (a row newly added to the benchmark).
+
+### 7-1 The path of each word
+
+| Slots selected in the word | Path | Column reads and writes |
+| --- | --- | --- |
+| 0 | skipped (as in phase 6) | none |
+| 64 (all) | unmasked vector add (as in phase 6; non-temporal stores for large columns) | 64 slots |
+| 1–3 | **sparse**: `ctz` takes a slot, `r & (r − 1)` clears it; the add is a scalar `__builtin_add_overflow` | the selected slots only |
+| 4–63 | dense: the predicated vector add (as in phase 6) | 64 slots |
+
+The u64 add in `runtime/fascon2_rt.h` (`F20_RMW_SPARSE` is 0 with AVX-512, where `F20_VECTOR_BYTES` is 64, and the sparse branch is compiled out):
+
+```c
+if (w == ~UINT64_C(0)) { /* unmasked vector add (as in phase 6) */ continue; }
+if (F20_RMW_SPARSE && f20_rmw_sparse64(w)) {               /* 1 to 3 set bits */
+    uint32_t so = 0u;
+    for (uint64_t r = w; r != 0u; r = f20_blsr64(r)) {      /* r & (r - 1) */
+        T *const p = q + f20_ctz64(r);                      /* TZCNT / BSF, RBIT + CLZ */
+        so |= (uint32_t)__builtin_add_overflow(*p, x, p);   /* add + setc / seto */
+    }
+    if (FASCON_UNLIKELY(so != 0u)) {                        /* subtract what was written, return the word start */
+        for (uint64_t r = w; r != 0u; r = f20_blsr64(r)) F20_RMW_UNDO1(UT, q + f20_ctz64(r), x);
+        return base;
+    }
+    continue;
+}
+/* 4 or more: the predicated vector add (as in phase 6) */
+```
+
+- `f20_rmw_sparse64(w)` clears the lowest set bit three times and compares the rest with zero (no libgcc call on baseline x86-64 without POPCNT). The boundary of 4 is the one the task specified.
+- Overflow is taken from the CPU flags slot by slot, ORed together, with one branch at the end of the word. On overflow, the same `x` is subtracted from the slots written in that word (modular arithmetic restores them exactly) and the word's first index is returned; the generated C continues from there with the sequential loop and stops with the same panic (0x000B) at the same slot as `--columns off`, the same promise as the dense path of phase 6.
+- The sparse path of an assignment (`= x`) copies the bit pattern of the value with `__builtin_memcpy` (float `-0.0` and NaN payloads unchanged).
+- Float adds do not take the sparse path, so that on CPUs whose scalar and vector units may round differently (x87 on i686, NEON on ARMv7) the result never depends on the number of bits in the word.
+- **The dense path of SSE2 (x86 at 128 bits) got lighter too.** With two 64-bit lanes per vector, the lane mask is one load from a 4-row table indexed by 2 bits of the word (`f20_rmw_m2`), instead of the 4 vector operations of phase 6 (broadcast, AND, compare, AND). For unsigned lanes with `x < 2^(BITS−1)` (`+= 1` and the like) the overflow is just the top bit of `v & ~r` (when the top bit of the added value is 0, a carry happens exactly when the top bit of `v` is 1 and that of `r` is 0; unselected lanes have `r = v` and give 0). An iteration goes from about 10 vector operations to about 4. The half words of i686 do the same. The code for AVX2, AVX-512 and NEON does not change (`F20_RMW_X86_128`).
+- AVX-512 does not use the sparse path (as the task specified; a word takes 8 masked operations of 8 lanes). 7-4 measures that the sparse path is still faster under a sparse filter with AVX-512; passing `-DF20_RMW_SPARSE=1` to the C compiler uses it there too (the default is unchanged).
+
+### 7-2 The scan functions of 32-bit targets
+
+- **Half words.** A 64-slot word is split into two uint32_t halves (`h0 = (uint32_t)w`, `h1 = (uint32_t)(w >> 32)`), and each half chooses 0 / all ones / sparse / dense. On a 32-bit CPU a 64-bit shift, ctz or compare is a sequence over a register pair, so the work inside a word stays in 32 bits (the bit column itself has the same layout as on 64-bit targets).
+- **popcount, ctz and clz.** `__builtin_*` where the CPU has the instruction (POPCNT, BSF / TZCNT, RBIT + CLZ on ARMv7, Zbb on RISC-V), SWAR otherwise: `f20_popcount32` folds with 0x55 / 0x33 / 0x0F, `f20_ctz32(h) = popcount((h & −h) − 1)`, and clz smears the top bit down before a popcount. No libgcc call (`__popcountsi2` and the like) even on Cortex-M0 or RV32I.
+- **Vector width.** i686 uses `F20_VECTOR_BYTES = 16` (SSE2): 32-bit mode has only 8 vector registers, so the width does not grow with AVX / AVX-512. ARMv7 uses 128-bit NEON. On CPUs without SIMD (`F20_SWAR`: Cortex-M, RV32, `-mno-sse`) the dense path is a branch-free scalar loop whose lane masks are `0 − ((h >> j) & 1)`, with overflow from the `__builtin_add_overflow` flags.
+- **Register count.** i686 has 8 general registers, so the sum and pick scan functions (`f20_col_sum_u64` / `_u32`, the all-ones path of `f20_col_pick64_m` / `_pick32_m`) use 2 accumulators / CMOV chains instead of 4 (`F20_NARROW_REGS`) to avoid spills. The count scan (`f20_col_count_bits`) keeps a 32-bit accumulator (counts never exceed 2^20).
+- **64-bit integers.** Only u64 / i64 values use a register pair (`__builtin_add_overflow` turns their add into `add` / `adc` and the flags); indices, Ids, counts and bit-column halves are 32 bits.
+- **Float masked adds.** NEON on ARMv7 is not IEEE-754 (denormals flush to zero, NaNs become the default NaN), so 32-bit ARM blends in scalar VFP (`F20_VEC_FLT_IEEE = 0`). The same error existed with `--ptr-bits 32` in 1.0.0; see item 3 of docs/ERRATA-1.0.md.
+- **Non-temporal stores** are not used on 32-bit targets (32-bit x86 has no 64-bit MOVNTI, and ARM and RISC-V have none to begin with).
+
+### 7-3 `fascon regions`
+
+The first line gives the target bit width, each filtered bulk update lists its paths, and a closing line sums them up (`bench/tsoa_bench.fsc.in`, 4,194,304 tasks, 64-bit):
+
+```text
+  target: 64-bit (LP64 / LLP64: usize / isize / pointers are 8 bytes, Ids are 32 bits)
+  ...
+  masked column RMW (branch-free vector updates reading the filter bit column word by word):
+    task.vruntime line 91: f20_col_masked_add_u64 (ts_vruntime & fb0) — all-one words use non-temporal stores
+      per word: 0 → skipped (ts_vruntime neither loaded nor stored) / all ones → unmasked vector / 1-3 bits → sparse (only the selected slots via ctz + h & (h - 1), overflow from the CPU flags) / 4+ bits → predicated vector (always vector with AVX-512)
+    task.vruntime line 99: f20_col_masked_add_u64 (ts_vruntime & fb1) — all-one words use non-temporal stores
+      per word: ...
+    filtered RMW breakdown: 2 loop(s) (2 with the sparse path: integer adds and assignments; 0 dense only: float adds); in every loop zero words never touch the column (mask skip)
+```
+
+With `--target i686` and the like the first line reads `target: 32-bit ILP32 (i686: ...)` and each path line ends with `; 32-bit: chosen per 32-slot half with uint32_t masks, ...` (the full text is under "32-bit targets" in docs/SPEC-1.0.md).
+
+### 7-4 Measurements
+
+This host: Intel Xeon @ 2.30 GHz (KVM, 2 vCPUs, 2 MiB L2 per core, 260 MiB L3, AVX-512), Linux with transparent huge pages in `madvise` mode, GCC 13.3 and clang 18.1 at `-O2 -std=c11`, baseline (SSE2) and `-march=native`. Each binary ran alternately 9 times; medians, cycles per task at each round's own clock (3.69–4.03 GHz from an IMUL chain). The comparisons are hand-written C (AoS) and the generated C and runtime of the previous 1.0.0. All tables and how to run them are in [bench/RESULTS.md](../bench/RESULTS.md).
+
+**64 bits (x86-64). Each cell is "C (AoS) / 1.0.0 / now":**
+
+| Write | Tasks | GCC baseline | GCC native | clang baseline | clang native |
+| --- | --- | --- | --- | --- | --- |
+| runnable tasks only, `vruntime += 1` (a quarter) | 60,000 | 4.44 / 2.43 / 1.94 | 5.33 / 0.74 / 0.74 | 2.58 / 2.17 / 1.34 | 2.45 / 0.68 / 0.68 |
+| the same | 4,194,304 | 9.29 / 3.16 / 1.76 | 10.75 / 1.13 / 1.82 * | 8.19 / 2.74 / 1.49 | 7.38 / 1.13 / 1.15 |
+| sparse filter `prio == 7` (1 in 40) | 60,000 | 3.14 / 2.43 / 0.11 | 3.56 / 0.74 / 0.74 | 2.56 / 2.30 / 0.10 | 1.59 / 0.68 / 0.68 |
+| the same | 4,194,304 | 8.22 / 2.51 / 0.43 | 9.53 / 1.72 / 1.73 | 7.87 / 2.72 / 0.41 | 7.34 / 1.11 / 1.12 |
+
+\* The AVX-512 builds run the same code as 1.0.0, scan functions included (neither the sparse path nor the SSE2 path is used). In this run they split into 1.13 and 1.82, and a read row with the same code moved from 1.12 to 1.60 (the 4-million-task rows move by about ±40% from run to run, with whether huge pages were granted and the like); another 9-round run on the same host gave 1.16 and 1.10.
+
+- **The runnable-task write with 4 million tasks takes 1.15–1.82 cycles in every build (0.16–0.19× C)**, inside the target of the task (1.0–2.5 cycles). The SSE2 builds went from 2.74–3.16 in 1.0.0 to 1.49–1.76 (the SSE2 dense path of 7-1), and with 60,000 tasks from 2.17–2.43 to 1.34–1.94. Running the same two builds alternately 12 times, the dense path with 60,000 tasks took 0.78× with GCC and 0.63× with clang (an intermediate version with only the sparse path added took 1.08–1.09× with clang SSE2: the same instructions in the dense loop, placed differently in the code; the version in this table has no such loss).
+- **The sparse-filter write went from 2.30–2.43 to 0.10–0.11 cycles with 60,000 tasks (about 22×) and from 2.51–2.72 to 0.41–0.43 with 4 million (about 6×) in the SSE2 builds**, 0.03–0.05× C. AVX-512 stays on the dense path by default (0.68–1.73).
+- **With the sparse path on AVX-512 (`-DF20_RMW_SPARSE=1`, 10 alternating rounds)** the sparse filter went from 0.74 to 0.11 (GCC) and from 0.68 to 0.12 (clang) with 60,000 tasks, and from 1.11 to 0.42 and from 1.10 to 0.40 with 4 million, while the runnable-task row stayed at 0.99–1.02×. The default is unchanged, as the task specified (always dense with AVX-512), but under a sparse filter the sparse path is 2.6–7× faster there.
+- Unconditional writes and reads run the same generated C and scan functions as 1.0.0 and did not move beyond the noise above.
+
+**32 bits (i686, `-m32`, same host). Each cell is "C (AoS) / 1.0.0 with `--ptr-bits 32` / now with `--target i686`".** The 32-bit arena limit is 2^20, so the larger size is 1,048,576 tasks (`bench/tsoa_bench_ilp32.sh`). Baseline is `-m32 -msse2 -mfpmath=sse`.
+
+| Row | Tasks | GCC baseline | GCC native | clang baseline | clang native |
+| --- | --- | --- | --- | --- | --- |
+| runnable tasks only, `vruntime += 1` | 60,000 | 4.65 / 3.16 / 1.58 | 2.92 / 1.05 / 1.34 | 2.15 / 3.23 / 1.48 | 2.31 / 1.15 / 1.18 |
+| the same | 1,048,576 | 6.48 / 5.21 / 1.88 | 7.07 / 1.81 / 2.22 | 6.65 / 5.02 / 2.30 | 5.25 / 1.45 / 1.86 |
+| sparse filter `prio == 7` | 60,000 | 3.00 / 3.09 / 0.21 | 2.79 / 1.02 / 0.27 | 2.43 / 3.24 / 0.23 | 2.07 / 1.13 / 0.20 |
+| the same | 1,048,576 | 6.02 / 5.21 / 0.46 | 6.65 / 1.83 / 0.45 | 5.82 / 4.64 / 0.56 | 5.80 / 1.48 / 0.36 |
+| read: pick_next | 60,000 | 2.78 / 2.38 / 1.23 | 2.58 / 1.19 / 2.06 | 2.01 / 1.20 / 1.24 | 2.48 / 0.80 / 1.30 |
+| every task, `vruntime += 1` | 60,000 | 2.46 / 9.38 / 5.23 | 2.43 / 9.43 / 6.77 | 2.38 / 4.89 / 5.32 | 2.77 / 4.95 / 5.18 |
+| every task, `vruntime = x` | 60,000 | 2.46 / 9.68 / 4.25 | 2.46 / 9.55 / 4.15 | 2.47 / 4.17 / 4.62 | 2.86 / 4.25 / 4.49 |
+
+- **In the usual i686 build (SSE2) filtered writes are 2–15× faster than in 1.0.0 and faster than C** (runnable tasks 0.29–0.69×, sparse filter 0.07–0.10×). Reads take 0.02–0.62× C.
+- **Bulk updates and overwrites of every task take 0.65–2.24× C** (SSE2). They are the per-slot loops of the generated C (the 64-bit words of the live bitmap walked with 32-bit register pairs, and the checked u64 add on a register pair too); the generated C has to stay the same as on 64 bits, so they are left as they are. With GCC the half-word ctz and BLSR halve the 1.0.0 time (9.4–10.5 → 4.3–6.2); with clang they are 3–11% slower than 1.0.0.
+- **With `-march=native` (32-bit code on a CPU with AVX-512)** the vectors stay at 128 bits as the task specified, while 1.0.0 used 512 bits, so some rows are slower than 1.0.0: pick_next 1.4–1.7×, the runnable-task write 1.0–1.3×. With `-DF20_VECTOR_BYTES=32` (the AVX2 width) pick_next takes 0.60–0.86× and the runnable-task write 0.63–0.98×, but with GCC the runnable-task sum read takes 1.07–1.50× and the overwrite of every task 1.20–1.22× (8 alternating rounds). Which is better depends on the compiler and the operation, so the default stays at the 128 bits the task specified.
+
+
+### 7-5 How it was checked
+
+- `tests/cols/rmw_hybrid.c` (new): columns mixing 18 word kinds (0, all ones, 1–5 set bits including 3 / 4 at the boundary, sparse in the lower or upper half only, one half all ones with the other 0 / sparse / dense, random densities 1/2, 1/4, 1/16 and 1/64) run through the 12 kernels (u32 / u64 / i32 / i64 add and set, f32 / f64 set and add, nt = 0 / 1) against a scalar model (3,000 rounds; 300 without a C library). Overflows are placed in sparse, dense and all-one words, in lower and upper halves; only the words before the overflowing one may change, and that word and everything after it must stay bit for bit the same. Run on x86-64 (GCC SSE2, `-DF20_RMW_SPARSE=0`, AVX2, `-march=native` with AVX-512, ASan / UBSan), i686 (SSE2 and SWAR with `-mno-sse`), armv7 (NEON and SWAR without NEON, qemu-arm), and without a C library on Cortex-M0, Cortex-M3, RV32IMAC and RV32I (qemu-arm / qemu-riscv32).
+- 64-bit generated C: the existing 243 programs of `examples/` and `tests/` in 11 modes (combinations of columns, non-temporal stores, `--fast-math`, `--lang ja` and others), compared byte for byte with the output of the previous compiler: all the same (only the new `tests/err/f2105` to `f2107` differ: `// fascon-target: i686` makes them 32-bit, and they are errors).
+- 64-bit object code: the same generated C compiled with the previous and the current `fascon2_rt.h` by GCC and clang (baseline and `-march=native`): only the scan functions of programs that call a masked column RMW differ (and with AVX-512 not even those). On x86-64 (GCC baseline and `-march=native` with AVX-512, clang baseline and AVX2) 302 of 308 object files are the same, and the 6 others are `tests/ok/tsoa_rmw.fsc` and `tests/cols/rmw_overflow.fsc` in the 3 builds without AVX-512; on AArch64 (clang baseline and Neoverse V1) and RV64 (clang rv64gc and rv64gcv_zbb) 300 of 308 are the same, and the 8 others are the same 2 programs in the 4 builds.
+- 32 bits: `tests/ok` with `--target i686` (`gcc -m32`) and `--target armv7` (qemu-arm) prints the 64-bit output (44 programs; the 7 others are the intended errors F2107 for generic-os / hpc and F2105 for a capacity of 2^21). 34 programs print the same without a C library on Cortex-M0, Cortex-M3, RV32IMAC and RV32I. The latch harness (stale Ids, sentinel diversion, latch and commit points) on i686 and armv7 in the three column modes; `tests/cols/cols.fsc` and `tests/cols/rmw_overflow.fsc` (the overflowing masked add stops at the same slot with rc 70) on i686. `fascon stack` on i686, armv7m and riscv32 (ELF32 objects, frames in the 32-bit ABI).
+- The test suite: `python3 tests/run_tests.py target/release/fascon --qemu` passes all 441 checks (including the ASan / UBSan / TSan ones), with GCC and with Clang as the C compiler.
+
+### 7-6 Not done, and limits
+
+- **The sparse boundary is fixed per word (4)** and does not adapt to the data. Words near the boundary (3 and 4 bits) cost about the same either way.
+- **AVX-512 stays dense by default** (as the task specified). Under a sparse filter `-DF20_RMW_SPARSE=1` measured 2.6–7× faster, but the default is unchanged.
+- **`-march=native` on i686 is slower in some rows because the vectors stay at 128 bits** (7-4). That is the default the task specified; `-DF20_VECTOR_BYTES` changes it.
+- **Bulk updates and overwrites of every task on i686** remain the per-slot loops of the generated C, 0.65–2.24× C (the generated C has to stay the same as on 64 bits).
+- **The fast SSE2 dense path covers adds on 64-bit lanes only.** u32 / i32 adds, assignments and float adds keep the form of phase 6.
+- **32-bit timings are for i686 only** (`-m32` on an x86-64 host). ARMv7, Cortex-M and RV32 were checked for correctness under QEMU user mode, not timed; nothing ran on real hardware.
+
 ## Measurements
 
 All rows are in [bench/RESULTS.md](../bench/RESULTS.md). Intel Xeon @ 2.10 GHz (KVM, 2 vCPUs, Linux 6.18, THP in `madvise` mode), GCC 13.3 and clang 18.1 at `-O2`, 60,000 tasks, ns per task. Two sessions of 9 alternating runs; every number is the median of those 18 runs (each run is itself the median of 15 timings). "4 KiB" is the new code with `FASCON_NO_HUGEPAGE=1`. "2 MiB" is the new code with `madvise(MADV_HUGEPAGE)`; `/proc/<pid>/smaps` showed `AnonHugePages: 2048 kB` on the table. 1.0.0 always ran on 4 KiB pages.
@@ -802,3 +925,7 @@ The same harness in a later session on a different host: Intel Xeon (KVM, 2 vCPU
 | `src/codegen.rs` · `src/codegen_tsoa.rs` (phase 6) | float True-SoA columns and `ColKind::FKey` (IEEE-754 order keys), `ts_fsum_body`, `rmw_plan` / `plan_rmw` / `emit_rmw` (masked column RMW, the overflow fallback into the sequential loop), `CgReport::rmw_loops` for `fascon regions` |
 | `runtime/fascon2_rt.h` (phase 6) | `FP_CONTRACT` off, the float helpers and the shortest round-trip printer, `F20_KEY_F32` / `F20_KEY_F64`, `f20_col_sum_f32` / `_f64` (`_m`), `F20_NT_STORE_F32` / `_F64`, `f20_col_masked_add_*` / `f20_col_masked_set_*` |
 | `tests/` · `bench/` (phase 6) | `ok/float_basic.fsc`, `ok/tsoa_float*.fsc`, `ok/tsoa_rmw.fsc`, `cols/rmw_kernels.c`, `cols/rmw_overflow.fsc`, `float/fmtfuzz.c` + `fmtcheck.py`, `cols/colfuzz.py --float` / `--rmw`; `fsimd_bench.fsc.in`, `fsimd_harness.c`, `fsimd_c.c` / `.h`, `fsimd_bench.sh`, `tsoa_summary.py --float` |
+| `runtime/fascon2_rt.h` (phase 7) | the sparse path of `f20_col_masked_add_*` / `_set_*` (`F20_RMW_SPARSE`, `f20_rmw_sparse64` / `32`, `F20_RMW_UNDO1`); the 32-bit half-word kernels (`F20_MASK32`, `F20_SWAR`, `F20_RMW_HALF_ADD`); `f20_popcount32` / `f20_ctz32` / `f20_clz32` and the 64-bit forms built from them; `F20_NARROW_REGS`; `F20_VECTOR_BYTES` 16 on i386; `F20_VEC_FLT_IEEE`; the i686 fences; the freestanding `strlen` and libatomic entry points; the 8-byte `seq` of channel cells |
+| `src/target.rs` · `src/driver.rs` · `src/sema.rs` · `src/codegen.rs` · `src/main.rs` · `src/qemu.rs` · `src/stack.rs` (phase 7) | `Cpu32` and `--target i686 \| armv7 \| armv7m \| armv6m \| riscv32` (and `// fascon-target:`), F2105–F2107, `FASCON2_ILP32` / `FASCON2_CPU32_*` in the generated C, the target line and the RMW breakdown of `fascon regions`, the 32-bit ABI of `fascon stack`, `fascon run` with `-m32` / qemu-arm |
+| `bsp/portable-stub/fascon2_plat_stub.c` (phase 7) | `FASCON_STUB_LINUX_USER` (output and exit through Linux system calls on i386, ARM, AArch64, RV32 / RV64 and x86_64) |
+| `tests/` · `bench/` · `data/` (phase 7) | `cols/rmw_hybrid.c`, `err/f2105_ilp32_capacity.fsc`, `err/f2106_ilp32_table.fsc`, `err/f2107_ilp32_generic_os.fsc`, the 32-bit section of `run_tests.py` (i686 / armv7 runs, 34 programs on Cortex-M0 / M3 and RV32I / IMAC without a C library, the latch harness, stack, regions); `tsoa_bench.fsc.in` (`charge_sparse`), `tsoa_harness.c` (the sparse row, an IMUL clock on i386), `tsoa_summary.py` (sizes from the data), `tsoa_bench_ilp32.sh` (new); dictionary entries F2105–F2107 and 32-bit targets |

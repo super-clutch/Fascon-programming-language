@@ -1,0 +1,15 @@
+// expect: F0507
+// 借りたハンドル（&mut の引数）は解放できない: 持ち主の手元に解放済みのハンドルが残る（正誤表の 5） / a borrowed handle
+// (a &mut parameter) cannot be freed: its owner would keep a freed handle (item 5 of the errata)
+struct Body { x: f32, v: f32 }
+gpu_arena @bodies: Body[8];
+fn drop_it(h: &mut GpuBuf<@bodies>) {
+    @bodies.free(h);
+}
+fn main() {
+    if let Some(h) = @bodies.alloc(Body { x: 0.0, v: 1.0 }) {
+        let mut k = h;
+        drop_it(&mut k);
+        @bodies.free(k);
+    }
+}

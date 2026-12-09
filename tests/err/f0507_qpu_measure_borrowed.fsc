@@ -1,0 +1,13 @@
+// expect: F0507
+// 借りた量子ビット（&mut の引数）は測って消せない（持ち主が値で渡す） / a borrowed qubit (a &mut parameter) cannot be
+// measured away (its owner passes it by value)
+qpu_arena @qpu: Qubit[8];
+fn peek(q: &mut Qubit<@qpu>) -> u8 {
+    @qpu.measure(q)
+}
+fn main() {
+    let q0: Qubit<@qpu> = @qpu.alloc().unwrap();
+    let m = peek(&mut q0);
+    @qpu.reset(q0);
+    print_int(m as i64);
+}

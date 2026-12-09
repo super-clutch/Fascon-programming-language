@@ -1,0 +1,9 @@
+inverse QFT gives x back / QFT then phases removed gives 0
+16
+16
+GHZ on 8 qubits of a register: all equal
+20
+early returns (reset automatically) / qubits still held
+100
+0
+Bell pair on bits 0 and 1: 0 or 3

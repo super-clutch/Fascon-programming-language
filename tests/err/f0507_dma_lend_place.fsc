@@ -1,0 +1,12 @@
+// expect: F0507
+// match の Option の場所の束縛も場所への参照: 貸し出すときは slot.take() で取り出す（正誤表の 5） / a binding of an Option
+// place in match also refers to the place: take the handle out with slot.take() to lend it (item 5 of the errata)
+#[wire(le)] struct Req { kind: u32 }
+dma_arena @req: Req[4];
+fn main() {
+    let slot = @req.alloc(Req { kind: 0 });
+    match slot {
+        Some(h) => { @req.lend(h); }
+        None => {}
+    }
+}

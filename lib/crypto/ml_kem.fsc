@@ -1,0 +1,690 @@
+// crypto::ml_kem — NIST FIPS 203 の ML-KEM-768 と ML-KEM-1024（格子に基づく鍵カプセル化）
+// crypto::ml_kem — ML-KEM-768 and ML-KEM-1024 of NIST FIPS 203 (lattice-based key encapsulation)
+//
+//   let mut pk = ml_kem::MlKem768Public { ek: [0; 1184] };
+//   let mut sk = ml_kem::MlKem768Secret { dk: [0; 2400] };
+//   ml_kem::keygen768(&mut pk, &mut sk)?;              // 乱数で鍵を作る / make keys from random bytes
+//   ml_kem::encaps768(&pk, &mut ct, &mut ss)?;         // 相手: 暗号文と共有の秘密 / the peer: ciphertext and shared secret
+//   ml_kem::decaps768(&sk, &ct, &mut ss)?;             // 共有の秘密（改ざんされた暗号文には暗黙の拒否の値）
+//                                                      // the shared secret (the implicit-rejection value for a forged one)
+//
+// 定数時間: 秘密の係数で分岐・添字・除算をしない（圧縮はかけ算とシフト、余りは Barrett と Montgomery）。暗黙の拒否は
+// 暗号文を作り直して全バイトの差を OR し、秘密の == の結果で select する。行列 A の種 rho は公開の値なので declassify してから
+// 拒否サンプリングに使う。行列は 1 つずつその場で作る（スタックが小さい: 32 ビットのマイコン向け）。再帰なし
+// constant time: no branches, indices or divisions on secret coefficients (compression uses multiplications and shifts,
+// remainders are Barrett and Montgomery reductions). Implicit rejection re-encrypts, ORs the difference of every byte and
+// selects with the secret result of ==. The matrix seed rho is public, so it is declassified before rejection sampling.
+// Matrix entries are made one at a time on the fly (a small stack, for 32-bit microcontrollers). No recursion
+//
+// 鍵と暗号文の大きさ / key and ciphertext sizes
+//   ML-KEM-768:  ek 1184, dk 2400, ct 1088, 共有の秘密 / shared secret 32
+//   ML-KEM-1024: ek 1568, dk 3168, ct 1568, 共有の秘密 / shared secret 32
+
+import crypto::sha3;
+
+#[secret]
+struct MlKem768Secret { dk: [u8; 2400] }
+
+struct MlKem768Public { ek: [u8; 1184] }
+
+#[secret]
+struct MlKem1024Secret { dk: [u8; 3168] }
+
+struct MlKem1024Public { ek: [u8; 1568] }
+
+// NTT の回転因子（Montgomery 形式 2^16 * 17^brv7(i) mod q、中心化） / NTT twiddles (Montgomery form 2^16 * 17^brv7(i)
+// mod q, centered)
+const ZETAS: [i16; 128] = [
+    -1044, -758, -359, -1517, 1493, 1422, 287, 202, -171, 622, 1577, 182, 962, -1202, -1474, 1468,
+    573, -1325, 264, 383, -829, 1458, -1602, -130, -681, 1017, 732, 608, -1542, 411, -205, -1571,
+    1223, 652, -552, 1015, -1293, 1491, -282, -1544, 516, -8, -320, -666, -1618, -1162, 126, 1469,
+    -853, -90, -271, 830, 107, -1421, -247, -951, -398, 961, -1508, -725, 448, -1065, 677, -1275,
+    -1103, 430, 555, 843, -1251, 871, 1550, 105, 422, 587, 177, -235, -291, -460, 1574, 1653,
+    -246, 778, 1159, -147, -777, 1483, -602, 1119, -1590, 644, -872, 349, 418, 329, -156, -75,
+    817, 1097, 603, 610, 1322, -1285, -1465, 384, -1215, -136, 1218, -1335, -874, 220, -1187, -1659,
+    -1185, -1530, -1278, 794, -1510, -854, -870, 478, -108, -308, 996, 991, 958, -1460, 1522, 1628,
+];
+
+// ───── q = 3329 の算術 / arithmetic mod q = 3329 ─────
+
+// a * 2^-16 mod q（|a| < q * 2^15 で (-q, q) を返す） / a * 2^-16 mod q (returns (-q, q) for |a| < q * 2^15)
+fn mont_reduce(a: i32) -> i16 {
+    let t = a.wrapping_mul(-3327) as i16;
+    ((a - (t as i32) * 3329) >> 16) as i16
+}
+
+fn fqmul(a: i16, b: i16) -> i16 {
+    mont_reduce((a as i32) * (b as i32))
+}
+
+// 中心化した代表元 {-(q-1)/2 .. (q-1)/2} / the centered representative {-(q-1)/2 .. (q-1)/2}
+fn barrett(a: i16) -> i16 {
+    let t = ((20159 * (a as i32) + 33554432) >> 26) as i16;
+    a - t * 3329
+}
+
+fn ntt(r: &mut [i16; 256]) {
+    let mut k: u64 = 1;
+    let mut len: u64 = 128;
+    while len >= 2 {
+        let mut start: u64 = 0;
+        while start < 256 {
+            let zeta = ZETAS[k];
+            k += 1;
+            for j in start..start + len {
+                let t = fqmul(zeta, r[j + len]);
+                r[j + len] = r[j] - t;
+                r[j] = r[j] + t;
+            }
+            start = start + 2 * len;
+        }
+        len = len >> 1;
+    }
+    for j in 0..256 {
+        r[j] = barrett(r[j]);
+    }
+}
+
+// 逆 NTT（最後に Montgomery 形式の因子 2^16 を掛けて戻す: f = 1441） / the inverse NTT (multiplies by the Montgomery factor
+// at the end: f = 1441)
+fn invntt(r: &mut [i16; 256]) {
+    let mut k: u64 = 127;
+    let mut len: u64 = 2;
+    while len <= 128 {
+        let mut start: u64 = 0;
+        while start < 256 {
+            let zeta = ZETAS[k];
+            k -= 1;
+            for j in start..start + len {
+                let t = r[j];
+                r[j] = barrett(t + r[j + len]);
+                r[j + len] = r[j + len] - t;
+                r[j + len] = fqmul(zeta, r[j + len]);
+            }
+            start = start + 2 * len;
+        }
+        len = len << 1;
+    }
+    for j in 0..256 {
+        r[j] = fqmul(r[j], 1441);
+    }
+}
+
+// r += a o b（NTT 領域の積。2 次の多項式ごと） / r += a o b (product in the NTT domain, per degree-2 polynomial)
+fn basemul_acc(r: &mut [i16; 256], a: &[i16; 256], b: &[i16; 256]) {
+    for i in 0..64 {
+        let zeta = ZETAS[64 + i];
+        let a0 = a[4 * i];
+        let a1 = a[4 * i + 1];
+        let b0 = b[4 * i];
+        let b1 = b[4 * i + 1];
+        r[4 * i] = r[4 * i] + fqmul(fqmul(a1, b1), zeta) + fqmul(a0, b0);
+        r[4 * i + 1] = r[4 * i + 1] + fqmul(a0, b1) + fqmul(a1, b0);
+        let a2 = a[4 * i + 2];
+        let a3 = a[4 * i + 3];
+        let b2 = b[4 * i + 2];
+        let b3 = b[4 * i + 3];
+        r[4 * i + 2] = r[4 * i + 2] + fqmul(fqmul(a3, b3), -zeta) + fqmul(a2, b2);
+        r[4 * i + 3] = r[4 * i + 3] + fqmul(a2, b3) + fqmul(a3, b2);
+    }
+}
+
+fn poly_zero(r: &mut [i16; 256]) {
+    for i in 0..256 {
+        r[i] = 0;
+    }
+}
+
+fn poly_reduce(r: &mut [i16; 256]) {
+    for i in 0..256 {
+        r[i] = barrett(r[i]);
+    }
+}
+
+// Montgomery 形式へ（2^32 mod q = 1353 を掛けて 2^-16） / into Montgomery form (times 2^32 mod q = 1353, then 2^-16)
+fn poly_tomont(r: &mut [i16; 256]) {
+    for i in 0..256 {
+        r[i] = mont_reduce((r[i] as i32) * 1353);
+    }
+}
+
+fn poly_add(r: &mut [i16; 256], a: &[i16; 256]) {
+    for i in 0..256 {
+        r[i] = r[i] + a[i];
+    }
+}
+
+// ───── 乱数から多項式 / polynomials from random bytes ─────
+
+fn le32(b: &[u8; 128], off: u64) -> u32 {
+    (b[off] as u32) | ((b[off + 1] as u32) << 8) | ((b[off + 2] as u32) << 16) | ((b[off + 3] as u32) << 24)
+}
+
+// CBD_2（中心化二項分布。η = 2） / CBD_2 (the centered binomial distribution, η = 2)
+fn cbd2(r: &mut [i16; 256], buf: &[u8; 128]) {
+    for i in 0..32 {
+        let t = le32(buf, 4 * i);
+        let d = (t & 0x55555555) + ((t >> 1) & 0x55555555);
+        for j in 0..8 {
+            let a = ((d >> (4 * j)) & 3) as i16;
+            let b = ((d >> (4 * j + 2)) & 3) as i16;
+            r[8 * i + j] = a - b;
+        }
+    }
+}
+
+// PRF_2(s, n) = SHAKE256(s || n) の 128 バイト / PRF_2(s, n) = 128 bytes of SHAKE256(s || n)
+fn prf(out: &mut [u8; 128], seed: &[u8; 32], n: u8) {
+    let mut st = sha3::shake256_init();
+    sha3::absorb(&mut st, seed);
+    sha3::absorb_byte(&mut st, n);
+    sha3::squeeze(&mut st, out);
+}
+
+// 雑音の多項式（NTT なし） / a noise polynomial (no NTT)
+fn noise(r: &mut [i16; 256], seed: &[u8; 32], n: u8) {
+    let mut buf: [u8; 128] = [0; 128];
+    prf(&mut buf, seed, n);
+    cbd2(r, &buf);
+}
+
+// SampleNTT(rho || x || y): SHAKE128 からの拒否サンプリング（rho は公開。ループの回数は公開の値だけで決まる）
+// SampleNTT(rho || x || y): rejection sampling from SHAKE128 (rho is public; the loop count depends on public values only)
+fn sample_ntt(r: &mut [i16; 256], rho: &[u8; 32], x: u8, y: u8) {
+    let mut st = sha3::shake128_init();
+    sha3::absorb(&mut st, rho);
+    sha3::absorb_byte(&mut st, x);
+    sha3::absorb_byte(&mut st, y);
+    let mut buf: [u8; 168] = [0; 168];
+    let mut j: u64 = 0;
+    while j < 256 {
+        sha3::squeeze(&mut st, &mut buf);
+        let mut p: u64 = 0;
+        while p + 3 <= 168 && j < 256 {
+            let d1 = (buf[p] as u16) | (((buf[p + 1] as u16) & 0x0f) << 8);
+            let d2 = ((buf[p + 1] as u16) >> 4) | ((buf[p + 2] as u16) << 4);
+            if d1 < 3329 {
+                r[j] = d1 as i16;
+                j += 1;
+            }
+            if d2 < 3329 && j < 256 {
+                r[j] = d2 as i16;
+                j += 1;
+            }
+            p += 3;
+        }
+    }
+}
+
+// ───── 符号化 / encodings ─────
+
+// [0, q) の代表元 / the representative in [0, q)
+fn canon(a: i16) -> u16 {
+    (a + ((a >> 15) & 3329)) as u16
+}
+
+// ByteEncode_12（秘密のまま書く: dk の中） / ByteEncode_12 (written as secret: inside dk)
+fn poly_tobytes(out: &mut [u8], off: u64, a: &[i16; 256]) {
+    for i in 0..128 {
+        let t0 = canon(a[2 * i]);
+        let t1 = canon(a[2 * i + 1]);
+        out[off + 3 * i] = (t0 & 0xff) as u8;
+        out[off + 3 * i + 1] = ((t0 >> 8) | ((t1 & 0x0f) << 4)) as u8;
+        out[off + 3 * i + 2] = (t1 >> 4) as u8;
+    }
+}
+
+// ByteEncode_12（公開の値として書く: ek の中の t） / ByteEncode_12 (written as public: t inside ek)
+fn poly_tobytes_pub(out: &mut [u8], off: u64, a: &[i16; 256]) {
+    for i in 0..128 {
+        let t0 = canon(a[2 * i]);
+        let t1 = canon(a[2 * i + 1]);
+        out[off + 3 * i] = declassify((t0 & 0xff) as u8);
+        out[off + 3 * i + 1] = declassify(((t0 >> 8) | ((t1 & 0x0f) << 4)) as u8);
+        out[off + 3 * i + 2] = declassify((t1 >> 4) as u8);
+    }
+}
+
+// ByteDecode_12（12 ビットの値。q 以上の検査は ek_check） / ByteDecode_12 (12-bit values; ek_check rejects q or more)
+fn poly_frombytes(r: &mut [i16; 256], inp: &[u8], off: u64) {
+    for i in 0..128 {
+        let b0 = inp[off + 3 * i] as u16;
+        let b1 = inp[off + 3 * i + 1] as u16;
+        let b2 = inp[off + 3 * i + 2] as u16;
+        r[2 * i] = ((b0 | (b1 << 8)) & 0xfff) as i16;
+        r[2 * i + 1] = ((b1 >> 4) | (b2 << 4)) as i16;
+    }
+}
+
+// Compress_d（かけ算とシフトだけ。d = 1, 4, 5, 10, 11 で [0, q) の全部の値を確かめた定数）
+// Compress_d (multiplications and shifts only; constants checked for every value in [0, q) with d = 1, 4, 5, 10, 11)
+fn compress(a: i16, d: u64) -> u64 {
+    let u = canon(a) as u64;
+    if d == 1 {
+        (((u << 1) + 1665) * 80635 >> 28) & 1
+    } else if d == 4 {
+        (((u << 4) + 1665) * 80635 >> 28) & 15
+    } else if d == 5 {
+        (((u << 5) + 1664) * 40318 >> 27) & 31
+    } else if d == 10 {
+        (((u << 10) + 1665) * 1290167 >> 32) & 1023
+    } else {
+        (((u << 11) + 1664) * 645084 >> 31) & 2047
+    }
+}
+
+// Decompress_d（暗号文は公開の値） / Decompress_d (the ciphertext is public)
+fn decompress(y: u64, d: u64) -> i16 {
+    ((y * 3329 + (1 << (d - 1))) >> d) as i16
+}
+
+// 圧縮して d ビットずつ詰め、公開の暗号文として書く / compress, pack d bits each and write as the public ciphertext
+fn encode_c(out: &mut [u8], off: u64, a: &[i16; 256], d: u64) {
+    let mut acc: u64 = 0;
+    let mut nb: u64 = 0;
+    let mut o = off;
+    for i in 0..256 {
+        acc = acc | (compress(a[i], d) << nb);
+        nb += d;
+        while nb >= 8 {
+            out[o] = declassify((acc & 0xff) as u8);
+            acc = acc >> 8;
+            nb -= 8;
+            o += 1;
+        }
+    }
+}
+
+// encode_c と同じバイト列を作り、c と比べた差を OR で返す（暗黙の拒否） / build the same bytes as encode_c and return the
+// OR of their differences from c (implicit rejection)
+fn diff_c(c: &[u8], off: u64, a: &[i16; 256], d: u64) -> u8 {
+    let mut acc: u64 = 0;
+    let mut nb: u64 = 0;
+    let mut o = off;
+    let mut diff: u8 = 0;
+    for i in 0..256 {
+        acc = acc | (compress(a[i], d) << nb);
+        nb += d;
+        while nb >= 8 {
+            diff = diff | (((acc & 0xff) as u8) ^ c[o]);
+            acc = acc >> 8;
+            nb -= 8;
+            o += 1;
+        }
+    }
+    diff
+}
+
+// 暗号文の d ビットずつを取り出して戻す / take d bits at a time out of the ciphertext and decompress
+fn decode_c(r: &mut [i16; 256], c: &[u8], off: u64, d: u64) {
+    let mut acc: u64 = 0;
+    let mut nb: u64 = 0;
+    let mut o = off;
+    let mask = (1 << d) - 1;
+    for i in 0..256 {
+        while nb < d {
+            acc = acc | ((c[o] as u64) << nb);
+            nb += 8;
+            o += 1;
+        }
+        r[i] = decompress(acc & mask, d);
+        acc = acc >> d;
+        nb -= d;
+    }
+}
+
+// メッセージ（32 バイト）→ 多項式: ビット 1 は (q + 1) / 2（マスクで） / message (32 bytes) → polynomial: a 1 bit becomes
+// (q + 1) / 2 (with a mask)
+fn poly_frommsg(r: &mut [i16; 256], m: &[u8; 32]) {
+    for i in 0..32 {
+        for j in 0..8 {
+            let bit = ((m[i] >> j) & 1) as i16;
+            r[8 * i + j] = (0 - bit) & 1665;
+        }
+    }
+}
+
+fn poly_tomsg(m: &mut [u8; 32], a: &[i16; 256]) {
+    for i in 0..32 {
+        let mut b: u8 = 0;
+        for j in 0..8 {
+            b = b | ((compress(a[8 * i + j], 1) as u8) << j);
+        }
+        m[i] = b;
+    }
+}
+
+// ───── K-PKE（FIPS 203 の 5 章） / K-PKE (FIPS 203 section 5) ─────
+
+// 鍵生成: ek = ByteEncode12(t) || rho、dk の先頭 384k = ByteEncode12(s) / key generation: ek = ByteEncode12(t) || rho,
+// the first 384k bytes of dk = ByteEncode12(s)
+fn kpke_keygen(k: u64, d: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
+    let mut gin: [u8; 33] = [0; 33];
+    for i in 0..32 {
+        gin[i] = d[i];
+    }
+    gin[32] = k as u8;
+    let mut g: [u8; 64] = [0; 64];
+    sha3::sha3_512(&gin, &mut g);
+    let mut rho: [u8; 32] = [0; 32];
+    let mut sigma: [u8; 32] = [0; 32];
+    for i in 0..32 {
+        rho[i] = declassify(g[i]);
+        sigma[i] = g[32 + i];
+    }
+    let mut s: [[i16; 256]; 4] = [[0; 256]; 4];
+    for i in 0..k {
+        noise(&mut s[i], &sigma, i as u8);
+        ntt(&mut s[i]);
+    }
+    let mut a: [i16; 256] = [0; 256];
+    let mut acc: [i16; 256] = [0; 256];
+    let mut e: [i16; 256] = [0; 256];
+    for i in 0..k {
+        poly_zero(&mut acc);
+        for j in 0..k {
+            sample_ntt(&mut a, &rho, j as u8, i as u8);
+            basemul_acc(&mut acc, &a, &s[j]);
+        }
+        poly_reduce(&mut acc);
+        poly_tomont(&mut acc);
+        noise(&mut e, &sigma, (k + i) as u8);
+        ntt(&mut e);
+        poly_add(&mut acc, &e);
+        poly_reduce(&mut acc);
+        poly_tobytes_pub(ek, 384 * i, &acc);
+    }
+    for i in 0..32 {
+        ek[384 * k + i] = rho[i];
+    }
+    for i in 0..k {
+        poly_tobytes(dk, 384 * i, &s[i]);
+    }
+}
+
+// 暗号化の共通部分: y の NTT / the shared part of encryption: NTT of y
+fn enc_y(k: u64, r: &[u8; 32], y: &mut [[i16; 256]; 4]) {
+    for i in 0..k {
+        noise(&mut y[i], r, i as u8);
+        ntt(&mut y[i]);
+    }
+}
+
+// u_i = NTT^-1(sum_j A[j][i] o y_j) + e1_i / u_i = NTT^-1(sum_j A[j][i] o y_j) + e1_i
+fn enc_u(k: u64, i: u64, rho: &[u8; 32], y: &[[i16; 256]; 4], r: &[u8; 32], u: &mut [i16; 256]) {
+    let mut a: [i16; 256] = [0; 256];
+    poly_zero(u);
+    for j in 0..k {
+        sample_ntt(&mut a, rho, i as u8, j as u8);
+        basemul_acc(u, &a, &y[j]);
+    }
+    poly_reduce(u);
+    invntt(u);
+    let mut e: [i16; 256] = [0; 256];
+    noise(&mut e, r, (k + i) as u8);
+    poly_add(u, &e);
+    poly_reduce(u);
+}
+
+// v = NTT^-1(sum_j t_j o y_j) + e2 + Decompress_1(m)。t は ek の先頭 384k バイト / v = NTT^-1(sum_j t_j o y_j) + e2 +
+// Decompress_1(m); t is the first 384k bytes of ek
+fn enc_v(k: u64, tb: &[u8], toff: u64, y: &[[i16; 256]; 4], r: &[u8; 32], m: &[u8; 32], v: &mut [i16; 256]) {
+    let mut t: [i16; 256] = [0; 256];
+    poly_zero(v);
+    for j in 0..k {
+        poly_frombytes(&mut t, tb, toff + 384 * j);
+        basemul_acc(v, &t, &y[j]);
+    }
+    poly_reduce(v);
+    invntt(v);
+    let mut e: [i16; 256] = [0; 256];
+    noise(&mut e, r, (2 * k) as u8);
+    poly_add(v, &e);
+    poly_frommsg(&mut e, m);
+    poly_add(v, &e);
+    poly_reduce(v);
+}
+
+// 暗号化して c へ書く（公開の値） / encrypt and write c (public)
+fn kpke_encrypt(k: u64, du: u64, dv: u64, rho: &[u8; 32], tb: &[u8], toff: u64, m: &[u8; 32], r: &[u8; 32], c: &mut [u8]) {
+    let mut y: [[i16; 256]; 4] = [[0; 256]; 4];
+    enc_y(k, r, &mut y);
+    let mut p: [i16; 256] = [0; 256];
+    for i in 0..k {
+        enc_u(k, i, rho, &y, r, &mut p);
+        encode_c(c, 32 * du * i, &p, du);
+    }
+    enc_v(k, tb, toff, &y, r, m, &mut p);
+    encode_c(c, 32 * du * k, &p, dv);
+}
+
+// 暗号化をやり直し、c との差の OR を返す（0 なら同じ） / re-encrypt and return the OR of the differences from c (0 = equal)
+fn kpke_encrypt_diff(k: u64, du: u64, dv: u64, rho: &[u8; 32], tb: &[u8], toff: u64, m: &[u8; 32], r: &[u8; 32], c: &[u8]) -> u8 {
+    let mut y: [[i16; 256]; 4] = [[0; 256]; 4];
+    enc_y(k, r, &mut y);
+    let mut p: [i16; 256] = [0; 256];
+    let mut diff: u8 = 0;
+    for i in 0..k {
+        enc_u(k, i, rho, &y, r, &mut p);
+        diff = diff | diff_c(c, 32 * du * i, &p, du);
+    }
+    enc_v(k, tb, toff, &y, r, m, &mut p);
+    diff = diff | diff_c(c, 32 * du * k, &p, dv);
+    diff
+}
+
+// 復号: m = ByteEncode1(Compress1(v - NTT^-1(s o NTT(u)))) / decryption
+fn kpke_decrypt(k: u64, du: u64, dv: u64, dk: &[u8], c: &[u8], m: &mut [u8; 32]) {
+    let mut s: [i16; 256] = [0; 256];
+    let mut u: [i16; 256] = [0; 256];
+    let mut acc: [i16; 256] = [0; 256];
+    for i in 0..k {
+        decode_c(&mut u, c, 32 * du * i, du);
+        ntt(&mut u);
+        poly_frombytes(&mut s, dk, 384 * i);
+        basemul_acc(&mut acc, &s, &u);
+    }
+    poly_reduce(&mut acc);
+    invntt(&mut acc);
+    decode_c(&mut u, c, 32 * du * k, dv);
+    for i in 0..256 {
+        acc[i] = barrett(u[i] - acc[i]);
+    }
+    poly_tomsg(m, &acc);
+}
+
+// ───── ML-KEM（FIPS 203 の 6 章） / ML-KEM (FIPS 203 section 6) ─────
+
+// KeyGen_internal(d, z): dk = dk_PKE || ek || H(ek) || z
+fn keygen_internal(k: u64, d: &[u8; 32], z: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
+    kpke_keygen(k, d, ek, dk);
+    let n = 384 * k + 32;
+    for i in 0..n {
+        dk[384 * k + i] = ek[i];
+    }
+    let mut h: [u8; 32] = [0; 32];
+    sha3::sha3_256(ek, &mut h);
+    for i in 0..32 {
+        dk[768 * k + 32 + i] = h[i];
+        dk[768 * k + 64 + i] = z[i];
+    }
+}
+
+// Encaps_internal(ek, m): (K, r) = G(m || H(ek))、c = K-PKE.Encrypt(ek, m, r)
+fn encaps_internal(k: u64, du: u64, dv: u64, ek: &[u8], m: &[u8; 32], c: &mut [u8], ss: &mut [u8; 32]) {
+    let mut gin: [u8; 64] = [0; 64];
+    let mut h: [u8; 32] = [0; 32];
+    sha3::sha3_256(ek, &mut h);
+    for i in 0..32 {
+        gin[i] = m[i];
+        gin[32 + i] = h[i];
+    }
+    let mut kr: [u8; 64] = [0; 64];
+    sha3::sha3_512(&gin, &mut kr);
+    let mut r: [u8; 32] = [0; 32];
+    let mut rho: [u8; 32] = [0; 32];
+    for i in 0..32 {
+        r[i] = kr[32 + i];
+        rho[i] = ek[384 * k + i];
+    }
+    kpke_encrypt(k, du, dv, &rho, ek, 0, m, &r, c);
+    for i in 0..32 {
+        ss[i] = kr[i];
+    }
+}
+
+// Decaps_internal(dk, c): 作り直した暗号文が c と違えば K = J(z || c)（暗黙の拒否。select で分岐なし）
+// Decaps_internal(dk, c): when the re-encrypted ciphertext differs from c, K = J(z || c) (implicit rejection, branch-free
+// with select)
+fn decaps_internal(k: u64, du: u64, dv: u64, dk: &[u8], c: &[u8], ss: &mut [u8; 32]) {
+    let mut m: [u8; 32] = [0; 32];
+    kpke_decrypt(k, du, dv, dk, c, &mut m);
+    let mut gin: [u8; 64] = [0; 64];
+    for i in 0..32 {
+        gin[i] = m[i];
+        gin[32 + i] = dk[768 * k + 32 + i];
+    }
+    let mut kr: [u8; 64] = [0; 64];
+    sha3::sha3_512(&gin, &mut kr);
+    let mut st = sha3::shake256_init();
+    let mut z: [u8; 32] = [0; 32];
+    for i in 0..32 {
+        z[i] = dk[768 * k + 64 + i];
+    }
+    sha3::absorb(&mut st, &z);
+    sha3::absorb(&mut st, c);
+    let mut kbar: [u8; 32] = [0; 32];
+    sha3::squeeze(&mut st, &mut kbar);
+    // ek の中の rho は公開の値（dk に入っているので印を外す） / rho inside ek is public (it sits in dk, so the mark is removed)
+    let mut rho: [u8; 32] = [0; 32];
+    let mut r: [u8; 32] = [0; 32];
+    for i in 0..32 {
+        rho[i] = declassify(dk[768 * k + i]);
+        r[i] = kr[32 + i];
+    }
+    let diff = kpke_encrypt_diff(k, du, dv, &rho, dk, 384 * k, &m, &r, c);
+    let same = diff == 0;
+    for i in 0..32 {
+        ss[i] = select(same, kr[i], kbar[i]);
+    }
+}
+
+// 公開鍵の検査（FIPS 203 の 7.2: すべての係数が q 未満） / the encapsulation key check (FIPS 203 section 7.2: every
+// coefficient below q)
+fn ek_check(k: u64, ek: &[u8]) -> bool {
+    let mut ok = true;
+    for i in 0..128 * k {
+        let b0 = ek[3 * i] as u16;
+        let b1 = ek[3 * i + 1] as u16;
+        let b2 = ek[3 * i + 2] as u16;
+        let c0 = (b0 | (b1 << 8)) & 0xfff;
+        let c1 = (b1 >> 4) | (b2 << 4);
+        if c0 >= 3329 || c1 >= 3329 {
+            ok = false;
+        }
+    }
+    ok
+}
+
+// 秘密鍵の検査（FIPS 203 の 7.3: 中の ek のハッシュが合う） / the decapsulation key check (FIPS 203 section 7.3: the hash of
+// the ek inside matches)
+fn dk_check(k: u64, dk: &[u8]) -> bool {
+    let mut st = sha3::sha3_256_init();
+    let mut ekb: [u8; 1568] = [0; 1568];
+    let n = 384 * k + 32;
+    for i in 0..n {
+        ekb[i] = dk[384 * k + i];
+    }
+    let mut h: [u8; 32] = [0; 32];
+    if let Some(w) = ekb.window(0, n) {
+        sha3::absorb(&mut st, w);
+    }
+    sha3::squeeze(&mut st, &mut h);
+    let mut diff: u8 = 0;
+    for i in 0..32 {
+        diff = diff | (h[i] ^ dk[768 * k + 32 + i]);
+    }
+    declassify(diff == 0)
+}
+
+// ───── ML-KEM-768 ─────
+
+fn keygen768_internal(pk: &mut MlKem768Public, sk: &mut MlKem768Secret, d: &[u8; 32], z: &[u8; 32]) {
+    keygen_internal(3, d, z, &mut pk.ek, &mut sk.dk);
+}
+
+fn keygen768(pk: &mut MlKem768Public, sk: &mut MlKem768Secret) -> Result<(), FaultError> {
+    let mut d: [u8; 32] = [0; 32];
+    let mut z: [u8; 32] = [0; 32];
+    random_bytes(&mut d)?;
+    random_bytes(&mut z)?;
+    keygen_internal(3, &d, &z, &mut pk.ek, &mut sk.dk);
+    Ok(())
+}
+
+fn encaps768_internal(pk: &MlKem768Public, ct: &mut [u8; 1088], ss: &mut [u8; 32], m: &[u8; 32]) -> Result<(), FaultError> {
+    if !ek_check(3, &pk.ek) {
+        return Err(EINVAL);
+    }
+    encaps_internal(3, 10, 4, &pk.ek, m, ct, ss);
+    Ok(())
+}
+
+fn encaps768(pk: &MlKem768Public, ct: &mut [u8; 1088], ss: &mut [u8; 32]) -> Result<(), FaultError> {
+    if !ek_check(3, &pk.ek) {
+        return Err(EINVAL);
+    }
+    let mut m: [u8; 32] = [0; 32];
+    random_bytes(&mut m)?;
+    encaps_internal(3, 10, 4, &pk.ek, &m, ct, ss);
+    Ok(())
+}
+
+fn decaps768(sk: &MlKem768Secret, ct: &[u8; 1088], ss: &mut [u8; 32]) -> Result<(), FaultError> {
+    if !dk_check(3, &sk.dk) {
+        return Err(EINVAL);
+    }
+    decaps_internal(3, 10, 4, &sk.dk, ct, ss);
+    Ok(())
+}
+
+// ───── ML-KEM-1024 ─────
+
+fn keygen1024_internal(pk: &mut MlKem1024Public, sk: &mut MlKem1024Secret, d: &[u8; 32], z: &[u8; 32]) {
+    keygen_internal(4, d, z, &mut pk.ek, &mut sk.dk);
+}
+
+fn keygen1024(pk: &mut MlKem1024Public, sk: &mut MlKem1024Secret) -> Result<(), FaultError> {
+    let mut d: [u8; 32] = [0; 32];
+    let mut z: [u8; 32] = [0; 32];
+    random_bytes(&mut d)?;
+    random_bytes(&mut z)?;
+    keygen_internal(4, &d, &z, &mut pk.ek, &mut sk.dk);
+    Ok(())
+}
+
+fn encaps1024_internal(pk: &MlKem1024Public, ct: &mut [u8; 1568], ss: &mut [u8; 32], m: &[u8; 32]) -> Result<(), FaultError> {
+    if !ek_check(4, &pk.ek) {
+        return Err(EINVAL);
+    }
+    encaps_internal(4, 11, 5, &pk.ek, m, ct, ss);
+    Ok(())
+}
+
+fn encaps1024(pk: &MlKem1024Public, ct: &mut [u8; 1568], ss: &mut [u8; 32]) -> Result<(), FaultError> {
+    if !ek_check(4, &pk.ek) {
+        return Err(EINVAL);
+    }
+    let mut m: [u8; 32] = [0; 32];
+    random_bytes(&mut m)?;
+    encaps_internal(4, 11, 5, &pk.ek, &m, ct, ss);
+    Ok(())
+}
+
+fn decaps1024(sk: &MlKem1024Secret, ct: &[u8; 1568], ss: &mut [u8; 32]) -> Result<(), FaultError> {
+    if !dk_check(4, &sk.dk) {
+        return Err(EINVAL);
+    }
+    decaps_internal(4, 11, 5, &sk.dk, ct, ss);
+    Ok(())
+}

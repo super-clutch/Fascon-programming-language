@@ -1,0 +1,15 @@
+// expect: F0507
+// Option の場所の束縛（if let Some(h) = slot）は場所への参照なので、そのまま dispatch へは渡せない（slot.take() で取り出す。
+// 正誤表の 5） / a binding of an Option place (if let Some(h) = slot) refers to the place, so it cannot be handed to
+// dispatch as it is (take it out with slot.take(); item 5 of the errata)
+struct Body { x: f32, v: f32 }
+gpu_arena @bodies: Body[8];
+fn main() {
+    let slot = @bodies.alloc(Body { x: 0.0, v: 1.0 });
+    if let Some(h) = slot {
+        let f = @bodies.dispatch(1, 1, 32, h);
+    }
+    if let Some(h2) = slot {
+        @bodies[h2].x = 5.0;
+    }
+}

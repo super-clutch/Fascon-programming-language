@@ -1,0 +1,9 @@
+// expect: F0382
+// reset で手放した量子ビットを、もう一度測ることはできない / a qubit given up with reset cannot be measured again
+qpu_arena @qpu: Qubit[8];
+fn main() {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.reset(q);
+    let m = @qpu.measure(q);
+    print_int(m as i64);
+}

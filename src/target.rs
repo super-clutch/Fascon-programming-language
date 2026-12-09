@@ -162,12 +162,101 @@ impl Topology {
     }
 }
 
-/// `--target` の値を読む: アーキテクチャ・プロファイル・その組み合わせ（`+` `,` `:` `/` で区切る）
-/// read a `--target` value: an architecture, a profile, or both (joined by `+`, `,`, `:` or `/`)
-///   x86_64 | aarch64 | portable | rtos | generic-os | generic-os+aarch64 | rtos,x86_64 ...
+/// 32 ビット（ILP32）の CPU（`--target i686 | armv7 | armv7m | armv6m | riscv32`）。usize / isize / ポインタは 4 バイト、
+/// Id は 32 ビット（[世代 32-K | 添字 K]、K ≤ 20 = 世代は 12 ビット以上）、アリーナの表は 32 ビットの番地空間に収める。
+/// 生成 C はアーキテクチャに依存しない移植可能な C のまま（Target::Portable）で、FASCON2_ILP32 と CPU の印を定義する。
+/// 64 ビットのターゲットの生成 C は 1 バイトも変わらない
+/// a 32-bit (ILP32) CPU (`--target i686 | armv7 | armv7m | armv6m | riscv32`): usize / isize / pointers are 4 bytes, an Id
+/// is 32 bits ([generation 32-K | index K], K ≤ 20 = at least 12 generation bits), and arena tables fit the 32-bit address
+/// space. The generated C stays architecture-neutral portable C (Target::Portable) and defines FASCON2_ILP32 and a CPU
+/// marker. The generated C of 64-bit targets does not change by a single byte
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cpu32 {
+    /// IA-32（Pentium 4 以降を想定: SSE2 の 128 ビット。SSE2 のない CPU は -mno-sse で SWAR の形）
+    /// IA-32 (Pentium 4 or later assumed: 128-bit SSE2; CPUs without SSE2 get the SWAR forms with -mno-sse)
+    I686,
+    /// ARMv7-A（Cortex-A7 / A9 / A15。NEON があれば 128 ビット、なければ SWAR） / ARMv7-A (128-bit NEON if present, else SWAR)
+    Armv7,
+    /// ARMv7-M（Cortex-M3 / M4 / M7: SIMD なし → SWAR） / ARMv7-M (no SIMD → SWAR)
+    Armv7m,
+    /// ARMv6-M（Cortex-M0 / M0+: SIMD・CLZ・RBIT なし → SWAR の popcount / ctz） / ARMv6-M (no SIMD, CLZ or RBIT → SWAR)
+    Armv6m,
+    /// RV32（RV32I / IMAC / GC: V 拡張がなければ SWAR） / RV32 (SWAR without the V extension)
+    Riscv32,
+}
+
+impl Cpu32 {
+    pub fn parse(s: &str) -> Option<Cpu32> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "i686" | "i586" | "i386" | "ia32" | "ia-32" | "x86-32" | "x86_32" | "x86-ilp32" => Some(Cpu32::I686),
+            "armv7" | "armv7a" | "armv7-a" | "arm" | "arm32" | "armhf" | "cortex-a7" | "cortex-a9" | "cortex-a15" => Some(Cpu32::Armv7),
+            "armv7m" | "armv7-m" | "armv7em" | "armv7e-m" | "thumbv7m" | "thumbv7em" | "cortex-m3" | "cortex-m4" | "cortex-m7" => Some(Cpu32::Armv7m),
+            "armv6m" | "armv6-m" | "thumbv6m" | "cortex-m0" | "cortex-m0plus" | "cortex-m0+" => Some(Cpu32::Armv6m),
+            "riscv32" | "rv32" | "rv32i" | "rv32im" | "rv32imc" | "rv32imac" | "rv32gc" | "rv32imafc" => Some(Cpu32::Riscv32),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Cpu32::I686 => "i686",
+            Cpu32::Armv7 => "armv7",
+            Cpu32::Armv7m => "armv7m",
+            Cpu32::Armv6m => "armv6m",
+            Cpu32::Riscv32 => "riscv32",
+        }
+    }
+    /// 生成 C が定義する CPU の印 / the CPU marker the generated C defines
+    pub fn define(self) -> &'static str {
+        match self {
+            Cpu32::I686 => "FASCON2_CPU32_I686",
+            Cpu32::Armv7 => "FASCON2_CPU32_ARMV7",
+            Cpu32::Armv7m => "FASCON2_CPU32_ARMV7M",
+            Cpu32::Armv6m => "FASCON2_CPU32_ARMV6M",
+            Cpu32::Riscv32 => "FASCON2_CPU32_RISCV32",
+        }
+    }
+    /// ベクトルの幅と SWAR の説明（報告用） / the vector width and SWAR, for reports
+    pub fn simd_note(self, ja: bool) -> &'static str {
+        match (self, ja) {
+            (Cpu32::I686, true) => "SSE2 の 128 ビット（xmm 8 本: AVX があっても 128 ビット）。SSE2 なし（-mno-sse）は SWAR",
+            (Cpu32::I686, false) => "128-bit SSE2 (8 xmm registers: 128 bits even with AVX); SWAR without SSE2 (-mno-sse)",
+            (Cpu32::Armv7, true) => "NEON があれば 128 ビット（浮動小数点の加算は VFP のスカラ）、なければ SWAR",
+            (Cpu32::Armv7, false) => "128-bit NEON when present (float adds use scalar VFP), SWAR otherwise",
+            (Cpu32::Armv7m, true) => "SIMD なし: SWAR（マスクはビット演算、ctz は RBIT + CLZ）",
+            (Cpu32::Armv7m, false) => "no SIMD: SWAR (masks from bit operations, ctz with RBIT + CLZ)",
+            (Cpu32::Armv6m, true) => "SIMD・CLZ なし: SWAR（popcount と ctz もシフト・AND・加算だけ）",
+            (Cpu32::Armv6m, false) => "no SIMD or CLZ: SWAR (popcount and ctz from shifts, ANDs and adds only)",
+            (Cpu32::Riscv32, true) => "V 拡張がなければ SWAR（Zbb がなければ popcount / ctz も SWAR）",
+            (Cpu32::Riscv32, false) => "SWAR without the V extension (popcount / ctz too without Zbb)",
+        }
+    }
+    /// `fascon stack` が使う GCC（-fcallgraph-info）の候補と、32 ビットの ABI のフラグ / the GCC candidates for `fascon stack`
+    /// (-fcallgraph-info) and the 32-bit ABI flags
+    pub fn stack_cc(self) -> (&'static [&'static str], &'static [&'static str]) {
+        match self {
+            Cpu32::I686 => (&["gcc", "cc"], &["-m32", "-msse2", "-mfpmath=sse"]),
+            Cpu32::Armv7 => (&["arm-none-eabi-gcc", "arm-linux-gnueabihf-gcc"], &["-march=armv7-a", "-marm", "-ffreestanding"]),
+            Cpu32::Armv7m => (&["arm-none-eabi-gcc"], &["-mcpu=cortex-m3", "-mthumb", "-ffreestanding"]),
+            Cpu32::Armv6m => (&["arm-none-eabi-gcc"], &["-mcpu=cortex-m0", "-mthumb", "-ffreestanding"]),
+            Cpu32::Riscv32 => (&["riscv32-unknown-elf-gcc", "riscv64-unknown-elf-gcc", "riscv64-linux-gnu-gcc"], &["-march=rv32imac", "-mabi=ilp32", "-ffreestanding"]),
+        }
+    }
+}
+
+/// `--target` の値の中の 32 ビットの CPU / the 32-bit CPU inside a `--target` value
+pub fn cpu32_of_spec(s: &str) -> Option<Cpu32> {
+    s.split(|c| c == '+' || c == ',' || c == ':' || c == '/').find_map(Cpu32::parse)
+}
+
+/// `--target` の値を読む: アーキテクチャ・プロファイル・その組み合わせ（`+` `,` `:` `/` で区切る）。32 ビットの CPU
+/// （i686 / armv7 / armv7m / armv6m / riscv32）は cpu32_of_spec が返し、ここではアーキテクチャを決めない（移植可能な C）
+/// read a `--target` value: an architecture, a profile, or both (joined by `+`, `,`, `:` or `/`). A 32-bit CPU (i686 /
+/// armv7 / armv7m / armv6m / riscv32) is returned by cpu32_of_spec and sets no architecture here (portable C)
+///   x86_64 | aarch64 | portable | rtos | generic-os | generic-os+aarch64 | rtos,x86_64 | i686 | rtos+armv7m ...
 pub fn parse_spec(s: &str) -> Option<(Option<Target>, Option<Profile>)> {
     let mut arch = None;
     let mut prof = None;
+    let mut cpu32 = false;
     for part in s.split(|c| c == '+' || c == ',' || c == ':' || c == '/') {
         let p = part.trim().to_ascii_lowercase();
         if p.is_empty() {
@@ -178,10 +267,16 @@ pub fn parse_spec(s: &str) -> Option<(Option<Target>, Option<Profile>)> {
             "generic-os" | "generic_os" | "genericos" | "os" | "general" | "mobile" | "server" | "desktop" => prof = Some(Profile::GenericOs),
             "hpc" | "hpc-node" | "supercomputer" | "numa" | "workstation" => prof = Some(Profile::Hpc),
             "classic" | "1.0" => prof = Some(Profile::Classic),
+            other if Cpu32::parse(other).is_some() => cpu32 = true,
             other => arch = Some(Target::parse(other)?),
         }
     }
-    if arch.is_none() && prof.is_none() {
+    if arch.is_none() && prof.is_none() && !cpu32 {
+        return None;
+    }
+    // 32 ビットの CPU と 64 ビットのアーキテクチャ（x86_64 / aarch64）は一緒に選べない / a 32-bit CPU and a 64-bit
+    // architecture (x86_64 / aarch64) cannot be chosen together
+    if cpu32 && matches!(arch, Some(Target::X86_64) | Some(Target::Aarch64)) {
         return None;
     }
     Some((arch, prof))

@@ -1,0 +1,9 @@
+// expect: F2710
+// 量子レジスタの量子ビットの数は 1〜4096: 0 本のレジスタは確保できない
+// the qubit count of a register is 1 to 4096: a register of 0 qubits cannot be allocated
+qpu_arena @qpu: Qubit[8];
+fn main() {
+    if let Some(reg) = @qpu.alloc_reg(0) {
+        @qpu.reset_reg(reg);
+    }
+}

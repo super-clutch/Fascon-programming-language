@@ -95,6 +95,9 @@ pub fn scan_text(text: &str, rel: &str) -> Vec<String> {
                     // declarations, the handle types, `.dispatch(..)`
                     "gpu_arena" | "gpu_dispatch" | "GpuBuf" | "GpuFence" => Some("GPU / Accelerator offload"),
                     "dispatch" if k > 0 && matches!(toks[k - 1], Tok::Dot) && matches!(toks.get(k + 1), Some(Tok::LParen)) => Some("GPU / Accelerator offload"),
+                    // 量子計算: qpu_arena の宣言・量子ビットと引換券の型 / quantum computing: qpu_arena declarations, the qubit
+                    // and ticket types
+                    "qpu_arena" | "Qubit" | "QReg" | "QpuFence" => Some("Quantum / QPU offload"),
                     "dma" if matches!(toks.get(k + 1), Some(Tok::Ident(n)) if n == "own") || matches!(toks.get(k + 2), Some(Tok::Colon)) => Some("DMA"),
                     "irq" if matches!(toks.get(k + 1), Some(Tok::Ident(_)) | Some(Tok::Fn)) => Some("interrupt handler"),
                     "user_mem" => Some("user memory (EL0)"),

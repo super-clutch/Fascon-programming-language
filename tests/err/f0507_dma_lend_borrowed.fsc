@@ -1,0 +1,15 @@
+// expect: F0507
+// 借りたハンドル（&mut の引数）は貸し出せない: 装置が持っているスロットを持ち主が書けてしまう（正誤表の 5） / a borrowed
+// handle (a &mut parameter) cannot be lent: its owner could write the slot that the device holds (item 5 of the errata)
+#[wire(le)] struct Req { kind: u32 }
+dma_arena @req: Req[4];
+fn give(h: &mut Dma<@req>) {
+    @req.lend(h);
+}
+fn main() {
+    if let Some(h) = @req.alloc(Req { kind: 0 }) {
+        let mut k = h;
+        give(&mut k);
+        @req[k].kind = 1;
+    }
+}

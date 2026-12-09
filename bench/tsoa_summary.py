@@ -90,7 +90,7 @@ def main():
             continue
         _round, label, op, fns, cns, _fcy, _ccy = parts
         size, build = label.split(" ", 1)
-        variant, cc, march = build.split("-")
+        variant, cc, march = build.split("-")[:3]
         rows.setdefault((size, cc, march, op), {}).setdefault(variant, []).append(float(fns))
         rows[(size, cc, march, op)].setdefault("C", []).append(float(cns))
         cyc.setdefault((size, cc, march, op), {}).setdefault(variant, []).append(float(fns) * cur)
@@ -101,7 +101,9 @@ def main():
         if k[3] not in ops:
             ops.append(k[3])
     print("core clock: %.2f-%.2f GHz over the runs (IMUL chain, median %.2f); ns per task (cycles per task, each run at its own clock); medians over the rounds" % (min(ghz or [0]), max(ghz or [0]), g))
-    for size in ("60000", "4194304"):
+    # 大きさは結果から（tsoa_bench.sh は 60000 と 4194304、tsoa_bench_ilp32.sh は 60000 と 1048576） / sizes come from the
+    # results (tsoa_bench.sh: 60000 and 4194304; tsoa_bench_ilp32.sh: 60000 and 1048576)
+    for size in sorted({k[0] for k in rows}, key=int):
         for cc in ("gcc", "clang"):
             for march in ("base", "native"):
                 hdr = "%s tasks, %s, %s" % (size, cc, "baseline (SSE2)" if march == "base" else "-march=native")

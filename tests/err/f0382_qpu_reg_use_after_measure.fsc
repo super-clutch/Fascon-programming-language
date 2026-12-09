@@ -1,0 +1,11 @@
+// expect: F0382
+// 測定したレジスタはもう無い: measure_reg のあとでゲートを掛けている（複製不可能定理）
+// a measured register is gone: a gate is applied after measure_reg (the no-cloning theorem)
+qpu_arena @qpu: Qubit[8];
+fn main() {
+    let reg = @qpu.alloc_reg(2).unwrap();
+    @qpu.h_at(&mut reg, 0);
+    let bits = @qpu.measure_reg(reg);
+    @qpu.x_at(&mut reg, 1);
+    print_int(bits as i64);
+}

@@ -1,0 +1,12 @@
+// expect: F0499
+// 借りた量子ビット（&mut の引数）を 2 量子ビットのゲートの両方に渡すのも同じ / passing one borrowed qubit (a &mut parameter)
+// to both sides of a two-qubit gate is the same error
+qpu_arena @qpu: Qubit[8];
+fn twist(q: &mut Qubit<@qpu>) {
+    @qpu.swap(q, q);
+}
+fn main() {
+    let q0: Qubit<@qpu> = @qpu.alloc().unwrap();
+    twist(&mut q0);
+    @qpu.reset(q0);
+}

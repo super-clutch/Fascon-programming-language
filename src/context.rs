@@ -304,9 +304,15 @@ impl<'a, 'p> Walk<'a, 'p> {
                     // on generic-os a free of a shared arena is lock-free (per-CPU magazines + RCU-deferred reclamation; no critical)
                     Some(MethodKind::ArenaFree(a)) | Some(MethodKind::ArenaRemove(a)) if self.lockfree(a) => {}
                     Some(MethodKind::ArenaGetMut(a)) | Some(MethodKind::ArenaFree(a)) | Some(MethodKind::ArenaRemove(a)) | Some(MethodKind::DmaLend(a)) | Some(MethodKind::DmaReclaim(a)) | Some(MethodKind::GpuDispatch(a)) | Some(MethodKind::GpuReclaim(a)) => self.acc(a, true, e.span),
+                    // qpu_arena: 確保・ゲート・測定・リセット・回路の実行は表と装置の状態を書く / qpu_arena: alloc, gates,
+                    // measure, reset and circuit runs write the table and the device state
+                    Some(MethodKind::QpuAlloc(a)) | Some(MethodKind::QpuGate(a, _)) | Some(MethodKind::QpuMeasure(a)) | Some(MethodKind::QpuReset(a)) | Some(MethodKind::QpuDispatch(a)) | Some(MethodKind::QpuReclaim(a)) => self.acc(a, true, e.span),
+                    // 量子レジスタ: 確保・添字のゲート・測定・リセットも同じ / quantum registers: allocation, indexed gates,
+                    // measurement and reset alike
+                    Some(MethodKind::QpuAllocReg(a, _)) | Some(MethodKind::QpuGateAt(a, _, _)) | Some(MethodKind::QpuMeasureReg(a, _)) | Some(MethodKind::QpuResetReg(a, _)) => self.acc(a, true, e.span),
                     // 装置の完了を待つ: 閉じた区間の中と割り込みから届く関数では F2603 / waiting for the device: F2603 inside
                     // closed sections and in functions reachable from interrupts
-                    Some(MethodKind::GpuReclaimWait(a)) => {
+                    Some(MethodKind::GpuReclaimWait(a)) | Some(MethodKind::QpuReclaimWait(a)) => {
                         self.acc(a, true, e.span);
                         // atomic / rcu_read だけの中なら Sleep 効果の検査（F3203）に任せる / inside atomic / rcu_read only,
                         // the Sleep-effect check (F3203) reports it
@@ -596,7 +602,7 @@ pub fn analyze(s: &mut Sema) {
     }
     // 全コアで 1 つの実体（共有アリーナ・マルチコアの dma_arena） / regions with one instance for every core (shared arenas,
     // and dma_arena on multi-core)
-    let global = |a: usize| s.t.arenas[a].shared || (s.smp && (s.t.arenas[a].dma || s.t.arenas[a].gpu));
+    let global = |a: usize| s.t.arenas[a].shared || (s.smp && (s.t.arenas[a].dma || s.t.arenas[a].gpu || s.t.arenas[a].qpu));
     // P1: 保護なしアクセス（F2601） / unprotected access
     let mut shared: Vec<(usize, String)> = Vec::new();
     let mut seen: HashSet<(u32, usize)> = HashSet::new();

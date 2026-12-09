@@ -16,6 +16,19 @@
                     書かない）、PC の真似を ASan + UBSan と TSan で走らせ、--gpu=off でも同じ出力。regions とパッケージのラベル
                     the C of tests/ok/gpu_offload.fsc uses fascon_plat_gpu_* only (no thread, GPU or NUMA API, no assembly),
                     the PC emulation runs under ASan + UBSan and TSan, --gpu=off prints the same; regions and the package label
+- qpu_arena       : tests/ok/qpu_bell_state.fsc・qpu_qft_reg.fsc の生成 C が fascon_plat_qpu_* の 6 つだけを使い（量子 SDK・
+                    スレッドの API・アセンブリを書かない）、ゲートはコマンドの列にまとめて送る。PC の状態ベクトルのシミュレータを
+                    ASan + UBSan と TSan で、-Werror（gcc / clang）で、--qpu=off のスタブ（F2713・シミュレータをリンクしない・
+                    #[allow(qpu_stub)]）、tests/qpu/seed.fsc の乱数の種の固定（i686・armv7 でも同じビット）、tests/qpu/drop_warn.fsc
+                    の警告 F2714、tests/qpu/self_index.fsc のパニック 0x0014、FASCON_QPU_LIB（tests/qpu/plugin_backend.c を共有
+                    ライブラリにして読み込み、40 本のレジスタとバッチの数を確かめる）、regions とパッケージのラベル
+                    the C of tests/ok/qpu_bell_state.fsc and qpu_qft_reg.fsc uses only the six fascon_plat_qpu_* hooks (no
+                    quantum SDK, thread API or assembly) and sends gates in batches from a command queue; the PC state-vector
+                    simulator under ASan + UBSan and TSan and with -Werror (gcc / clang); the --qpu=off stub (F2713, no
+                    simulator linked, #[allow(qpu_stub)]); the fixed seed of tests/qpu/seed.fsc (the same bits on i686 and
+                    armv7); warning F2714 of tests/qpu/drop_warn.fsc; panic 0x0014 of tests/qpu/self_index.fsc; FASCON_QPU_LIB
+                    (tests/qpu/plugin_backend.c built as a shared library and loaded: a 40-qubit register and the number of
+                    batches); regions and the package label
 - --target hpc    : tests/ok/hpc_compute.fsc の生成 C（64 ビット Id・コアの入口のピン留めと NUMA の固定）と regions の HPC の節、
                     tests/hpc/io_noise.fsc の警告 F3901 / the C of tests/ok/hpc_compute.fsc (64-bit Ids, pinning and NUMA binding
                     at core entries), the HPC section of regions, and the F3901 warning of tests/hpc/io_noise.fsc
@@ -26,6 +39,28 @@
                     ASan + UBSan + LeakSanitizer + the alias check (-DFASCON2_GC_ALIAS_CHECK), the shared gc_arena under TSan
 - tests/float/    : fascon_put_f64 / _f32 をビットの並み 40 万個で Python と比べる / the float printer against Python on 400,000
                     bit patterns
+- 32 ビット       : --target i686 / armv7 / armv7m / armv6m / riscv32（ILP32）。tests/ok を i686（cc -m32）と armv7（clang +
+                    qemu-arm）で走らせて 64 ビットと同じ出力、中核のプログラムを Cortex-M0 / M3・RV32 で C ライブラリなしで
+                    （qemu-arm / qemu-riscv32）、ラッチのハーネス・列・あふれの panic、生成 C の形、fascon stack の 32 ビットの ABI、
+                    密 / 疎のハイブリッドの走査関数（tests/cols/rmw_hybrid.c）を各ターゲットで。道具がない組は飛ばす
+                    32-bit: --target i686 / armv7 / armv7m / armv6m / riscv32 (ILP32). tests/ok on i686 (cc -m32) and armv7 (clang +
+                    qemu-arm) with the same output as 64-bit, core programs on Cortex-M0 / M3 and RV32 without a C library
+                    (qemu-arm / qemu-riscv32), the latch harness, columns and the overflow panic, the shape of the C, the 32-bit
+                    ABI of fascon stack, and the dense / sparse hybrid kernels (tests/cols/rmw_hybrid.c) on every target;
+                    combinations whose tools are missing are skipped
+- 暗号（crypto::）: tests/ok/crypto_kat.fsc（FIPS 202 / 203 / 204・RFC 7748 / 8439 の公式ベクタ）・crypto_api・crypto_hybrid を
+                    PC・i686・armv7・C ライブラリなしの Cortex-M0 / M3・RV32 と AArch64（qemu-aarch64）、PC の rtos / generic-os / hpc で
+                    同じ出力、fascon stack lib/crypto/ml_kem.fsc --target armv7m --limit 16384、
+                    #[secret] の自動消去（tests/crypto/wipe.fsc の
+                    探りを gcc / clang の -O2 と ASan + UBSan で: 戻った関数のスタックに鍵のバイトが残らない）、crypto::ffi_bridge を
+                    mbedTLS / BearSSL とつなぐ（tests/crypto/ffi.fsc。ライブラリがなければ飛ばす）
+                    cryptography (crypto::): tests/ok/crypto_kat.fsc (official vectors of FIPS 202 / 203 / 204 and RFC 7748 / 8439),
+                    crypto_api and crypto_hybrid print the same on the PC, i686, armv7, Cortex-M0 / M3 and RV32 without a C library
+                    and AArch64 (qemu-aarch64), and with --target rtos / generic-os / hpc on the PC; fascon stack
+                    lib/crypto/ml_kem.fsc --target armv7m --limit 16384; the automatic
+                    wiping of #[secret] (the probe of tests/crypto/wipe.fsc under gcc / clang -O2 and ASan + UBSan: no key bytes
+                    left on the stack of returned functions); crypto::ffi_bridge linked with mbedTLS / BearSSL
+                    (tests/crypto/ffi.fsc; skipped without the libraries)
 - examples/*.fsc  : 検査が通り、PC 上の実行が FASCON-KERNEL-OK / 画面保存まで進むこと
                     must check clean; the PC run must reach FASCON-KERNEL-OK / save the screen
 - tests/cols/      : 列（集計の列・ビット列・鍵の列）。cols.fsc の出力が --columns on / mirrored / off のどれでも cols.expected と一致し、
@@ -45,6 +80,7 @@
 """
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -54,6 +90,9 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 FASCON = args[0] if args else shutil.which("fascon") or os.path.join(ROOT, "target", "release", "fascon")
+# 相対パスは絶対パスに（ほかのフォルダから呼ぶ検査がある） / a relative path becomes absolute (some checks run from other folders)
+if os.path.sep in FASCON or (os.path.altsep and os.path.altsep in FASCON):
+    FASCON = os.path.abspath(FASCON)
 QEMU = "--qemu" in sys.argv
 FUZZ = 8
 if "--fuzz" in sys.argv:
@@ -77,6 +116,12 @@ def report(ok, name, detail=""):
     else:
         failed += 1
         print("FAIL", name, detail)
+
+
+# 動かせなかった検査（道具や実行時ライブラリがない）は PASS にも FAIL にも数えない
+# a check that could not run (a missing tool or runtime library) counts as neither PASS nor FAIL
+def skip(name, why):
+    print("SKIP", name, "(%s)" % why)
 
 
 tmp = tempfile.mkdtemp(prefix="fascon-tests-")
@@ -468,6 +513,156 @@ r = run([FASCON, "build", os.path.join(pk, "main.fsc"), "--out-dir", os.path.joi
 toml = open(os.path.join(pk, "fascon.toml"), encoding="utf-8").read()
 report(r.returncode == 0 and 'safety = "Low-Level / Hardware"' in toml and "GPU / Accelerator offload (main.fsc:14)" in toml and "GPU / Accelerator offload (main.fsc:27)" in toml, "pkg safety label (gpu_arena / .dispatch: GPU / Accelerator offload)", toml[-500:])
 
+# qpu_arena: 生成 C は runtime の f20_qpu_* を通して fascon_plat_qpu_* の 6 つだけを呼び、量子 SDK・スレッドの API・インライン
+# アセンブリを直接書かないこと。ゲートはコマンドの列に積み、測定のときにまとめて送る。PC の状態ベクトルのシミュレータを ASan + UBSan と TSan で走らせて ok/qpu_bell_state.expected と
+# 同じ出力。--qpu=off はスタブ（シミュレータをリンクしない・F2713 の警告・ok/qpu_bell_state.off.expected）、#[allow(qpu_stub)] で
+# 警告が消える。FASCON_QPU_SEED で測定の並びが固定され（x86-64 と i686 で同じビット）、種を変えると変わる。fascon regions の
+# 報告とパッケージの安全性ラベル（"Quantum / QPU offload"）
+# qpu_arena: the generated C calls only the six fascon_plat_qpu_* hooks (through f20_qpu_* of the runtime; gates are queued and
+# sent in batches at measurement) and writes no
+# quantum SDK, thread API or inline assembly itself. The PC state-vector simulator runs under ASan + UBSan and TSan with the
+# output of ok/qpu_bell_state.expected. --qpu=off is the stub (the simulator is not linked, warning F2713,
+# ok/qpu_bell_state.off.expected), and #[allow(qpu_stub)] lifts the warning. FASCON_QPU_SEED fixes the sequence of
+# measurements (the same bits on x86-64 and i686) and another seed changes it. Also the fascon regions report and the
+# package safety label ("Quantum / QPU offload")
+src = os.path.join(ROOT, "tests", "ok", "qpu_bell_state.fsc")
+circ = os.path.join(ROOT, "tests", "ok", "qpu_bell_state.qpu.c")
+expected = open(os.path.join(ROOT, "tests", "ok", "qpu_bell_state.expected"), encoding="utf-8").read()
+expected_off = open(os.path.join(ROOT, "tests", "ok", "qpu_bell_state.off.expected"), encoding="utf-8").read()
+out = os.path.join(tmp, "qpu-gen")
+r = run([FASCON, "build", src, "--out-dir", out])
+gen = open(os.path.join(out, "qpu_bell_state.fascon.c"), encoding="utf-8").read() if r.returncode == 0 else ""
+QPU_SDK = (r"\bqiskit", r"\bcirq\b", r"\bbraket", r"\bqsharp", r"\bQuEST", r"\bqulacs", r"\bcustatevec", r"\bcuQuantum", r"\bpennylane", r"\bfascon_plat_qpu_", r"\bhost_qpu_")
+banned = [w for w in BANNED_C + QPU_SDK if re.search(w, c_code_only(gen))]
+need = ["#define FASCON2_QPU 1", "static F20QpuQueue arena_qpu_qpu_q;", "f20_qpu_alloc(ARENA_qpu_QPU_ID, &arena_qpu_qpu_q, count, F20_ID_INDEX(q, ARENA_qpu_K))", "f20_qpu_gate1(ARENA_qpu_QPU_ID, &arena_qpu_qpu_q, op, arena_qpu_qdev(q, 1u), param)", "f20_qpu_gate2(ARENA_qpu_QPU_ID, &arena_qpu_qpu_q, op, d0, d1, param)", "f20_qpu_measure(ARENA_qpu_QPU_ID, &arena_qpu_qpu_q, dev)", "f20_qpu_reset(ARENA_qpu_QPU_ID, &arena_qpu_qpu_q, dev, count)", "f20_qpu_dispatch(ARENA_qpu_QPU_ID, circuit, shots)", "if (wait) f20_qpu_flush(ARENA_qpu_QPU_ID, &arena_qpu_qpu_q);", "arena_qpu_gate2(FASCON_QPU_CX, ", "void fascon_qpu_circuit_register(uint32_t circuit_id, fascon_qpu_circuit_fn fn)"]
+missing = [x for x in need if x not in gen]
+# runtime の QPU の節が呼ぶ装置の入口は fascon_plat_qpu_* だけ / the device entry points of the QPU section of the runtime are
+# fascon_plat_qpu_* only
+rt = open(os.path.join(ROOT, "runtime", "fascon2_rt.h"), encoding="utf-8").read()
+qsec = rt.split("#if defined(FASCON2_QPU)\n", 1)[1].split("\n#endif\n\n", 1)[0] if "#if defined(FASCON2_QPU)\n" in rt else ""
+hooks = sorted(set(re.findall(r"\bfascon_plat_qpu_[a-z0-9_]+", c_code_only(qsec))))
+sdk_rt = [w for w in QPU_SDK[:-2] + BANNED_C if re.search(w, c_code_only(qsec))]
+ok = bool(gen) and not banned and not missing and hooks == ["fascon_plat_qpu_alloc", "fascon_plat_qpu_dispatch", "fascon_plat_qpu_flush_batch", "fascon_plat_qpu_poll", "fascon_plat_qpu_reset_range", "fascon_plat_qpu_wait"] and not sdk_rt
+# コマンドの列: ゲートは f20_qpu_push で積むだけで、装置へ出るのは f20_qpu_flush（fascon_plat_qpu_flush_batch）だけ。flush は
+# measure・measure_reg・reclaim_wait・満杯・レジスタのリセットの前・alloc の空き待ちでだけ呼ばれる
+# the command queue: gates are only pushed with f20_qpu_push, and only f20_qpu_flush (fascon_plat_qpu_flush_batch) reaches the
+# device; flush is called only at measure, measure_reg, reclaim_wait, a full queue, before a register reset and when alloc
+# waits for released qubits
+gate_bodies = re.findall(r"static inline FASCON_MAYBE_UNUSED void f20_qpu_gate[12]\([^)]*\) \{(.*?)\n\}", qsec, re.S)
+ok = ok and len(gate_bodies) == 2 and all("f20_qpu_push" in b and "flush" not in b for b in gate_bodies) and "fascon_plat_qpu_flush_batch(qpu_id, q->cmd, q->len, q->meas)" in qsec
+report(ok, "ok/qpu_bell_state.fsc (C: qubits, gates, measure and dispatch through f20_qpu_* -> the 6 fascon_plat_qpu_* hooks only, gates queued and sent in batches, no quantum SDK / thread API / asm)", "banned: %s, missing: %s, hooks: %s, runtime: %s" % (banned, missing, hooks, sdk_rt))
+# レジスタ（QReg）: 生成 C は添字のゲート・measure_reg・reset_reg を arena_qpu_* で書き、範囲外は 0x000C、制御 = 標的は 0x0014
+# registers (QReg): the generated C writes indexed gates, measure_reg and reset_reg with arena_qpu_*; out of range is 0x000C and
+# control = target is 0x0014
+regsrc = os.path.join(ROOT, "tests", "ok", "qpu_qft_reg.fsc")
+rout = os.path.join(tmp, "qpu-reg-gen")
+r = run([FASCON, "build", regsrc, "--out-dir", rout, "--lang", "en"])
+rgen = open(os.path.join(rout, "qpu_qft_reg.fascon.c"), encoding="utf-8").read() if r.returncode == 0 else ""
+rneed = ["arena_qpu_qalloc(4u)", "arena_qpu_gate2_at(FASCON_QPU_CP, ", "arena_qpu_gate1_at(FASCON_QPU_H, ", "arena_qpu_measure_reg(", "arena_qpu_qreset_reg(", "fascon_plat_kernel_panic(FASCON_PANIC_BOUNDS, ", "fascon_plat_kernel_panic(FASCON_PANIC_QPU_SELF, ", "f20_qpu_measure_reg(ARENA_qpu_QPU_ID, &arena_qpu_qpu_q, base, count)"]
+rbanned = [w for w in BANNED_C + QPU_SDK if re.search(w, c_code_only(rgen))]
+rmissing = [x for x in rneed if x not in rgen]
+report(bool(rgen) and not rbanned and not rmissing and "warning[F2714]" in r.stderr, "ok/qpu_qft_reg.fsc (C: registers with indexed gates, measure_reg / reset_reg, range check 0x000C and control = target 0x0014; F2714 for the early return)", "banned: %s, missing: %s, %s" % (rbanned, rmissing, r.stderr[-300:]))
+# F2714 の警告の行（宣言の行）と、警告の付かない量子ビット / the lines of the F2714 warnings (declarations) and qubits without one
+r = run([FASCON, "check", os.path.join(ROOT, "tests", "qpu", "drop_warn.fsc"), "--json", "--lang", "en", "--engine", "1"])
+try:
+    ds = [(d["code"], d["severity"], d["line"]) for d in json.loads(r.stdout)]
+except Exception:
+    ds = []
+r2 = run([FASCON, "check", os.path.join(ROOT, "examples", "quantum_bell.fsc"), "--json", "--lang", "en", "--engine", "1"])
+try:
+    ds2 = json.loads(r2.stdout)
+except Exception:
+    ds2 = None
+report(ds == [("F2714", "warning", 16), ("F2714", "warning", 24), ("F2714", "warning", 25), ("F2714", "warning", 30)] and ds2 == [], "qpu/drop_warn.fsc (F2714: early return, end of main, if-let arm, statement value; none after measure / reset_reg / a hand-off; quantum_bell.fsc has none)", "%s %s" % (ds, r2.stdout[:300]))
+r = run([FASCON, "run", src, "--out-dir", os.path.join(tmp, "qpu-off"), "--qpu=off", "--lang", "en"]) if have_cc else None
+if r is not None:
+    qoff = os.path.join(tmp, "qpu-off", "qpu_bell_state.fascon.c")
+    exe = os.path.join(tmp, "qpu-off", "qpu_bell_state" + (".exe" if sys.platform.startswith("win") else ""))
+    sim_linked = False
+    if shutil.which("nm") and os.path.isfile(exe):
+        nm = run(["nm", exe])
+        sim_linked = nm.returncode != 0 or re.search(r"\b(fascon_plat_qpu_|host_qpu_)", nm.stdout) is not None
+    ok = r.returncode == 0 and r.stdout == expected_off and "warning[F2713]" in r.stderr and os.path.isfile(qoff) and "#define FASCON2_QPU_OFF 1" in open(qoff, encoding="utf-8").read() and not sim_linked
+    report(ok, "ok/qpu_bell_state.fsc (--qpu=off: the stub, gates do nothing and measurements give 0, warning F2713, no simulator linked)", r.stderr[-400:] + r.stdout[-300:] + (" (simulator symbols found)" if sim_linked else ""))
+qs = os.path.join(tmp, "qpu-stub-ok")
+os.makedirs(qs, exist_ok=True)
+with open(os.path.join(qs, "allowed.fsc"), "w", encoding="utf-8") as fh:
+    fh.write(open(src, encoding="utf-8").read().replace("qpu_arena @qpu: Qubit[64];", "#[allow(qpu_stub)] qpu_arena @qpu: Qubit[64];"))
+r = run([FASCON, "check", os.path.join(qs, "allowed.fsc"), "--qpu=off", "--lang", "en", "--engine", "1"])
+r2 = run([FASCON, "build", os.path.join(qs, "allowed.fsc"), "--qpu=off", "--emit-strict-fascon", "--out-dir", os.path.join(qs, "out"), "--lang", "en", "--engine", "1"])
+strict_text = open(os.path.join(qs, "out", "allowed.strict.fsc"), encoding="utf-8").read() if os.path.isfile(os.path.join(qs, "out", "allowed.strict.fsc")) else ""
+report(r.returncode == 0 and "F2713" not in r.stderr and "#[allow(qpu_stub)]\nqpu_arena qpu: Qubit[64];" in strict_text, "ok/qpu_bell_state.fsc (#[allow(qpu_stub)] lifts F2713 and survives the strict form)", r.stderr[-300:] + r2.stderr[-300:])
+if have_cc and shutil.which("gcc"):
+    bad = []
+    reg_expected = open(os.path.join(ROOT, "tests", "ok", "qpu_qft_reg.expected"), encoding="utf-8").read()
+    progs = [(os.path.join(out, "qpu_bell_state.fascon.c"), out, [circ], expected)]
+    if rgen:
+        progs.append((os.path.join(rout, "qpu_qft_reg.fascon.c"), rout, [], reg_expected))
+    for tag, flags in (("asan", ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]), ("tsan", ["-fsanitize=thread"])):
+        for k, (cfile, inc, extra, want) in enumerate(progs):
+            exe = os.path.join(inc, "qpu-%s-%d" % (tag, k))
+            r = run(["gcc", "-std=c11", "-O1", "-g", "-pthread", "-DFASCON2_HOSTED_MMIO", "-DFASCON2_QPU=1", "-I" + inc, cfile, os.path.join(ROOT, "bsp", "host", "fascon2_plat_host.c")] + extra + ["-o", exe] + flags)
+            if r.returncode != 0:
+                if any(x in r.stderr for x in ("sanitize", "asan", "tsan", "libclang_rt")):
+                    continue
+                bad.append("%s build: %s" % (tag, r.stderr[-300:]))
+                continue
+            r = run([exe], timeout=300)
+            if r.returncode != 0 or r.stdout != want or "WARNING: ThreadSanitizer" in r.stderr or "ERROR: AddressSanitizer" in r.stderr or "runtime error" in r.stderr:
+                bad.append("%s %s: rc=%d %s" % (tag, os.path.basename(cfile), r.returncode, r.stderr[-400:]))
+    report(not bad, "ok/qpu_bell_state.fsc, qpu_qft_reg.fsc (PC state-vector simulator, command queue and batch worker under ASan + UBSan and TSan: no races, no memory errors)", "; ".join(bad))
+    # 生成 C・シミュレータ・回路のファイルは -Wall -Wextra -Werror で通る（gcc と clang、シミュレータとスタブ） / the generated
+    # C, the simulator and the circuit file pass -Wall -Wextra -Werror (gcc and clang, simulator and stub)
+    bad = []
+    for cc_ in [c for c in ("gcc", "clang") if shutil.which(c)]:
+        for off in (False, True):
+            d_ = os.path.join(tmp, "qpu-werror-%s-%d" % (cc_, off))
+            rr = run([FASCON, "build", src, "--out-dir", d_] + (["--qpu=off"] if off else []))
+            defs = ["-DFASCON2_QPU=1"] + (["-DFASCON2_QPU_OFF=1"] if off else [])
+            rr = run([cc_, "-std=c11", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", "-DFASCON2_HOSTED_MMIO"] + defs + ["-I" + d_, os.path.join(d_, "qpu_bell_state.fascon.c"), os.path.join(ROOT, "bsp", "host", "fascon2_plat_host.c"), circ, "-o", os.path.join(d_, "a.out")])
+            if rr.returncode != 0:
+                bad.append("%s%s: %s" % (cc_, " --qpu=off" if off else "", rr.stderr[-300:]))
+            # レジスタのプログラムも / the register program too
+            d2_ = os.path.join(tmp, "qpu-werror-reg-%s-%d" % (cc_, off))
+            rr = run([FASCON, "build", regsrc, "--out-dir", d2_] + (["--qpu=off"] if off else []))
+            rr = run([cc_, "-std=c11", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", "-DFASCON2_HOSTED_MMIO"] + defs + ["-I" + d2_, os.path.join(d2_, "qpu_qft_reg.fascon.c"), os.path.join(ROOT, "bsp", "host", "fascon2_plat_host.c"), "-o", os.path.join(d2_, "a.out")])
+            if rr.returncode != 0:
+                bad.append("%s%s qft_reg: %s" % (cc_, " --qpu=off" if off else "", rr.stderr[-300:]))
+    report(not bad, "ok/qpu_bell_state.fsc, qpu_qft_reg.fsc (generated C, simulator and circuit file: -Wall -Wextra -Werror with gcc / clang, simulator and stub)", "; ".join(bad))
+r = run([FASCON, "regions", src, "--lang", "en"])
+report(r.returncode == 0 and "arena qpu         Qubit[64]" in r.stdout and "qpu_arena: slot = the device qubit number and count (u64); gates and measurements are queued and sent in a batch at measure / measure_reg / reclaim_wait or when the queue is full; the device is reached through fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait only" in r.stdout, "ok/qpu_bell_state.fsc (regions: qpu_arena slots and hooks)", r.stdout[-700:])
+# 実行時に制御と標的の添字が同じ: パニック 0x0014 で止まり、装置へは送らない / control and target equal at run time: panic
+# 0x0014, nothing is sent to the device
+if have_cc:
+    r = run([FASCON, "run", os.path.join(ROOT, "tests", "qpu", "self_index.fsc"), "--out-dir", os.path.join(tmp, "qpu-self"), "--lang", "en"])
+    report(r.returncode == 70 and r.stdout == "before\n" and "FASCON PANIC 0x0014" in r.stderr, "qpu/self_index.fsc (cx_at with equal indices at run time: panic 0x0014)", "rc=%d %s %s" % (r.returncode, r.stdout[-200:], r.stderr[-300:]))
+# FASCON_QPU_LIB: 共有ライブラリ（tests/qpu/plugin_backend.c）に計算を任せる。40 本のレジスタ（組み込みは 16 本まで）が使え、
+# ゲートは 4 回の送信（77 個のコマンド）にまとまる。読めないライブラリは理由を出してパニック 0x0015
+# FASCON_QPU_LIB: the work goes to a shared library (tests/qpu/plugin_backend.c). A 40-qubit register works (the built-in
+# simulator holds 16), and the gates arrive in 4 batches (77 commands). A library that cannot be loaded stops with the reason and
+# panic 0x0015
+if have_cc and sys.platform.startswith("linux") and shutil.which("cc"):
+    pd = os.path.join(tmp, "qpu-plugin")
+    os.makedirs(pd, exist_ok=True)
+    lib = os.path.join(pd, "libqpuplugin.so")
+    rb = run(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-o", lib, os.path.join(ROOT, "tests", "qpu", "plugin_backend.c")])
+    env = dict(os.environ)
+    env["FASCON_QPU_LIB"] = lib
+    r = run([FASCON, "run", os.path.join(ROOT, "tests", "qpu", "plugin.fsc"), "--out-dir", os.path.join(pd, "out"), "--lang", "en"], env=env)
+    env["FASCON_QPU_LIB"] = os.path.join(pd, "missing.so")
+    r2 = run([FASCON, "run", os.path.join(ROOT, "tests", "qpu", "plugin.fsc"), "--out-dir", os.path.join(pd, "out2"), "--lang", "en"], env=env)
+    ok = rb.returncode == 0 and r.returncode == 0 and r.stdout == "1\n1\n349525\n0\n" and "[plugin] batches 4 commands 77 ranges 2" in r.stderr
+    ok = ok and r2.returncode == 70 and "cannot load FASCON_QPU_LIB=" in r2.stderr and "FASCON PANIC 0x0015" in r2.stderr
+    report(ok, "qpu/plugin.fsc (FASCON_QPU_LIB: a shared library takes over, a 40-qubit register, gates in 4 batches of 77 commands; a missing library stops with panic 0x0015)", "%s rc=%d %s %s | rc=%d %s" % (rb.stderr[-200:], r.returncode, r.stdout[-200:], r.stderr[-300:], r2.returncode, r2.stderr[-300:]))
+pk = os.path.join(tmp, "qpu-pkg")
+os.makedirs(pk, exist_ok=True)
+with open(os.path.join(pk, "fascon.toml"), "w", encoding="utf-8") as fh:
+    fh.write('[package]\nname = "qpkg"\nversion = "1.0.0"\n')
+shutil.copy(src, os.path.join(pk, "main.fsc"))
+r = run([FASCON, "build", os.path.join(pk, "main.fsc"), "--out-dir", os.path.join(pk, "build"), "--lang", "en"])
+toml = open(os.path.join(pk, "fascon.toml"), encoding="utf-8").read()
+report(r.returncode == 0 and 'safety = "Low-Level / Hardware"' in toml and "Quantum / QPU offload (main.fsc:9)" in toml, "pkg safety label (qpu_arena / Qubit / QReg / QpuFence: Quantum / QPU offload)", toml[-500:])
+
 # 標準ライブラリのモジュール（net::tcp は net::wire を取り込む）を使っても、今いるフォルダに <std>/ を作らない（キャッシュは
 # 取り込んだファイルのフォルダの .fascon-cache/ だけ）
 # a standard library module that imports another one (net::tcp imports net::wire) leaves no <std>/ folder in the current
@@ -546,7 +741,12 @@ if have_cc and shutil.which("gcc") and not sys.platform.startswith("win"):
         exp = open(os.path.join(ROOT, "tests", "ok", f[:-4] + ".expected"), encoding="utf-8").read()
         if r.returncode != 0 or r.stdout != exp:
             bad.append("%s: rc=%d %s" % (f, r.returncode, (r.stderr + r.stdout)[-300:]))
-    report(not bad, "fascon-gc under ASan + UBSan + LeakSanitizer + alias check (%d programs: local own roots, shared, refresh, the earlier gc tests)" % tried, "; ".join(bad))
+    # 1 本も作れなかった（C コンパイラにサニタイザの実行時ライブラリがない）ときは合格に数えない
+    # when not one program could be built (the C compiler has no sanitizer runtime) it does not count as a pass
+    if tried == 0:
+        skip("fascon-gc under ASan + UBSan + LeakSanitizer + alias check", "the C compiler has no ASan / UBSan runtime")
+    else:
+        report(not bad, "fascon-gc under ASan + UBSan + LeakSanitizer + alias check (%d programs: local own roots, shared, refresh, the earlier gc tests)" % tried, "; ".join(bad))
     bad = []
     tried = 0
     for f in ("gc_shared_own.fsc", "gc_shared.fsc"):
@@ -565,7 +765,10 @@ if have_cc and shutil.which("gcc") and not sys.platform.startswith("win"):
             if r.returncode != 0 or r.stdout != exp or "ThreadSanitizer" in r.stderr:
                 bad.append("%s run %d: rc=%d %s" % (f, k, r.returncode, r.stderr[-400:]))
                 break
-    report(not bad, "fascon-gc shared gc_arena under ThreadSanitizer (%d programs x 5 runs: no data race, same output)" % tried, "; ".join(bad))
+    if tried == 0:
+        skip("fascon-gc shared gc_arena under ThreadSanitizer", "the C compiler has no TSan runtime")
+    else:
+        report(not bad, "fascon-gc shared gc_arena under ThreadSanitizer (%d programs x 5 runs: no data race, same output)" % tried, "; ".join(bad))
 
 # fascon_put_f64 / _f32: 乱数のビットの並み 40 万個を、Python の repr と Decimal で確かめる（往復・最短・近い方・形）
 # fascon_put_f64 / _f32: 400,000 random bit patterns checked with Python's repr and Decimal (round trip, shortest,
@@ -667,6 +870,416 @@ if have_cc and FUZZ > 0:
     report(not bad and not unused, "cols/colfuzz.py --rmw (%d random programs: masked += / = on six column types, on == on + nontemporal == mirrored == off)" % FUZZ, "seeds %s differ, %s without kernels (see %s)" % (bad, unused, tmp))
 
 # 辞書: 監査（出しうるエラー番号がすべて載っている・日英がそろう・拡張の辞書が同じ文を持つ）と、すべての項目と別名が
+# ───── 32 ビットのターゲット（ILP32: --target i686 / armv7 / armv7m / armv6m / riscv32）と、密 / 疎のハイブリッドの
+#       条件付き一括更新 / 32-bit targets (ILP32: --target i686 / armv7 / armv7m / armv6m / riscv32) and the dense / sparse
+#       hybrid of masked column RMW ─────
+# - tests/cols/rmw_hybrid.c: 12 本の走査関数を、0 / 全部 1 / 1〜5 ビット / 半語だけ / 密度ごとの語と、疎の語・密の語・全部 1 の
+#   語・下と上の半語に置いたあふれで、スカラの更新と比べる。x86-64（SSE2・AVX2・AVX-512、F20_RMW_SPARSE=0、ASan / UBSan）、
+#   i686（SSE2 と SIMD なしの SWAR）、ARMv7（NEON あり / なし、qemu-arm）、C ライブラリなしの Cortex-M0 / M3 と RV32I / IMAC
+#   （bsp/portable-stub の Linux のユーザー空間の形、qemu-arm / qemu-riscv32）。道具がないものは飛ばす（数えない）
+# - tests/ok の各プログラムを --target i686（cc -m32）と --target armv7（clang + qemu-arm）で走らせ、64 ビットと同じ
+#   *.expected になること（generic-os / hpc のプログラムは F2107、容量 2^21 の tsoa_float_nt は F2105 になるのが正しい）
+# - 中核のプログラムを Cortex-M0（armv6m）・Cortex-M3（armv7m）・RV32I / IMAC（riscv32）でも C ライブラリなしで走らせる
+# - 遅延フォールト（ラッチ）のハーネスと列のテストと、あふれの panic を 32 ビットで
+# - --target の 32 ビットの生成 C = --ptr-bits 32 の生成 C + 印の 2 行。64 ビットの生成 C に印はない
+# - fascon stack が 32 ビットの ABI でフレームを測ること（オブジェクトが ELF32）、regions のターゲットの行と道の内訳
+# - tests/cols/rmw_hybrid.c: the 12 kernels against a scalar update on zero / all-one / 1-5-bit / half-only / density words
+#   with overflow placed in sparse, dense and all-one words and in the low and high halves; x86-64 (SSE2, AVX2, AVX-512,
+#   F20_RMW_SPARSE=0, ASan / UBSan), i686 (SSE2 and SIMD-less SWAR), ARMv7 (with / without NEON, qemu-arm), and Cortex-M0 /
+#   M3 and RV32I / IMAC without a C library (the Linux user-space form of bsp/portable-stub, qemu-arm / qemu-riscv32).
+#   Configurations whose tools are missing are skipped (not counted)
+# - every tests/ok program run with --target i686 (cc -m32) and --target armv7 (clang + qemu-arm) prints the same
+#   *.expected as on 64 bits (generic-os / hpc programs correctly give F2107, tsoa_float_nt with a capacity of 2^21 F2105)
+# - core programs also run on Cortex-M0 (armv6m), Cortex-M3 (armv7m) and RV32I / IMAC (riscv32) without a C library
+# - the deferred-fault (latch) harness, the column test and the overflow panic on 32 bits
+# - the 32-bit C of --target = the C of --ptr-bits 32 plus two marker lines; 64-bit C has no marker
+# - fascon stack measures frames with the 32-bit ABI (the object is ELF32); the target line and path breakdown of regions
+
+
+def works(cmd, src="int main(void){return 0;}\n", run_it=False, runner=None):
+    d = tempfile.mkdtemp(prefix="probe-", dir=tmp)
+    c = os.path.join(d, "p.c")
+    with open(c, "w") as fh:
+        fh.write(src)
+    exe = os.path.join(d, "p")
+    r = run(cmd + [c, "-o", exe])
+    if r.returncode != 0:
+        return False
+    if run_it:
+        r = run((runner or []) + [exe], timeout=60)
+        return r.returncode == 0
+    return True
+
+
+CC64 =next((c for c in ("cc", "gcc", "clang") if shutil.which(c)), None)
+GCC32 = next((c for c in ("gcc", "cc") if shutil.which(c) and works([c, "-m32"], run_it=True)), None)
+CLANG = shutil.which("clang")
+QEMU_ARM = shutil.which("qemu-arm") or shutil.which("qemu-arm-static")
+QEMU_RV32 = shutil.which("qemu-riscv32") or shutil.which("qemu-riscv32-static")
+ARM_LINUX = [CLANG, "--target=arm-linux-gnueabihf", "-march=armv7-a", "-mfloat-abi=hard", "-static"] + (["-fuse-ld=lld"] if shutil.which("ld.lld") else []) if CLANG else None
+if ARM_LINUX and not (QEMU_ARM and works(ARM_LINUX + ["-mfpu=neon"], run_it=True, runner=[QEMU_ARM])):
+    ARM_LINUX = None
+ARM_EABI = shutil.which("arm-none-eabi-gcc")
+RV_ELF = shutil.which("riscv32-unknown-elf-gcc") or shutil.which("riscv64-unknown-elf-gcc")
+STUB = os.path.join(ROOT, "bsp", "portable-stub")
+FREE = ["-O2", "-std=gnu11", "-ffreestanding", "-fno-builtin", "-nostdlib", "-static", "-Wall", "-Wextra", "-Werror", "-DFASCON2_FREESTANDING", "-DFASCON2_HEAP_SIZE=64", "-DFASCON2_FRAME_SIZE=64", "-DFASCON_STUB_LINUX_USER"]
+# C ライブラリなしの 32 ビット: (名前, C コンパイラとフラグ, 足すソース, 実行の前置き) / 32-bit without a C library:
+# (name, compiler and flags, extra sources, runner)
+BARE = []
+if ARM_EABI and QEMU_ARM:
+    BARE += [("armv6m", [ARM_EABI, "-mcpu=cortex-m0", "-mthumb"], [os.path.join(STUB, "stub_divmod_arm.S")], [QEMU_ARM]), ("armv7m", [ARM_EABI, "-mcpu=cortex-m3", "-mthumb"], [os.path.join(STUB, "stub_divmod_arm.S")], [QEMU_ARM])]
+if RV_ELF and QEMU_RV32:
+    BARE += [("riscv32", [RV_ELF, "-march=rv32imac", "-mabi=ilp32"], [], [QEMU_RV32]), ("riscv32-rv32i", [RV_ELF, "-march=rv32i", "-mabi=ilp32"], [], [QEMU_RV32])]
+
+# ── 走査関数の単体テスト / the kernel unit test ──
+hyb = os.path.join(ROOT, "tests", "cols", "rmw_hybrid.c")
+d = os.path.join(tmp, "rmw-hybrid")
+os.makedirs(d, exist_ok=True)
+cfgs = []
+X86_HOST = platform.machine().lower() in ("x86_64", "amd64")
+if CC64:
+    host = "x86-64" if X86_HOST else platform.machine()
+    cfgs += [(host + " " + os.path.basename(CC64), [CC64], None), (host + " F20_RMW_SPARSE=0", [CC64, "-DF20_RMW_SPARSE=0"], None)]
+    if X86_HOST:
+        cfgs.append(("x86-64 AVX2", [CC64, "-mavx2"], None))
+    native = "-march=native" if X86_HOST else "-mcpu=native"
+    if works([CC64, native], run_it=True):
+        cfgs.append((host + " " + native, [CC64, native], None))
+    if works([CC64, "-fsanitize=address,undefined"], run_it=True):
+        cfgs.append((host + " ASan / UBSan", [CC64, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"], None))
+if GCC32:
+    cfgs += [("i686 SSE2", [GCC32, "-m32", "-msse2", "-mfpmath=sse"], None), ("i686 without SSE (SWAR)", [GCC32, "-m32", "-march=i686", "-mno-sse"], None)]
+if ARM_LINUX:
+    cfgs += [("armv7 NEON (qemu-arm)", ARM_LINUX + ["-mfpu=neon"], [QEMU_ARM]), ("armv7 without NEON (SWAR, qemu-arm)", ARM_LINUX + ["-mfpu=vfpv3-d16"], [QEMU_ARM])]
+for name, cmd, runner in cfgs:
+    exe = os.path.join(d, re.sub(r"[^A-Za-z0-9]+", "_", name))
+    r = run(cmd + ["-O2", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", os.path.join(ROOT, "runtime"), hyb, "-o", exe])
+    if r.returncode == 0:
+        r = run((runner or []) + [exe], timeout=900)
+    report(r.returncode == 0 and r.stdout.startswith("ok"), "cols/rmw_hybrid.c (%s: dense / sparse / half-word paths against a scalar model)" % name, (r.stdout + r.stderr)[-500:])
+for name, cmd, extra, runner in BARE:
+    exe = os.path.join(d, "bare-" + name)
+    r = run(cmd + FREE + ["-I", os.path.join(ROOT, "runtime"), hyb, os.path.join(STUB, "fascon2_plat_stub.c")] + extra + ["-lgcc", "-e", "_start", "-o", exe])
+    if r.returncode == 0:
+        r = run(runner + [exe], timeout=1800)
+    report(r.returncode == 0 and r.stdout.startswith("ok"), "cols/rmw_hybrid.c (%s without a C library: SWAR paths)" % name, (r.stdout + r.stderr)[-500:])
+if not GCC32:
+    skip("32-bit i686 tests", "cc -m32 does not work here (Debian / Ubuntu: gcc-multilib)")
+if not ARM_LINUX:
+    skip("armv7 tests", "clang --target=arm-linux-gnueabihf + qemu-arm are needed (Debian / Ubuntu: qemu-user, libc6-dev-armhf-cross)")
+if not BARE:
+    skip("Cortex-M / RV32 tests", "arm-none-eabi-gcc / riscv64-unknown-elf-gcc with qemu-arm / qemu-riscv32 are needed")
+
+# ── tests/ok を 32 ビットで / tests/ok on 32 bits ──
+BY_DESIGN = {"tsoa_float_nt.fsc": "F2105"}
+for cpu, ok_tool in (("i686", GCC32), ("armv7", ARM_LINUX)):
+    if not ok_tool:
+        continue
+    bad, by_design = [], []
+    for f in sorted(os.listdir(os.path.join(ROOT, "tests", "ok"))):
+        if not f.endswith(".fsc"):
+            continue
+        path = os.path.join(ROOT, "tests", "ok", f)
+        head = first_line(path)
+        if "fascon-test: qemu-only" in head or "fascon-abi:" in head:
+            continue
+        text = open(path, encoding="utf-8").read()
+        r = run([FASCON, "run", path, "--engine", "1", "--target", cpu, "--out-dir", os.path.join(tmp, "ilp32-%s-%s" % (cpu, f))], timeout=600)
+        expected = open(path[:-4] + ".expected", encoding="utf-8").read()
+        genos = re.search(r"//\s*fascon-target:\s*(generic-os|hpc)", "\n".join(text.split("\n")[:20])) is not None or "fascon-topology:" in text[:2000]
+        want_err = "F2107" if genos else BY_DESIGN.get(f)
+        if want_err:
+            if r.returncode == 0 or ("error[%s]" % want_err) not in r.stderr:
+                bad.append("%s (expected %s)" % (f, want_err))
+            else:
+                by_design.append(f)
+            continue
+        if r.returncode != 0 or r.stdout != expected:
+            bad.append("%s rc=%d %s" % (f, r.returncode, (r.stderr or r.stdout)[-200:]))
+    report(not bad, "tests/ok on --target %s (32-bit: same output as 64-bit; %d by design: generic-os / hpc F2107, capacity 2^21 F2105)" % (cpu, len(by_design)), "; ".join(bad))
+
+# 乱数の種: 同じ種なら同じ並び（i686 でも同じビット）、別の種なら別の並び / the seed: the same seed gives the same sequence (the
+# same bits on i686), another seed another sequence
+if have_cc:
+    seed_src = os.path.join(ROOT, "tests", "qpu", "seed.fsc")
+    def seeded(seed, tag, extra=()):
+        env = dict(os.environ)
+        env["FASCON_QPU_SEED"] = seed
+        return run([FASCON, "run", seed_src, "--out-dir", os.path.join(tmp, "qpu-seed-" + tag), "--lang", "en"] + list(extra), env=env)
+    a1, a2, b1 = seeded("0x5eed", "a1"), seeded("0x5eed", "a2"), seeded("42", "b1")
+    lines = a1.stdout.split("\n")
+    bell_ok = len(lines) > 2 and all(p in ("00", "11") for p in lines[2].split()[1:]) and len(lines[2].split()) == 25
+    ok = a1.returncode == 0 and a1.stdout == a2.stdout and a1.stdout != b1.stdout and bell_ok
+    detail = a1.stderr[-300:] + a1.stdout[-300:]
+    cpus = []
+    for cpu, tool in (("i686", GCC32), ("armv7", ARM_LINUX)):
+        if ok and tool:
+            rr = seeded("0x5eed", cpu, ["--target", cpu, "--engine", "1"])
+            cpus.append(cpu)
+            if rr.returncode != 0 or rr.stdout != a1.stdout:
+                ok = False
+                detail = cpu + ": " + rr.stderr[-300:] + rr.stdout[-300:]
+    report(ok, "qpu/seed.fsc (FASCON_QPU_SEED fixes the measurement sequence%s; another seed changes it; Bell pairs agree)" % ((", the same bits on " + " and ".join(cpus)) if cpus else ""), detail)
+
+# 中核のプログラムを C ライブラリなしで。参照プラットフォーム層（bsp/portable-stub）が真似ない機能（割り込みの配送・
+# プリエンプション・デバイスの窓・GPU・複数のコアとスレッド局所記憶・I/O ポート）を使うものは除く。GC・ライブラリ・
+# ユニバーサル OS の構文のプログラムは、CPU に命令のないアトミック（Cortex-M0 と RV32I のすべて、64 ビット）を
+# ランタイムの弱い libatomic の入口で通す
+# core programs without a C library, leaving out those that use what the reference platform layer (bsp/portable-stub)
+# does not imitate (interrupt delivery, preemption, device windows, GPUs, several cores and thread-local storage, I/O
+# ports). The GC, library and universal-OS programs pass the atomics the CPU has no instruction for (everything on
+# Cortex-M0 and RV32I, 64 bits elsewhere) through the weak libatomic entry points of the runtime
+CORE = ["basic.fsc", "arith_nostop.fsc", "bump.fsc", "own.fsc", "frame.fsc", "infer.fsc", "match_place.fsc", "nested_arrays.fsc", "tsoa_life.fsc", "tsoa_rmw.fsc", "tsoa_fallback.fsc", "wire_views.fsc", "float_basic.fsc",
+        "align.fsc", "callbacks.fsc", "dma_lend.fsc", "noat_order.fsc", "own_alloc.fsc", "own_fields.fsc", "tsoa_float.fsc", "tsoa_nt.fsc",
+        "gc_auto_promote.fsc", "gc_basic.fsc", "gc_local_own_roots.fsc", "gc_own_promote.fsc", "gc_own_refresh.fsc", "gc_refresh.fsc", "gc_temp_roots.fsc",
+        "lib_fs.fsc", "lib_hal.fsc", "lib_misc.fsc", "lib_net.fsc", "lib_sync.fsc", "lib_time_sched.fsc",
+        "crypto_api.fsc", "crypto_hybrid.fsc", "crypto_kat.fsc"]
+
+
+def bare_one(job):
+    name, cmd, extra, runner, f = job
+    cpu = name.split("-")[0]
+    path = os.path.join(ROOT, "tests", "ok", f)
+    out = os.path.join(tmp, "bare-%s-%s" % (name, f))
+    r = run([FASCON, "build", path, "--engine", "1", "--target", cpu, "--out-dir", out, "--lang", "en"])
+    c = os.path.join(out, f[:-4] + ".fascon.c")
+    if r.returncode != 0 or not os.path.isfile(c):
+        return "%s (build: %s)" % (f, r.stderr[-200:])
+    exe = os.path.join(out, f[:-4] + ".elf")
+    # 使わない変数・引数・定数の注意は生成 C の側のもの（その C は 1 文字も変えない）なので外し、-Werror はランタイムに効かせる
+    # warnings about unused variables, parameters and constants come from the generated C (which must not change by a
+    # single character), so they are turned off and -Werror guards the runtime
+    r = run(cmd + FREE + ["-Wno-unused", "-I", out, c, os.path.join(STUB, "fascon2_plat_stub.c")] + extra + ["-lgcc", "-e", "_start", "-o", exe])
+    if r.returncode != 0:
+        return "%s (cc: %s)" % (f, r.stderr[-300:])
+    r = run(runner + [exe], timeout=600)
+    if r.returncode != 0 or r.stdout != open(path[:-4] + ".expected", encoding="utf-8").read():
+        return "%s rc=%d %s" % (f, r.returncode, (r.stdout + r.stderr)[-200:])
+    return None
+
+
+if BARE:
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, os.cpu_count() or 2)) as ex:
+        for name, cmd, extra, runner in BARE:
+            bad = [b for b in ex.map(bare_one, [(name, cmd, extra, runner, f) for f in CORE]) if b]
+            report(not bad, "tests/ok core programs on %s without a C library (%d programs, bsp/portable-stub -DFASCON_STUB_LINUX_USER, same output as 64-bit)" % (name, len(CORE)), "; ".join(bad))
+
+# 遅延フォールト（ラッチ）・32 ビット Id のハーネスを 32 ビットで / the deferred-fault (latch) and 32-bit Id harness on 32 bits
+for cpu, cmd, runner in (("i686", [GCC32, "-m32", "-msse2", "-mfpmath=sse"] if GCC32 else None, None), ("armv7", ARM_LINUX + ["-mfpu=neon"] if ARM_LINUX else None, [QEMU_ARM])):
+    if not cmd:
+        continue
+    for mode in ("on", "mirrored", "off"):
+        src = os.path.join(ROOT, "tests", "latch", "latch.fsc")
+        out = os.path.join(tmp, "latch32-%s-%s" % (cpu, mode))
+        r = run([FASCON, "build", src, "--out-dir", out, "--columns", mode, "--target", cpu])
+        ok = r.returncode == 0
+        if ok:
+            exe = os.path.join(out, "harness")
+            r = run(cmd + ["-O2", "-std=c11", "-I" + out, os.path.join(ROOT, "tests", "latch", "harness.c"), "-o", exe])
+            ok = r.returncode == 0
+            if ok:
+                r = run((runner or []) + [exe], timeout=300)
+                ok = r.returncode == 0 and " 0 failures" in r.stdout
+        report(ok, "latch/latch.fsc on --target %s (C harness: stale Ids, sentinel diversion, latch and commit points; --columns %s)" % (cpu, mode), r.stderr[-400:] + r.stdout[-400:])
+
+if GCC32:
+    # 列の走査と写しの列（on / mirrored / off）を 32 ビットで / column scans and mirrors (on / mirrored / off) on 32 bits
+    expected = open(os.path.join(ROOT, "tests", "cols", "cols.expected"), encoding="utf-8").read()
+    bad = []
+    for mode in ("on", "mirrored", "off"):
+        r = run([FASCON, "run", os.path.join(ROOT, "tests", "cols", "cols.fsc"), "--target", "i686", "--columns", mode, "--out-dir", os.path.join(tmp, "cols32-" + mode)], timeout=300)
+        if r.returncode != 0 or r.stdout != expected:
+            bad.append("%s: rc=%d %s" % (mode, r.returncode, r.stderr[-200:]))
+    report(not bad, "cols/cols.fsc on --target i686 (--columns on / mirrored / off print cols.expected)", "; ".join(bad))
+    # あふれる条件付きの加算: 32 ビットでも on と off で同じ場所・同じ出力の panic / an overflowing masked add panics at the
+    # same place with the same output on 32 bits too, for on and off
+    src = os.path.join(ROOT, "tests", "cols", "rmw_overflow.fsc")
+    res = {}
+    for cm in ("on", "off"):
+        r = run([FASCON, "run", src, "--target", "i686", "--out-dir", os.path.join(tmp, "rmw-ov32-" + cm), "--columns", cm], timeout=300)
+        res[cm] = (r.returncode, r.stdout, r.stderr)
+    r64 = run([FASCON, "run", src, "--out-dir", os.path.join(tmp, "rmw-ov64"), "--columns", "on"], timeout=300)
+    ok = res["on"] == res["off"] and res["on"][0] == 70 and "add overflow" in res["on"][2] and res["on"][1] == r64.stdout
+    report(ok, "cols/rmw_overflow.fsc on --target i686 (the overflowing masked add panics at the same slot, rc 70, the same output as 64-bit)", "on=%r off=%r" % (res["on"][:2], res["off"][:2]))
+
+# 生成 C: --target の 32 ビット = --ptr-bits 32 + 印の 2 行、64 ビットに印はない / generated C: 32-bit --target = --ptr-bits 32
+# plus two marker lines; 64-bit C has no marker
+bad = []
+for f in ("basic.fsc", "tsoa_rmw.fsc", "tsoa_life.fsc", "own.fsc", "critical.fsc"):
+    path = os.path.join(ROOT, "tests", "ok", f)
+    outs = {}
+    for tag, extra in (("t32", ["--target", "armv7m"]), ("p32", ["--ptr-bits", "32"]), ("d64", [])):
+        o = os.path.join(tmp, "cshape-%s-%s" % (tag, f))
+        r = run([FASCON, "build", path, "--engine", "1", "--out-dir", o, "--lang", "en"] + extra)
+        p = os.path.join(o, f[:-4] + ".fascon.c")
+        outs[tag] = open(p, encoding="utf-8").read() if r.returncode == 0 and os.path.isfile(p) else None
+    if None in outs.values():
+        bad.append(f + " (build)")
+        continue
+    t32 = [l for l in outs["t32"].split("\n") if not l.startswith("#define FASCON2_ILP32 ") and not l.startswith("#define FASCON2_CPU32_")]
+    if t32 != outs["p32"].split("\n") or outs["t32"].count("#define FASCON2_ILP32 1") != 1 or "#define FASCON2_CPU32_ARMV7M 1" not in outs["t32"]:
+        bad.append(f + " (32-bit C is not --ptr-bits 32 plus the two markers)")
+    if "FASCON2_ILP32" in outs["d64"] or "FASCON2_CPU32" in outs["d64"]:
+        bad.append(f + " (64-bit C has a 32-bit marker)")
+report(not bad, "--target armv7m C = --ptr-bits 32 C + FASCON2_ILP32 / FASCON2_CPU32_ARMV7M; 64-bit C unchanged", "; ".join(bad))
+
+# regions: ターゲットの行と、条件付き一括更新の道の内訳 / regions: the target line and the paths of masked column RMW
+src = os.path.join(ROOT, "tests", "ok", "tsoa_rmw.fsc")
+r64 = run([FASCON, "regions", src, "--lang", "en"])
+r32 = run([FASCON, "regions", src, "--lang", "en", "--target", "i686"])
+ok = "target: 64-bit (LP64 / LLP64" in r64.stdout and "target: 32-bit ILP32 (i686" in r32.stdout and "per word: 0 → skipped (ts_hits neither loaded nor stored) / all ones → unmasked vector / 1-3 bits → sparse" in r64.stdout
+ok = ok and "1+ bits → predicated vector (float adds take no sparse path)" in r64.stdout and "per 32-slot half with uint32_t masks" in r32.stdout and "per 32-slot half" not in r64.stdout
+ok = ok and "filtered RMW breakdown: 7 loop(s) (6 with the sparse path: integer adds and assignments; 1 dense only: float adds)" in r64.stdout
+ok = ok and "(always vector with AVX-512)" in r64.stdout and "AVX-512" not in r32.stdout
+report(ok, "fascon regions (target bit width, filtered RMW paths: mask skip / vector / sparse, 32-bit halves)", r64.stdout[-600:] + r32.stdout[-300:])
+
+# fascon stack: 64 ビットと 32 ビットの ABI / fascon stack: the 64-bit and 32-bit ABIs
+stack_src = os.path.join(ROOT, "tests", "ok", "basic.fsc")
+STACKS = [("x86-64" if X86_HOST else platform.machine(), [], shutil.which("gcc"), "ELF64")]
+if GCC32:
+    STACKS.append(("i686", ["--target", "i686"], GCC32, "ELF32"))
+if ARM_EABI:
+    STACKS.append(("armv7m", ["--target", "armv7m"], ARM_EABI, "ELF32"))
+if RV_ELF:
+    STACKS.append(("riscv32", ["--target", "riscv32"], RV_ELF, "ELF32"))
+for name, extra, tool, cls in STACKS:
+    if not tool:
+        continue
+    out = os.path.join(tmp, "stack-" + name)
+    r = run([FASCON, "stack", stack_src, "--out-dir", out, "--lang", "en", "--limit", "65536"] + extra, timeout=300)
+    obj = os.path.join(out, "fascon_stack.o")
+    rr = run(["readelf", "-h", obj]) if shutil.which("readelf") and os.path.isfile(obj) else None
+    abi_ok = ("ABI: 32-bit ILP32, 4-byte pointers (%s: " % name) in r.stdout if cls == "ELF32" else "ABI: 64-bit (LP64" in r.stdout
+    ok = r.returncode == 0 and "OK: proven to fit the limit" in r.stdout and abi_ok and (rr is None or ("Class:                             " + cls) in rr.stdout)
+    report(ok, "fascon stack on %s (frames measured with the %s ABI, %s object)" % (name, "32-bit" if cls == "ELF32" else "64-bit", cls), (r.stdout + r.stderr)[-600:])
+
+# ───── 暗号（crypto::） / cryptography (crypto::) ─────
+# - fascon stack: main のないライブラリ（lib/crypto/ml_kem.fsc）は、すべての関数を入口として最大のスタックを証明する。
+#   ML-KEM の全入口が Cortex-M3（armv7m）の 16 KiB に収まること
+# - #[secret] の自動消去: tests/crypto/wipe.fsc を探り（wipe.probe.c）とつなぎ、gcc / clang の -O2 と ASan + UBSan で、
+#   戻った関数（利用者の関数と crypto:: のライブラリ）のスタックに鍵のバイトが残らず、消さない公開のバイト列（対照）は
+#   見つかること。生成 C から消去を外すと鍵のバイトが見つかること（探りの感度）
+# - AArch64（64 ビット）: 暗号のテストを C ライブラリなしの bsp/portable-stub（Linux のユーザー空間）と qemu-aarch64 で
+# - プロファイル: 暗号のテストを PC の上で --target rtos / generic-os / hpc でも
+# - crypto::ffi_bridge: tests/crypto/ffi.fsc を bsp/ffi の mbedTLS / BearSSL の実装とつなぎ、Fascon の実装と同じ結果
+#   （ライブラリがなければ飛ばす）
+# - fascon stack: a library without main (lib/crypto/ml_kem.fsc) is proven with every function as an entry point; every
+#   ML-KEM entry fits 16 KiB on Cortex-M3 (armv7m)
+# - the automatic wiping of #[secret]: tests/crypto/wipe.fsc linked with its probe (wipe.probe.c) under gcc / clang -O2 and
+#   ASan + UBSan leaves no key bytes on the stack of returned functions (a user function and the crypto:: library) while
+#   the public bytes that are not wiped (the control) are found; removing the wiping from the generated C makes the key
+#   bytes show up (the sensitivity of the probe)
+# - AArch64 (64-bit): the crypto tests without a C library on bsp/portable-stub (Linux user space) and qemu-aarch64
+# - profiles: the crypto tests on the PC with --target rtos / generic-os / hpc too
+# - crypto::ffi_bridge: tests/crypto/ffi.fsc linked with the mbedTLS / BearSSL implementations in bsp/ffi gives the same
+#   results as the Fascon implementations (skipped without the libraries)
+CRYPTO_TESTS = ["crypto_api.fsc", "crypto_hybrid.fsc", "crypto_kat.fsc"]
+if ARM_EABI:
+    out = os.path.join(tmp, "stack-ml_kem")
+    r = run([FASCON, "stack", os.path.join(ROOT, "lib", "crypto", "ml_kem.fsc"), "--target", "armv7m", "--limit", "16384", "--out-dir", out, "--lang", "en"], timeout=600)
+    ok = r.returncode == 0 and "OK: proven to fit the limit" in r.stdout and "the deepest entry point of the library (no main)" in r.stdout and "(armv7m: arm-none-eabi-gcc" in r.stdout
+    report(ok, "fascon stack lib/crypto/ml_kem.fsc --target armv7m --limit 16384 (a library without main: every entry point fits 16 KiB)", (r.stdout + r.stderr)[-800:])
+else:
+    skip("fascon stack lib/crypto/ml_kem.fsc --target armv7m", "arm-none-eabi-gcc is needed")
+
+HOST_PLAT = os.path.join(ROOT, "bsp", "host", "fascon2_plat_host.c")
+if sys.platform.startswith("linux") and CC64:
+    wsrc = os.path.join(ROOT, "tests", "crypto", "wipe.fsc")
+    wout = os.path.join(tmp, "crypto-wipe")
+    r = run([FASCON, "build", wsrc, "--out-dir", wout, "--lang", "en"])
+    wc = os.path.join(wout, "wipe.fascon.c")
+    probe = os.path.join(ROOT, "tests", "crypto", "wipe.probe.c")
+    want = "public bytes found on the stack (the control)\n1\nsecret key bytes found on the stack\n0\n0\n"
+    asan_env = dict(os.environ, ASAN_OPTIONS="detect_stack_use_after_return=0")
+    cfgs = []
+    for cc in ("gcc", "clang"):
+        if shutil.which(cc):
+            cfgs.append((cc + " -O2", [cc, "-O2"]))
+            san = [cc, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+            if works(san, run_it=True):
+                cfgs.append((cc + " -O1 ASan + UBSan", san))
+    bad, done = [], []
+    for name, cmd in cfgs:
+        exe = os.path.join(wout, re.sub(r"[^A-Za-z0-9]+", "_", name))
+        rr = run(cmd + ["-std=c11", "-DFASCON2_HOSTED_MMIO", "-DFASCON2_CRYPTO", "-I", wout, wc, HOST_PLAT, probe, "-o", exe]) if r.returncode == 0 else r
+        if rr.returncode == 0:
+            rr = run([exe], env=asan_env, timeout=300)
+        if rr.returncode != 0 or rr.stdout != want:
+            bad.append("%s: rc=%d %r" % (name, rr.returncode, (rr.stdout + rr.stderr)[-300:]))
+        else:
+            done.append(name)
+    report(not bad and bool(done), "#[secret] wiping: no key bytes left on the stack after the functions return, the control found (tests/crypto/wipe.fsc + wipe.probe.c; %s)" % ", ".join(done), "; ".join(bad))
+    # 探りの感度: 生成 C から消去（変数の 0 埋め・スタックの掃除）を外すと、鍵のバイトが見つかる / the probe's sensitivity:
+    # with the wiping (zeroing of variables, stack scrubs) removed from the generated C, the key bytes are found
+    if r.returncode == 0:
+        text = open(wc, encoding="utf-8").read()
+        text = re.sub(r"fascon_stack_scrub_\d+\(\);", ";", text).replace("fascon_secure_zero(", "fascon_no_zero(")
+        text = text.replace('#include "fascon2_rt.h"', '#include "fascon2_rt.h"\nstatic inline void fascon_no_zero(void *p, size_t n) { (void)p; (void)n; }\n#undef FASCON_WIPE\n#define FASCON_WIPE(x) ((void)0)', 1)
+        mc = os.path.join(wout, "nowipe.c")
+        with open(mc, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        exe = os.path.join(wout, "nowipe")
+        rr = run([CC64, "-O2", "-std=c11", "-w", "-DFASCON2_HOSTED_MMIO", "-DFASCON2_CRYPTO", "-I", wout, mc, HOST_PLAT, probe, "-o", exe])
+        if rr.returncode == 0:
+            rr = run([exe], timeout=300)
+        lines = rr.stdout.split("\n")
+        found = int(lines[3]) if len(lines) > 3 and lines[3].isdigit() else 0
+        report(rr.returncode == 0 and lines[:2] == ["public bytes found on the stack (the control)", "1"] and found > 0, "the probe finds the key bytes once the wiping is removed from the C (%d runs of 4 bytes; the sensitivity of the wiping test)" % found, (rr.stdout + rr.stderr)[-300:])
+else:
+    skip("#[secret] wiping probe", "Linux and a C compiler are needed")
+
+QEMU_A64 = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+if CLANG and shutil.which("ld.lld") and QEMU_A64:
+    a64 = [CLANG, "--target=aarch64-linux-gnu", "-fuse-ld=lld"]
+    bad = []
+    for f in CRYPTO_TESTS:
+        path = os.path.join(ROOT, "tests", "ok", f)
+        out = os.path.join(tmp, "a64-" + f)
+        r = run([FASCON, "build", path, "--engine", "1", "--out-dir", out, "--lang", "en"])
+        exe = os.path.join(out, f[:-4] + ".elf")
+        if r.returncode == 0:
+            r = run(a64 + FREE + ["-Wno-unused", "-I", out, os.path.join(out, f[:-4] + ".fascon.c"), os.path.join(STUB, "fascon2_plat_stub.c"), "-e", "_start", "-o", exe])
+        if r.returncode == 0:
+            r = run([QEMU_A64, exe], timeout=900)
+        if r.returncode != 0 or r.stdout != open(path[:-4] + ".expected", encoding="utf-8").read():
+            bad.append("%s rc=%d %s" % (f, r.returncode, (r.stdout + r.stderr)[-200:]))
+    report(not bad, "crypto tests on AArch64 without a C library (%s; bsp/portable-stub, qemu-aarch64, same output as x86-64)" % ", ".join(CRYPTO_TESTS), "; ".join(bad))
+else:
+    skip("crypto tests on AArch64", "clang + ld.lld + qemu-aarch64 are needed")
+
+# プロファイル: 同じ暗号のテストを PC の上で --target rtos / generic-os / hpc でも動かし、既定と同じ出力になること
+# (プロファイルが変えるのは周りのランタイムで、結果ではない) / profiles: the same crypto tests run on the PC with
+# --target rtos / generic-os / hpc print the same as with the default profile (the profile changes the runtime around
+# them, not the results)
+if CC64:
+    bad, n = [], 0
+    for prof in ("rtos", "generic-os", "hpc"):
+        for f in CRYPTO_TESTS:
+            path = os.path.join(ROOT, "tests", "ok", f)
+            r = run([FASCON, "run", path, "--target", prof, "--out-dir", os.path.join(tmp, "prof-%s-%s" % (prof, f[:-4])), "--lang", "en"], timeout=900)
+            n += 1
+            if r.returncode != 0 or r.stdout != open(path[:-4] + ".expected", encoding="utf-8").read():
+                bad.append("%s %s rc=%d %s" % (prof, f, r.returncode, (r.stdout + r.stderr)[-200:]))
+    report(not bad, "crypto tests on the PC with --target rtos / generic-os / hpc (%d runs, the same output as the default profile)" % n, "; ".join(bad))
+else:
+    skip("crypto tests with --target rtos / generic-os / hpc", "a C compiler is needed")
+
+if CC64:
+    fsrc = os.path.join(ROOT, "tests", "crypto", "ffi.fsc")
+    fout = os.path.join(tmp, "crypto-ffi")
+    r = run([FASCON, "build", fsrc, "--out-dir", fout, "--lang", "en"])
+    for lib, link in (("mbedtls", "-lmbedcrypto"), ("bearssl", "-lbearssl")):
+        shim = os.path.join(ROOT, "bsp", "ffi", "fascon_ffi_%s.c" % lib)
+        exe = os.path.join(fout, "ffi-" + lib)
+        rr = run([CC64, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused", "-DFASCON2_HOSTED_MMIO", "-DFASCON2_CRYPTO", "-I", fout, "-I", os.path.join(ROOT, "bsp", "ffi"), os.path.join(fout, "ffi.fascon.c"), HOST_PLAT, shim, link, "-o", exe]) if r.returncode == 0 else r
+        if r.returncode == 0 and rr.returncode != 0 and ("No such file" in rr.stderr or "cannot find -l" in rr.stderr or "not found" in rr.stderr):
+            skip("crypto::ffi_bridge with %s" % lib, "the %s headers / library are not installed (Debian / Ubuntu: lib%s-dev)" % (lib, lib))
+            continue
+        if rr.returncode == 0:
+            rr = run([exe], timeout=300)
+        report(rr.returncode == 0 and rr.stdout == open(os.path.join(ROOT, "tests", "crypto", "ffi.expected"), encoding="utf-8").read(), "crypto::ffi_bridge with %s (SHA-256, AES-256-GCM, ChaCha20-Poly1305, X25519 through #[stable_abi] tables; the same results as crypto::aead / crypto::x25519)" % lib, (rr.stdout + rr.stderr)[-400:])
+
 # `fascon dict` で日英とも引けること。`fascon explain` が tests/err のどのファイルにも 3 つのステップを出すこと
 # the dictionary: the audit (every error code the compiler can emit has an entry, both languages are present, the
 # extension dictionaries hold the same text), every entry and alias found by `fascon dict` in both languages, and
@@ -728,7 +1341,7 @@ for f in sorted(os.listdir(os.path.join(ROOT, "tests", "err"))):
             explain_bad.append(f)
 report(not explain_bad, "fascon explain on every tests/err file (timeline, fix, explanation)", "missing steps in %d file(s): %s" % (len(explain_bad), explain_bad))
 
-for f, marker in (("kernel_core.fsc", "FASCON-KERNEL-OK"), ("gui_desktop.fsc", "FASCON-GUI-READY 3"), ("gui_dual.fsc", "FASCON-GUI-READY 3"), ("bios_dual.fsc", "FASCON-BIOS-OK"), ("rust_style.rs", "FASCON-RUST-OK"), ("app_wordfreq.fsc", "  the: 6"), ("own_callbacks.fsc", "FASCON-CALLBACK-OK"), ("smp_kernel.fsc", "FASCON-SMP-OK")):
+for f, marker in (("kernel_core.fsc", "FASCON-KERNEL-OK"), ("gui_desktop.fsc", "FASCON-GUI-READY 3"), ("gui_dual.fsc", "FASCON-GUI-READY 3"), ("bios_dual.fsc", "FASCON-BIOS-OK"), ("rust_style.rs", "FASCON-RUST-OK"), ("app_wordfreq.fsc", "  the: 6"), ("own_callbacks.fsc", "FASCON-CALLBACK-OK"), ("smp_kernel.fsc", "FASCON-SMP-OK"), ("crypto_pqc.fsc", "FASCON-CRYPTO-OK"), ("quantum_bell.fsc", "FASCON-QPU-OK")):
     path = os.path.join(ROOT, "examples", f)
     r = run([FASCON, "check", path, "--lang", "en"])
     report(r.returncode == 0, "examples/" + f + " (check)", r.stderr[:400])
@@ -741,7 +1354,9 @@ for f, marker in (("kernel_core.fsc", "FASCON-KERNEL-OK"), ("gui_desktop.fsc", "
         if f.startswith("gui"):
             ok = ok and os.path.isfile(os.path.join(out, stem_of(f) + ".png"))
         report(ok, "examples/" + f + " (run on PC)", r.stderr[-400:])
-    if QEMU and f in ("kernel_core.fsc", "gui_desktop.fsc", "own_callbacks.fsc"):
+    # quantum_bell.fsc: ベアメタルには QPU の層が無いので runtime のスタブで動く（ゲートは何もせず、測定は 0）
+    # quantum_bell.fsc: bare metal has no QPU layer, so it runs on the stub of the runtime (gates do nothing, measurements give 0)
+    if QEMU and f in ("kernel_core.fsc", "gui_desktop.fsc", "own_callbacks.fsc", "quantum_bell.fsc"):
         out = os.path.join(tmp, "qemu-" + f)
         cmd = [FASCON, "qemu", path, "--out-dir", out, "--timeout", "90"]
         if f.startswith("gui"):
@@ -849,6 +1464,23 @@ if QEMU:
     o = r.stdout.replace("\r", "")
     report(r.returncode == 70 and "FASCON PANIC 0x000e" in o and "panic broadcast (SGI 2): 3 other core(s) stopped" in o and "UNREACHABLE" not in o, "tests/qemu/smp_panic_console.fsc (QEMU -smp 4: panic while cores print, 3 cores stopped, exit 70)", o[-500:])
 
+    # 暗号を QEMU の BSP で: 既知解（乱数なし）、乱数源のある CPU（generic-os の -cpu max: RNDR）での API の往復、乱数源の
+    # ない CPU（cortex-a72）では random_bytes が EIO を返すだけで止まらないこと
+    # cryptography on the QEMU BSP: the known answers (no random bytes), the API round trips on a CPU with a random source
+    # (generic-os, -cpu max: RNDR), and on a CPU without one (cortex-a72) random_bytes returns EIO without stopping
+    def qbody(text):
+        return "".join(l + "\n" for l in text.replace("\r", "").splitlines() if not l.startswith("[") and not l.startswith("generated:"))
+    api_expect = open(os.path.join(ROOT, "tests", "ok", "crypto_api.expected"), encoding="utf-8").read()
+    no_rng = "".join((l.rsplit(" ", 1)[0] + " error 5\n") if not l.startswith(("select", "ct_eq")) else l + "\n" for l in api_expect.splitlines())
+    for f, extra, expect, what in (
+        ("crypto_kat.fsc", [], open(os.path.join(ROOT, "tests", "ok", "crypto_kat.expected"), encoding="utf-8").read(), "QEMU AArch64, no BIOS: official vectors"),
+        ("crypto_api.fsc", ["--target", "generic-os"], api_expect, "QEMU AArch64 generic-os, -cpu max: random_bytes through RNDR"),
+        ("crypto_api.fsc", [], no_rng, "QEMU AArch64 cortex-a72 without RNDR: random_bytes is EIO, no stop"),
+    ):
+        out = os.path.join(tmp, "qemu-%s-%s" % (f, "-".join(extra) or "classic"))
+        r = run([FASCON, "qemu", os.path.join(ROOT, "tests", "ok", f), "--out-dir", out, "--timeout", "200"] + extra, stdin=subprocess.DEVNULL, timeout=400)
+        report(r.returncode == 0 and qbody(r.stdout) == expect, "tests/ok/%s (%s)" % (f, what), r.stdout[-600:] + r.stderr[-300:])
+
 if QEMU and shutil.which("qemu-system-x86_64"):
     # x86_64 の仮想 BIOS（QEMU pc）でのカーネル: AArch64 と同じ抽象プラットフォーム API を、LAPIC タイマー（irq 27）・HPET・
     # INIT-SIPI-SIPI・FS の土台の TLS・CR3 ごとのアドレス空間・Ring 3・int $0x80・SMAP の写し・IPI の撃ち落とし・NMI で実装した
@@ -859,7 +1491,7 @@ if QEMU and shutil.which("qemu-system-x86_64"):
     # machine: 62.5 MHz on QEMU virt, the 100 MHz HPET on QEMU pc)
     def x86_body(text):
         return "".join(l + "\n" for l in text.replace("\r", "").splitlines() if not l.startswith("[bsp]") and not l.startswith("[fascon]") and not l.startswith("generated:"))
-    for f in ("kernel_preempt.fsc", "critical.fsc", "smp_basic.fsc", "smp_irq_tasks.fsc", "smp_dma_ring.fsc", "gc_basic.fsc", "gc_own_promote.fsc", "gc_temp_roots.fsc", "gc_chan_roots.fsc", "gc_shared.fsc", "gc_local_own_roots.fsc", "gc_shared_own.fsc"):
+    for f in ("kernel_preempt.fsc", "critical.fsc", "smp_basic.fsc", "smp_irq_tasks.fsc", "smp_dma_ring.fsc", "gc_basic.fsc", "gc_own_promote.fsc", "gc_temp_roots.fsc", "gc_chan_roots.fsc", "gc_shared.fsc", "gc_local_own_roots.fsc", "gc_shared_own.fsc", "crypto_api.fsc", "crypto_kat.fsc"):
         out = os.path.join(tmp, "qemu-x86-" + f)
         r = run([FASCON, "qemu", os.path.join(ROOT, "tests", "ok", f), "--target", "x86_64", "--out-dir", out, "--timeout", "150"], stdin=subprocess.DEVNULL, timeout=300)
         expect = open(os.path.join(ROOT, "tests", "ok", f[:-4] + ".expected"), encoding="utf-8").read().replace("62500000\n", "100000000\n")

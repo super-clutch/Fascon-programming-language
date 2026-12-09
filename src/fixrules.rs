@@ -167,6 +167,56 @@ fn apply(rule: &J, d: &Diag, src: &SourceFile, lang: Lang) -> Option<RuleFix> {
             let indent: String = src.line_text(l).chars().take_while(|c| *c == ' ').collect();
             (at, at, format!("{}{}\n", indent, rule.get("insert").as_str()?))
         }
+        // 診断の行から名前を拾い（pattern）、最初の注記の場所（有効範囲の出口: `}` や return）の前に文を差し込む（insert）。
+        // `}` の前なら 1 段深く、文の前なら同じ深さで、元の行の字下げを保つ
+        // pick names from the line of the diagnostic (pattern) and insert a statement (insert) before the place of the first
+        // note (a scope exit: `}` or a return); one level deeper before a `}`, at the same depth before a statement,
+        // keeping the indentation of the line
+        "insert_at_note" => {
+            let n = d.notes.first()?;
+            let lt = &text[ls..le];
+            let pat = rule.get("pattern").as_str()?;
+            let first_lit = pat.split('{').next().unwrap_or("");
+            let mut caps = None;
+            'find: for (a, _) in lt.match_indices(first_lit) {
+                for b in (a + 1)..=lt.len() {
+                    if !lt.is_char_boundary(b) {
+                        continue;
+                    }
+                    if let Some(c) = match_pattern(pat, &lt[a..b]) {
+                        caps = Some(c);
+                        break 'find;
+                    }
+                }
+            }
+            let caps = caps?;
+            // "ident" に挙げた取り出しは識別子でなければならない（`let Some(b) = ..` を `let {v} = ..` に取り違えない）
+            // the captures listed in "ident" must be identifiers (so `let Some(b) = ..` is not taken for `let {v} = ..`)
+            if let crate::json::J::Arr(names) = rule.get("ident") {
+                for nm in names {
+                    let nm = nm.as_str()?;
+                    let v = caps.iter().find(|(k, _)| k == nm).map(|(_, v)| v.as_str()).unwrap_or("");
+                    let mut cs = v.chars();
+                    let first_ok = cs.next().map_or(false, |c| c == '_' || c.is_ascii_alphabetic());
+                    if !first_ok || !cs.all(|c| c == '_' || c.is_ascii_alphanumeric()) {
+                        return None;
+                    }
+                }
+            }
+            let at = n.span.lo as usize;
+            if at > text.len() {
+                return None;
+            }
+            let nl = src.line_of(n.span.lo);
+            let nls = src.line_start(nl) as usize;
+            let before = &text[nls..at];
+            if !before.chars().all(|c| c == ' ') {
+                return None;
+            }
+            let stmt = fill(rule.get("insert").as_str()?, &caps);
+            let deeper = text[at..].starts_with('}');
+            (at as u32, at as u32, format!("{}{}\n{}", if deeper { "    " } else { "" }, stmt, before))
+        }
         // 診断の最初の注記の場所（たとえば計算コアのルートの spawn_on）を書き換える / rewrite the place of the diagnostic's
         // first note (the spawn_on of a compute-core root, say)
         "replace_in_note" => {

@@ -1,0 +1,158 @@
+// テスト: 量子レジスタ QReg（alloc_reg・h_at / x_at / p_at / cx_at / cp_at / swap_at・measure_reg）と、早い return での
+// 自動の解放
+//   - 逆量子フーリエ変換: フーリエ基底の状態（各量子ビットに H と位相）を 16 通りの x へ戻す（確率 1 で決まる）
+//   - 量子フーリエ変換: |x> を変換し、各量子ビットの位相を外して H を掛けるといつも 0
+//   - for ループの添字で 8 本のレジスタに GHZ 状態（測るといつも 0 か 255）
+//   - 測らずに早く return したレジスタは自動的にリセットされて返る（F2714 の警告）。100 回くり返しても漏れない
+//     （16 量子ビットのシミュレータは、漏れれば 4 回で足りなくなる）
+// test: quantum registers QReg (alloc_reg, h_at / x_at / p_at / cx_at / cp_at / swap_at, measure_reg) and the automatic
+// release on an early return
+//   - the inverse quantum Fourier transform maps Fourier basis states (H and a phase on each qubit) back to the 16
+//     values of x (with probability 1)
+//   - the quantum Fourier transform of |x>, with each phase removed and H applied, always gives 0
+//   - a GHZ state on a register of 8 qubits through for-loop indices (always 0 or 255 when measured)
+//   - a register left unmeasured by an early return is reset and returned automatically (warning F2714); 100 rounds
+//     leak nothing (the 16-qubit simulator would run out after 4 leaked registers)
+
+qpu_arena @qpu: Qubit[16];
+
+static TAU: f64 = 6.283185307179586;
+
+// 2^k（f64） / 2^k as f64
+fn pow2(k: u32) -> f64 {
+    (1u32 << k) as f64
+}
+
+// 逆量子フーリエ変換（量子ビット k が整数のビット k）。上の量子ビットから: 分かった下のビットの位相を制御位相で外し、H で
+// 1 ビットを取り出す。最後に入れ替えで順番を戻す
+// the inverse quantum Fourier transform (qubit k is bit k of the integer). From the top qubit down: controlled phases
+// remove the phases of the lower bits already known, and H brings out one bit; swaps restore the order at the end
+fn iqft(r: &mut QReg<@qpu, 4>) {
+    let mut j = 4u32;
+    while j > 0u32 {
+        j -= 1u32;
+        let mut m = 0u32;
+        while m + j + 1u32 < 4u32 {
+            @qpu.cp_at(r, 3u32 - m, j, 0.0 - TAU * pow2(m) / pow2(4u32 - j));
+            m += 1u32;
+        }
+        @qpu.h_at(r, j);
+    }
+    @qpu.swap_at(r, 0, 3);
+    @qpu.swap_at(r, 1, 2);
+}
+
+// 量子フーリエ変換（逆変換の操作を逆の順に、角度の符号を変えて） / the quantum Fourier transform (the inverse transform
+// backwards, with the angles negated)
+fn qft(r: &mut QReg<@qpu, 4>) {
+    @qpu.swap_at(r, 0, 3);
+    @qpu.swap_at(r, 1, 2);
+    let mut j = 0u32;
+    while j < 4u32 {
+        @qpu.h_at(r, j);
+        let mut m = 3u32 - j;
+        while m > 0u32 {
+            m -= 1u32;
+            @qpu.cp_at(r, 3u32 - m, j, TAU * pow2(m) / pow2(4u32 - j));
+        }
+        j += 1u32;
+    }
+}
+
+// フーリエ基底の状態 |φ(x)> を作り、逆変換して測る（いつも x） / make the Fourier basis state |φ(x)>, transform it back and
+// measure (always x)
+fn fourier_to_x(x: u32) -> u64 {
+    let r = @qpu.alloc_reg(4).unwrap();
+    let mut k = 0u32;
+    while k < 4u32 {
+        @qpu.h_at(&mut r, k);
+        @qpu.p_at(&mut r, k, TAU * (x as f64) / pow2(4u32 - k));
+        k += 1u32;
+    }
+    iqft(&mut r);
+    @qpu.measure_reg(r)
+}
+
+// |x> を変換し、各量子ビットの位相を外して H で戻す（いつも 0） / transform |x>, remove the phase of each qubit and apply H
+// (always 0)
+fn x_to_fourier(x: u32) -> u64 {
+    let r = @qpu.alloc_reg(4).unwrap();
+    let mut k = 0u32;
+    while k < 4u32 {
+        if (x >> k) & 1u32 == 1u32 {
+            @qpu.x_at(&mut r, k);
+        }
+        k += 1u32;
+    }
+    qft(&mut r);
+    k = 0u32;
+    while k < 4u32 {
+        @qpu.p_at(&mut r, k, 0.0 - TAU * (x as f64) / pow2(4u32 - k));
+        @qpu.h_at(&mut r, k);
+        k += 1u32;
+    }
+    @qpu.measure_reg(r)
+}
+
+// 早い return: 測らずに出るレジスタは、ここで自動的に |0> へリセットされて返る（F2714 の警告が出る）
+// an early return: the register leaving unmeasured is reset to |0> and returned here automatically (warning F2714)
+fn maybe_measure(early: bool) -> u64 {
+    let r = @qpu.alloc_reg(4).unwrap();
+    @qpu.h_at(&mut r, 0);
+    @qpu.cx_at(&mut r, 0, 1);
+    if early {
+        return 99u64;
+    }
+    @qpu.measure_reg(r)
+}
+
+fn main() {
+    let mut back = 0u32;
+    let mut zero = 0u32;
+    let mut x = 0u32;
+    while x < 16u32 {
+        if fourier_to_x(x) == x as u64 {
+            back += 1u32;
+        }
+        if x_to_fourier(x) == 0u64 {
+            zero += 1u32;
+        }
+        x += 1u32;
+    }
+    print_str("inverse QFT gives x back / QFT then phases removed gives 0");
+    print_int(back as i64);
+    print_int(zero as i64);
+
+    let mut agree = 0u32;
+    let mut t = 0u32;
+    while t < 20u32 {
+        let r: QReg<@qpu, 8> = @qpu.alloc_reg(8).unwrap();
+        @qpu.h_at(&mut r, 0);
+        for i in 0..7 {
+            @qpu.cx_at(&mut r, i, i + 1);
+        }
+        let v = @qpu.measure_reg(r);
+        if v == 0u64 || v == 255u64 {
+            agree += 1u32;
+        }
+        t += 1u32;
+    }
+    print_str("GHZ on 8 qubits of a register: all equal");
+    print_int(agree as i64);
+
+    let mut early = 0u32;
+    let mut c = 0u32;
+    while c < 100u32 {
+        if maybe_measure(true) == 99u64 {
+            early += 1u32;
+        }
+        c += 1u32;
+    }
+    print_str("early returns (reset automatically) / qubits still held");
+    print_int(early as i64);
+    print_int(@qpu.len() as i64);
+    let v = maybe_measure(false);
+    if v == 0u64 || v == 3u64 {
+        print_str("Bell pair on bits 0 and 1: 0 or 3");
+    }
+}

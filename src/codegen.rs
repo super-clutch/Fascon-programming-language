@@ -56,6 +56,10 @@ pub struct CgOpts {
     pub true_soa: bool,
     /// 非時間的ストア / non-temporal stores
     pub nontemporal: NtMode,
+    /// 32 ビット（ILP32）の CPU（`--target i686` など）。Some のときだけ生成 C の先頭に FASCON2_ILP32 と CPU の印を足す
+    /// （64 ビットの生成 C は 1 バイトも変わらない） / a 32-bit (ILP32) CPU (`--target i686` and the like); only when Some does
+    /// the generated C get FASCON2_ILP32 and the CPU marker at the top (64-bit C does not change by a single byte)
+    pub cpu32: Option<crate::target::Cpu32>,
 }
 
 /// `fascon regions` に出す列 1 本 / one column, as reported by `fascon regions`
@@ -412,6 +416,12 @@ pub struct Cg<'a, 'p> {
     /// この関数が呼び出しリージョンになっているバンプアリーナ（出口で先頭を巻き戻す） / bump arenas this function is a call
     /// region of (their top is rewound at its exits)
     rewinds: Vec<usize>,
+    /// 暗号モード: いまの関数の出口で消すスタックの見積もり（バイト。crypto:: の境界の呼び出しがある関数だけ）
+    /// crypto mode: the estimated stack (bytes) the current function zeroes on exit (only functions with crypto:: boundary
+    /// calls)
+    scrub_now: Option<u64>,
+    /// 使ったスタックの掃除の大きさ（関数を 1 つずつ出す） / the stack-scrub sizes used (one function each)
+    scrub_sizes: std::collections::BTreeSet<u64>,
     /// 生成中の catch_fault（飛び先のラベル, 失敗の符号の変数, 区間の始まりのスコープの深さ）/ the catch_fault sections being
     /// generated (target label, failure-code variable, scope depth at the start of the section)
     catch_stack: Vec<(String, String, usize)>,
@@ -539,6 +549,8 @@ impl<'a, 'p> Cg<'a, 'p> {
             exit_mirror: HashMap::new(),
             mirror_masks: Vec::new(),
             rewinds: Vec::new(),
+            scrub_now: None,
+            scrub_sizes: std::collections::BTreeSet::new(),
             catch_stack: Vec::new(),
             syscall_v2_ret: None,
             propagate_fns: HashSet::new(),
@@ -604,6 +616,11 @@ impl<'a, 'p> Cg<'a, 'p> {
         self.s.t.arenas.iter().any(|a| a.gpu)
     }
 
+    /// qpu_arena を使うか / whether the program has a qpu_arena
+    fn uses_qpu(&self) -> bool {
+        self.s.t.arenas.iter().any(|a| a.qpu)
+    }
+
     fn uses_float(&self) -> bool {
         let is_f = |t: &Ty| matches!(t, Ty::Float(_) | Ty::FloatVar(_));
         let s = self.s;
@@ -628,6 +645,9 @@ impl<'a, 'p> Cg<'a, 'p> {
             Ty::Float(f) => f.name().to_string(),
             Ty::GpuBuf(a) => format!("GpuBuf_{}", self.s.t.arenas[*a].name),
             Ty::GpuFence(a) => format!("GpuFence_{}", self.s.t.arenas[*a].name),
+            Ty::Qubit(a) => format!("Qubit_{}", self.s.t.arenas[*a].name),
+            Ty::QReg(a, n) => format!("QReg{}_{}", n, self.s.t.arenas[*a].name),
+            Ty::QpuFence(a) => format!("QpuFence_{}", self.s.t.arenas[*a].name),
             Ty::Array(e, n) => format!("arr{}_{}", n, self.mangle(e)),
             Ty::Ref(_, i) => format!("Ref_{}", self.mangle(i)),
             Ty::Fn(ps, r) => format!("Fn{}_{}_{}", ps.len(), ps.iter().map(|p| self.mangle(p)).collect::<Vec<_>>().join("_"), self.mangle(r)),
@@ -660,7 +680,7 @@ impl<'a, 'p> Cg<'a, 'p> {
     /// Option representation: a niche (pointer / Id / Str) or an {is_some, value} struct
     fn opt_niche(t: &Ty) -> bool {
         // 関数ポインタは NULL にならないので NULL = None に使える / a function pointer is never NULL, so NULL can be None
-        matches!(t, Ty::Own(_) | Ty::Id(_) | Ty::Dma(_) | Ty::GpuBuf(_) | Ty::Str | Ty::Ref(..) | Ty::Fn(..) | Ty::DmaOwn(_))
+        matches!(t, Ty::Own(_) | Ty::Id(_) | Ty::Dma(_) | Ty::GpuBuf(_) | Ty::Qubit(_) | Ty::QReg(..) | Ty::Str | Ty::Ref(..) | Ty::Fn(..) | Ty::DmaOwn(_))
     }
 
     /// own T の C の型（中身へのポインタ。配列なら先頭要素へのポインタ） / the C type of own T (a pointer to its contents; for
@@ -794,6 +814,10 @@ impl<'a, 'p> Cg<'a, 'p> {
             // GpuFence a 64-bit [sequence 32 | index 32]
             Ty::GpuBuf(a) => self.id_name(*a),
             Ty::GpuFence(_) => "uint64_t".to_string(),
+            // Qubit も Id と同じ表現（0 = なし）、QpuFence は [番号 32 | 添字 32] の 64 ビット / a Qubit is an Id too (0 =
+            // none), a QpuFence a 64-bit [number 32 | index 32]
+            Ty::Qubit(a) | Ty::QReg(a, _) => self.id_name(*a),
+            Ty::QpuFence(_) => "uint64_t".to_string(),
             Ty::Bool => "bool".to_string(),
             Ty::Unit | Ty::Never | Ty::Err => "void".to_string(),
             Ty::Str => "FasconStr".to_string(),
@@ -813,7 +837,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             Ty::MmioBind(_) => "uintptr_t".to_string(),
             Ty::Option(i) => match &**i {
                 Ty::Own(x) | Ty::DmaOwn(x) => self.own_cty(x),
-                Ty::Id(a) | Ty::Dma(a) | Ty::GpuBuf(a) => self.id_name(*a),
+                Ty::Id(a) | Ty::Dma(a) | Ty::GpuBuf(a) | Ty::Qubit(a) | Ty::QReg(a, _) => self.id_name(*a),
                 Ty::Str => "FasconStr".to_string(),
                 Ty::Ref(m, x) => self.cty(&Ty::Ref(*m, x.clone())),
                 Ty::Fn(..) => self.fn_typedef(i),
@@ -974,6 +998,11 @@ impl<'a, 'p> Cg<'a, 'p> {
             // DMA のハンドル: CPU が持っているスロットを表へ返す（貸し出し中のスロットにはハンドルが無い）
             // a DMA handle: return the slot the CPU owns to its table (a lent slot has no handle)
             Ty::Dma(a) | Ty::GpuBuf(a) => format!("if ({} != 0u) {{ (void)arena_{}_free({}); }}", place, self.s.t.arenas[*a].name, place),
+            // 消えずに残った量子ビット: 装置の量子ビットを |0> へリセットしてスロットを返す（測定もリセットもされずに有効範囲を
+            // 出たとき） / a qubit left over (it left its scope without measure or reset): reset the device qubit to |0> and
+            // return the slot
+            Ty::Qubit(a) => format!("if ({} != 0u) {{ arena_{}_qreset({}); }}", place, self.s.t.arenas[*a].name, place),
+            Ty::QReg(a, n) => format!("if ({} != 0u) {{ arena_{}_qreset_reg({}, {}u); }}", place, self.s.t.arenas[*a].name, place, n),
             // dma own: 独立したページを DMA プールへ返す（中身は POD なので子の解放は無い） / return the dedicated pages to the
             // DMA pool (the contents are POD: no children to drop)
             Ty::DmaOwn(_) => format!("fascon_dma_free({});", place),
@@ -1733,7 +1762,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             if self.s.process_arenas.contains(&ai) {
                 a = self.gen_process_cols(ai, a);
             }
-            if self.smp_on() && !self.s.t.arenas[ai].shared && !self.s.t.arenas[ai].dma && !self.s.t.arenas[ai].gpu {
+            if self.smp_on() && !self.s.t.arenas[ai].shared && !self.s.t.arenas[ai].dma && !self.s.t.arenas[ai].gpu && !self.s.t.arenas[ai].qpu {
                 // マルチコア: ふつうのアリーナはコアごとに 1 つの実体（TLS）。アクセスのコードは 1 コアのときと同じで、ロックも
                 // アトミック命令も入らない
                 // multi-core: a plain arena has one instance per core (TLS); the access code is the single-core code, with no
@@ -1851,6 +1880,79 @@ impl<'a, 'p> Cg<'a, 'p> {
                 c1 = c1, c2 = c2, rows = rows.join("\n"), cnt = gpus.len()
             );
         }
+        // qpu_arena: スロットの値は装置の量子ビット番号と本数（[本数 32 | 番号 32] の u64）。量子ビット（Qubit）とレジスタ（QReg）の
+        // ハンドルは移動専用。ゲートと測定は実行層のコマンドの列（F20QpuQueue）に積まれ、measure・measure_reg・reclaim_wait・
+        // 列が満杯のときに fascon_plat_qpu_flush_batch でまとめて装置へ送られる。回路のバッチ実行は仕事の表（番号 % JOBS）に
+        // 引換券 [番号 32 | 添字 32] を残す
+        // qpu_arena: a slot holds the device qubit number and count (a u64 [count 32 | number 32]). Qubit and register (QReg)
+        // handles are move-only. Gates and measurements are put into the command queue of the runtime (F20QpuQueue) and sent to
+        // the device together with fascon_plat_qpu_flush_batch at measure, measure_reg, reclaim_wait and when the queue is
+        // full. Batch circuit runs leave a ticket [number 32 | index 32] in a job table (number % JOBS)
+        let qpus: Vec<usize> = (0..self.s.t.arenas.len()).filter(|&a| self.s.t.arenas[a].qpu).collect();
+        for (qi, &ai) in qpus.iter().enumerate() {
+            let n = self.s.t.arenas[ai].name.clone();
+            let id = self.id_name(ai);
+            let c1 = self.c(
+                "qpu_arena: 回路のバッチ実行の仕事の表（jseq[j] は表の j 番に入った dispatch の番号、0 = 空き。jtok[j] はプラットフォーム層の引換券）、持っている量子ビットの数（レジスタは N 本）、実行層のコマンドの列",
+                "qpu_arena: the job table of batch circuit runs (jseq[j] is the number of the dispatch in entry j, 0 = empty; jtok[j] the fence of the platform layer), the number of qubits held (a register counts N), and the command queue of the runtime",
+            );
+            let c2 = self.c(
+                "確保: 量子ビットの数が容量に収まればスロットを取り、装置の連続した count 本を |0> で割り当てる。装置に空きが無ければスロットを返して 0（None）",
+                "alloc: when the qubits fit in the capacity, take a slot and get count contiguous device qubits in |0>; when the device has none left, return the slot and give 0 (None)",
+            );
+            let c3 = self.c(
+                "生きたハンドルの装置の番号（本数も確かめる）。移動検査があるので古いハンドルは来ないが、来たら止める（1 つの量子ビットに 2 つの持ち主はいない）",
+                "the device number of a live handle (the count is checked too); the move checker keeps stale handles out, and one that arrives anyway stops here (a qubit never has two owners)",
+            );
+            let c4 = self.c(
+                "ゲート: 量子ビットは &mut で借りるだけ（ハンドルは残る）。コマンドの列に積むだけで、装置へはまとめて送る。2 量子ビットのゲートは別々の量子ビットだけ（同じものは F0499 で止まり、ここでも止める: 複製不可能定理）",
+                "gates: qubits are only borrowed with &mut (the handles stay); a gate only goes into the command queue and reaches the device in a batch. A two-qubit gate takes two different qubits (the same one stops at F0499, and here too: the no-cloning theorem)",
+            );
+            let c5 = self.c(
+                "レジスタへのゲート: 添字はレジスタの中（外ならパニック 0x000C）、2 量子ビットのゲートの制御と標的は別の添字（同じならパニック 0x0014。定数・同じ変数なら F2715 で先に止まる）",
+                "gates on a register: indices stay inside the register (panic 0x000C otherwise), and the control and target of a two-qubit gate are different indices (panic 0x0014 when equal; the same constant or variable stops at F2715 first)",
+            );
+            let c6 = self.c(
+                "測定: 計算基底で測って古典ビット 0 / 1 を得る（ここで列を装置へ送る）。量子ビットは |0> に戻して装置へ返し、スロットも返す（ハンドルはここで消える）。measure_reg は量子ビット i の結果をビット i に並べる",
+                "measure: measure in the computational basis for a classical bit 0 / 1 (the queue goes to the device here); the qubits go back to |0> and to the device, and the slot is freed (the handle ends here). measure_reg puts the result of qubit i into bit i",
+            );
+            let c7 = self.c(
+                "リセット: 測らずに |0> へ戻して装置へ返し、スロットを返す（ハンドルはここで消える。測定もリセットもされずに有効範囲を出たハンドルもここへ来る: F2714）",
+                "reset: return the qubits to |0> and to the device without reading them, and free the slot (the handle ends here; handles that leave their scope without measure or reset come here too: F2714)",
+            );
+            let c8 = self.c(
+                "回路のバッチ実行: 表の j = (番号 - 1) % JOBS 番を使う。前の仕事がまだなら終わるまで待ってから使うので、表から消えた引換券の仕事は必ず終わっている",
+                "a batch circuit run: entry j = (number - 1) % JOBS is used; the previous job there is waited for before reuse, so a ticket whose entry was reused is always finished",
+            );
+            let c9 = self.c(
+                "完了の確認: 終わっていれば true（wait = 1 ならコマンドの列を送ってから、終わるまで待つ）。何度聞いても同じ答え（量子ビットを返すわけではないので 1 回きりではない）",
+                "completion: true once the job is done (wait = 1 sends the command queue first, then waits until then); asking again gives the same answer (no qubit comes back, so it is not once only)",
+            );
+            let _ = write!(
+                arenas,
+                "/* {c1} */\n#define ARENA_{n}_QPU_ID {qi}u\n#define ARENA_{n}_QPU_JOBS 64u\nstatic uint32_t arena_{n}_qpu_seq;\nstatic uint32_t arena_{n}_qpu_jseq[ARENA_{n}_QPU_JOBS];\nstatic uint64_t arena_{n}_qpu_jtok[ARENA_{n}_QPU_JOBS];\nstatic uint32_t arena_{n}_qpu_used;\nstatic F20QpuQueue arena_{n}_qpu_q;\n\
+/* {c2} */\nstatic FASCON_MAYBE_UNUSED {id} arena_{n}_qalloc(uint32_t count) {{\n    if (count == 0u || count > ARENA_{n}_CAP - arena_{n}_qpu_used) return 0u;\n    const uint64_t none = 0u;\n    const {id} q = arena_{n}_alloc(&none);\n    if (q == 0u) return 0u;\n    const uint32_t dev = f20_qpu_alloc(ARENA_{n}_QPU_ID, &arena_{n}_qpu_q, count, F20_ID_INDEX(q, ARENA_{n}_K));\n    if (dev == FASCON_QPU_NONE) {{\n        (void)arena_{n}_free(q);\n        return 0u;\n    }}\n    *arena_{n}_get(q) = ((uint64_t)count << 32) | (uint64_t)dev;\n    arena_{n}_qpu_used += count;\n    return q;\n}}\n\
+/* {c3} */\nstatic inline FASCON_MAYBE_UNUSED uint32_t arena_{n}_qdev({id} q, uint32_t count) {{\n    const uint64_t *p = arena_{n}_get(q);\n    if (FASCON_UNLIKELY(p == NULL || (uint32_t)(*p >> 32) != count)) fascon_plat_kernel_panic(FASCON_PANIC_QPU, \"qpu_arena {n}: a stale qubit handle\");\n    return (uint32_t)*p;\n}}\n\
+/* {c4} */\nstatic FASCON_MAYBE_UNUSED void arena_{n}_gate1(uint32_t op, {id} q, double param) {{\n    f20_qpu_gate1(ARENA_{n}_QPU_ID, &arena_{n}_qpu_q, op, arena_{n}_qdev(q, 1u), param);\n}}\nstatic FASCON_MAYBE_UNUSED void arena_{n}_gate2(uint32_t op, {id} q0, {id} q1, double param) {{\n    const uint32_t d0 = arena_{n}_qdev(q0, 1u), d1 = arena_{n}_qdev(q1, 1u);\n    if (FASCON_UNLIKELY(d0 == d1)) fascon_plat_kernel_panic(FASCON_PANIC_QPU, \"qpu_arena {n}: a two-qubit gate on a single qubit\");\n    f20_qpu_gate2(ARENA_{n}_QPU_ID, &arena_{n}_qpu_q, op, d0, d1, param);\n}}\n\
+/* {c5} */\nstatic FASCON_MAYBE_UNUSED void arena_{n}_gate1_at(uint32_t op, {id} r, uint32_t count, uint64_t i, double param) {{\n    const uint32_t base = arena_{n}_qdev(r, count);\n    if (FASCON_UNLIKELY(i >= (uint64_t)count)) fascon_plat_kernel_panic(FASCON_PANIC_BOUNDS, \"qpu_arena {n}: a qubit index outside the register\");\n    f20_qpu_gate1(ARENA_{n}_QPU_ID, &arena_{n}_qpu_q, op, base + (uint32_t)i, param);\n}}\nstatic FASCON_MAYBE_UNUSED void arena_{n}_gate2_at(uint32_t op, {id} r, uint32_t count, uint64_t i, uint64_t j, double param) {{\n    const uint32_t base = arena_{n}_qdev(r, count);\n    if (FASCON_UNLIKELY(i >= (uint64_t)count || j >= (uint64_t)count)) fascon_plat_kernel_panic(FASCON_PANIC_BOUNDS, \"qpu_arena {n}: a qubit index outside the register\");\n    if (FASCON_UNLIKELY(i == j)) fascon_plat_kernel_panic(FASCON_PANIC_QPU_SELF, \"qpu_arena {n}: the control and the target are the same qubit of the register\");\n    f20_qpu_gate2(ARENA_{n}_QPU_ID, &arena_{n}_qpu_q, op, base + (uint32_t)i, base + (uint32_t)j, param);\n}}\n\
+/* {c6} */\nstatic FASCON_MAYBE_UNUSED uint8_t arena_{n}_measure({id} q) {{\n    const uint32_t dev = arena_{n}_qdev(q, 1u);\n    const uint8_t m = f20_qpu_measure(ARENA_{n}_QPU_ID, &arena_{n}_qpu_q, dev);\n    (void)arena_{n}_free(q);\n    arena_{n}_qpu_used -= 1u;\n    return m;\n}}\nstatic FASCON_MAYBE_UNUSED uint64_t arena_{n}_measure_reg({id} r, uint32_t count) {{\n    const uint32_t base = arena_{n}_qdev(r, count);\n    const uint64_t bits = f20_qpu_measure_reg(ARENA_{n}_QPU_ID, &arena_{n}_qpu_q, base, count);\n    (void)arena_{n}_free(r);\n    arena_{n}_qpu_used -= count;\n    return bits;\n}}\n\
+/* {c7} */\nstatic FASCON_MAYBE_UNUSED void arena_{n}_qreset({id} q) {{\n    const uint64_t *p = arena_{n}_get(q);\n    if (p == NULL) return;\n    const uint32_t dev = (uint32_t)*p, count = (uint32_t)(*p >> 32);\n    f20_qpu_reset(ARENA_{n}_QPU_ID, &arena_{n}_qpu_q, dev, count);\n    (void)arena_{n}_free(q);\n    arena_{n}_qpu_used -= count;\n}}\nstatic FASCON_MAYBE_UNUSED void arena_{n}_qreset_reg({id} r, uint32_t count) {{\n    (void)count;\n    arena_{n}_qreset(r);\n}}\n\
+/* {c8} */\nstatic FASCON_MAYBE_UNUSED uint64_t arena_{n}_qdispatch(uint32_t circuit, uint32_t shots) {{\n    uint32_t seq = arena_{n}_qpu_seq + 1u;\n    if (seq == 0u) seq = 1u;\n    arena_{n}_qpu_seq = seq;\n    const uint32_t j = (seq - 1u) % ARENA_{n}_QPU_JOBS;\n    if (arena_{n}_qpu_jseq[j] != 0u) f20_qpu_wait(arena_{n}_qpu_jtok[j]);\n    arena_{n}_qpu_jseq[j] = seq;\n    arena_{n}_qpu_jtok[j] = f20_qpu_dispatch(ARENA_{n}_QPU_ID, circuit, shots);\n    return ((uint64_t)seq << 32) | (uint64_t)j;\n}}\n\
+/* {c9} */\nstatic FASCON_MAYBE_UNUSED bool arena_{n}_qreclaim(uint64_t f, int wait) {{\n    const uint32_t j = (uint32_t)f, seq = (uint32_t)(f >> 32);\n    if (wait) f20_qpu_flush(ARENA_{n}_QPU_ID, &arena_{n}_qpu_q);\n    if (j >= ARENA_{n}_QPU_JOBS || seq == 0u || arena_{n}_qpu_jseq[j] != seq) return true;\n    if (wait) {{\n        f20_qpu_wait(arena_{n}_qpu_jtok[j]);\n        return true;\n    }}\n    return f20_qpu_poll(arena_{n}_qpu_jtok[j]) != 0;\n}}\n\n",
+                c1 = c1, c2 = c2, c3 = c3, c4 = c4, c5 = c5, c6 = c6, c7 = c7, c8 = c8, c9 = c9, n = n, id = id, qi = qi
+            );
+        }
+        if !qpus.is_empty() {
+            let c1 = self.c(
+                "回路の登録簿: FASCON_QPU_CIRCUIT(番号) が起動前に登録し、PC のワーカースレッドとスタブ（--qpu=off）の実行がここで引く",
+                "the circuit registry: FASCON_QPU_CIRCUIT(id) registers before start-up; the PC worker thread and stub runs (--qpu=off) look circuits up here",
+            );
+            let _ = write!(
+                arenas,
+                "/* {c1} */\nstatic struct {{\n    uint32_t id;\n    fascon_qpu_circuit_fn fn;\n}} fascon__qpu_circuits[FASCON2_QPU_CIRCUITS_MAX];\nstatic uint32_t fascon__qpu_circuit_count;\nvoid fascon_qpu_circuit_register(uint32_t circuit_id, fascon_qpu_circuit_fn fn) {{\n    for (uint32_t k = 0u; k < fascon__qpu_circuit_count; k++) {{\n        if (fascon__qpu_circuits[k].id == circuit_id) {{\n            fascon__qpu_circuits[k].fn = fn;\n            return;\n        }}\n    }}\n    if (fascon__qpu_circuit_count >= FASCON2_QPU_CIRCUITS_MAX) fascon_plat_kernel_panic(FASCON_PANIC_QPU, \"too many QPU circuits (FASCON2_QPU_CIRCUITS_MAX)\");\n    fascon__qpu_circuits[fascon__qpu_circuit_count].id = circuit_id;\n    fascon__qpu_circuits[fascon__qpu_circuit_count].fn = fn;\n    fascon__qpu_circuit_count++;\n}}\nfascon_qpu_circuit_fn fascon_qpu_circuit_lookup(uint32_t circuit_id) {{\n    for (uint32_t k = 0u; k < fascon__qpu_circuit_count; k++) {{\n        if (fascon__qpu_circuits[k].id == circuit_id) return fascon__qpu_circuits[k].fn;\n    }}\n    return NULL;\n}}\n\n",
+                c1 = c1
+            );
+        }
         // --target hpc: コアの入口で 1 回、このコアを物理コアへピン留めし、コアごとのメモリ（コアごとのアリーナ・コアの
         // 文脈・既定の own ヒープ）をこのコアの NUMA ノードへ固定する（fascon_plat_* だけを呼ぶ）
         // --target hpc: once at each core's entry, pin the core to a physical core and bind its per-core memory (per-core
@@ -1859,7 +1961,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             let smp = self.smp_on();
             let mut binds = String::new();
             for a in &self.s.t.arenas {
-                let percore = !a.shared && !a.dma && !a.gpu;
+                let percore = !a.shared && !a.dma && !a.gpu && !a.qpu;
                 // 1 コアのプログラムではどの表もコア 0 のもの / in a one-core program every table belongs to core 0
                 if percore || !smp {
                     // #[numa_node(n)] の表は main が固定する / tables with #[numa_node(n)] are bound by main
@@ -1920,8 +2022,14 @@ impl<'a, 'p> Cg<'a, 'p> {
                 continue;
             }
             let sig = self.fn_sig(fi);
+            let keep = self.s.crypto.as_ref().map_or(false, |c| c.noinline.contains(&fi));
             if f.extern_c == Some(true) {
                 let _ = writeln!(protos, "{}; /* extern \"C\" */", sig);
+            } else if keep && !f.is_main {
+                // crypto:: の境界で呼ばれる関数は C で展開させない（フレームが呼び出し元の掃除の範囲に入る）
+                // a function called across the crypto:: boundary is not inlined in C (its frame stays in the caller's
+                // scrub range)
+                let _ = writeln!(protos, "static FASCON_MAYBE_UNUSED FASCON_CT_NOINLINE {};", sig);
             } else if !f.is_main {
                 let _ = writeln!(protos, "static FASCON_MAYBE_UNUSED {};", sig);
             }
@@ -1969,8 +2077,16 @@ impl<'a, 'p> Cg<'a, 'p> {
             let _ = writeln!(out, "#define FASCON2_USER 1 /* {} */", self.c("ユーザープログラム（EL0）: システムコールは svc", "a user program (EL0): system calls are svc instructions"));
         }
         out.push_str(&self.profile_defines());
-        if self.o.profile == crate::target::Profile::Classic && self.uses_universal() {
+        // 暗号モードは --target hpc でもユニバーサル OS の実行時の部品（秘密の消去・定数時間の比較・乱数）を使う（hpc で
+        // 暗号モードでないプログラムの C は変わらない） / crypto mode uses the universal-OS runtime pieces (secret wiping,
+        // constant-time comparison, random bytes) on --target hpc too (the C of hpc programs outside crypto mode does not
+        // change)
+        let hpc_crypto = self.o.profile == crate::target::Profile::Hpc && self.s.crypto.is_some();
+        if (self.o.profile == crate::target::Profile::Classic || hpc_crypto) && self.uses_universal() {
             let _ = writeln!(out, "#define FASCON2_UNIVERSAL 1 /* {} */", self.c("ユニバーサル OS 拡張の構文を使う（user T・catch_fault・atomic・rcu_read・#[secret]・dma own・bind_mmio・asm・extern \"C\" …）", "uses the universal-OS syntax (user T, catch_fault, atomic, rcu_read, #[secret], dma own, bind_mmio, asm, extern \"C\" ...)"));
+        }
+        if self.s.crypto.is_some() {
+            let _ = writeln!(out, "#define FASCON2_CRYPTO 1 /* {} */", self.c("暗号モード: 秘密どうしの == は定数時間、秘密の変数は関数のすべての出口で 0 埋め、乱数は fascon_plat_csprng_fill", "crypto mode: == on secrets is constant-time, secret variables are zeroed on every exit of their function, random bytes come from fascon_plat_csprng_fill"));
         }
         if self.o.board {
             let _ = writeln!(out, "#define FASCON2_BOARD 1 /* {} */\n#include \"fascon_board.h\"", self.c("--board の board.toml から作ったボード定義", "the board definition made from the board.toml given with --board"));
@@ -1984,6 +2100,12 @@ impl<'a, 'p> Cg<'a, 'p> {
                 let _ = writeln!(out, "#define FASCON2_GPU_OFF 1 /* {} */", self.c("--gpu=off: 装置へは出さず、dispatch は呼んだコアでその場で走る（fascon_plat_gpu_* を呼ばない）", "--gpu=off: nothing goes to a device; dispatch runs in place on the calling core (no fascon_plat_gpu_* calls)"));
             }
         }
+        if self.uses_qpu() {
+            let _ = writeln!(out, "#define FASCON2_QPU 1 /* {} */", self.c("qpu_arena を使う: 量子ビットの確保・ゲート・測定・回路の実行は fascon_plat_qpu_* だけを通す（PC は状態ベクトルのシミュレータで真似る）", "uses qpu_arena: qubit allocation, gates, measurement and circuit runs go through fascon_plat_qpu_* only (the PC emulates them with a state-vector simulator)"));
+            if crate::universal::QPU_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = writeln!(out, "#define FASCON2_QPU_OFF 1 /* {} */", self.c("--qpu=off: QPU にもシミュレータにも出さないスタブ（fascon_plat_qpu_* を呼ばない。ゲートは何もせず、測定は 0）", "--qpu=off: a stub that goes neither to a QPU nor to the simulator (no fascon_plat_qpu_* calls; gates do nothing, measurements give 0)"));
+            }
+        }
         if self.uses_float() {
             let _ = writeln!(out, "#define FASCON2_FLOAT 1 /* {} */", self.c("f32 / f64 を使う: IEEE-754 の演算をそのまま（FMA への縮約なし）、整数への変換は飽和、出力は往復できる最短の 10 進", "uses f32 / f64: IEEE-754 arithmetic as written (no contraction into FMA), saturating conversion to integers, output as the shortest decimal that reads back"));
         }
@@ -1994,12 +2116,29 @@ impl<'a, 'p> Cg<'a, 'p> {
         if self.o.nontemporal == NtMode::On && self.tsoa.iter().enumerate().any(|(a, fs)| fs.iter().any(|f| self.s.t.arenas[a].cap as u64 * (f.it.bits(self.o.ptr_bits) as u64 / 8) >= tsoa::NT_AUTO_MIN_BYTES)) {
             let _ = writeln!(out, "#ifndef F20_PREFETCH_DIST\n#define F20_PREFETCH_DIST 1024 /* {} */\n#endif", self.c("--nontemporal=on: 列の走査で 1 KiB 先を読む合図（F20_PREFETCH_R）", "--nontemporal=on: column scans hint 1 KiB ahead (F20_PREFETCH_R)"));
         }
+        // --target i686 | armv7 | armv7m | armv6m | riscv32: 32 ビット（ILP32）の印。ランタイムは F20_MASK32 で 64 スロットの語を
+        // 32 ビットの半語で扱い、SIMD のない CPU では SWAR の形を選ぶ（64 ビットのターゲットの C にはこの行が無い）
+        // --target i686 | armv7 | armv7m | armv6m | riscv32: the 32-bit (ILP32) markers; the runtime handles 64-slot words as
+        // 32-bit halves (F20_MASK32) and picks the SWAR forms on CPUs without SIMD (64-bit C has none of these lines)
+        if let Some(c) = self.o.cpu32 {
+            let _ = writeln!(
+                out,
+                "#define FASCON2_ILP32 1 /* {} */\n#define {} 1 /* {} */",
+                self.c(
+                    &format!("--target {}: 32 ビット（ILP32）。usize / isize / ポインタは 4 バイト、Id は 32 ビット [世代 32-K | 添字 K]（K ≤ 20）", c.name()),
+                    &format!("--target {}: 32-bit (ILP32); usize / isize / pointers are 4 bytes, an Id is 32 bits [generation 32-K | index K] (K <= 20)", c.name())
+                ),
+                c.define(),
+                self.c(c.simd_note(true), c.simd_note(false))
+            );
+        }
         let _ = writeln!(out, "#define FASCON2_RT_IMPLEMENTATION\n#include \"fascon2_rt.h\"\n");
         let _ = writeln!(
             out,
             "_Static_assert(sizeof(void *) * 8 == {}, \"Fascon: --ptr-bits does not match the target pointer width\");\n",
             self.o.ptr_bits
         );
+
         {
             let mut done: Vec<usize> = Vec::new();
             for (_, fi, _) in &self.s.spawns {
@@ -2050,6 +2189,20 @@ impl<'a, 'p> Cg<'a, 'p> {
             let _ = writeln!(out, "/* ───── {} ───── */", self.c("`for id in @a` の総和の特殊化（表の直線走査・分岐なし・世代検査なし）", "sum specializations of `for id in @a` (straight table scans: no branches, no generation checks)"));
             out.push_str(&self.reduce_out);
         }
+        if !self.scrub_sizes.is_empty() {
+            let _ = writeln!(
+                out,
+                "/* ───── {} ───── */",
+                self.c(
+                    "スタックの掃除（暗号モード: crypto:: の呼び出しから戻った関数の出口。大きさは見積もり × FASCON_SCRUB_BYTES の倍率）",
+                    "stack scrubs (crypto mode: on the exits of functions that called into crypto::; the size is the estimate scaled by FASCON_SCRUB_BYTES)"
+                )
+            );
+            for b in self.scrub_sizes.clone() {
+                let _ = writeln!(out, "FASCON_STACK_SCRUB_FN({})", b);
+            }
+            out.push('\n');
+        }
         if !protos.is_empty() {
             let _ = writeln!(out, "/* ───── prototypes ───── */");
             out.push_str(&protos);
@@ -2091,7 +2244,7 @@ impl<'a, 'p> Cg<'a, 'p> {
         );
         let mut arows = Vec::new();
         for a in &self.s.t.arenas {
-            if self.smp_on() && !a.shared && !a.gpu {
+            if self.smp_on() && !a.shared && !a.gpu && !a.qpu {
                 continue; // コアごとの実体は番地が 1 つではない / a per-core instance has no single address
             }
             arows.push(format!(
@@ -2987,7 +3140,7 @@ impl<'a, 'p> Cg<'a, 'p> {
                 if Self::opt_niche(i) {
                     match &**i {
                         Ty::Str => "{ NULL, 0u }".to_string(),
-                        Ty::Id(_) | Ty::GpuBuf(_) => "0u".to_string(),
+                        Ty::Id(_) | Ty::GpuBuf(_) | Ty::Qubit(_) | Ty::QReg(..) => "0u".to_string(),
                         _ => "NULL".to_string(),
                     }
                 } else {
@@ -3090,8 +3243,8 @@ impl<'a, 'p> Cg<'a, 'p> {
     /// -Wmissing-braces accepts no bare `{ 0 }`): `[[u8; 4]; 2]` → `{ { 0 } }`
     fn zero_braces(t: &Ty) -> String {
         match t {
-            Ty::Array(e, _) => format!("{{ {} }}", Self::zero_braces(e)),
-            Ty::Option(i) if !Self::opt_niche(i) => "{ 0 }".to_string(),
+            Ty::Array(e, _) => format!("{{ {} }}", Cg::zero_braces(e)),
+            Ty::Option(i) if !Cg::opt_niche(i) => "{ 0 }".to_string(),
             Ty::Struct(_) | Ty::Result(..) => "{ 0 }".to_string(),
             _ => "0".to_string(),
         }
@@ -3613,7 +3766,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             let n = sanitize(&p.name);
             self.used.insert(n.clone());
             self.names.insert(p.bind, n);
-            if self.s.t.needs_drop(&p.ty) && !matches!(p.ty, Ty::Ref(..)) {
+            if (self.s.t.needs_drop(&p.ty) || self.crypto_wipe(p.bind)) && !matches!(p.ty, Ty::Ref(..)) {
                 self.scopes.last_mut().unwrap().push(p.bind);
             }
         }
@@ -3696,6 +3849,13 @@ impl<'a, 'p> Cg<'a, 'p> {
         self.gc_k = 0;
         self.gc_pending.clear();
         self.gc_prologue(fi);
+        // 暗号モード: crypto:: の境界の呼び出しがある関数は、すべての出口でライブラリが使ったスタックを消す（256 バイト単位）
+        // crypto mode: a function with crypto:: boundary calls zeroes the stack the library used on every exit (in
+        // 256-byte steps)
+        self.scrub_now = self.s.crypto.as_ref().and_then(|c| c.scrub.get(&fi).copied()).map(|b| (b + 255) / 256 * 256);
+        if let Some(b) = self.scrub_now {
+            self.scrub_sizes.insert(b);
+        }
         // 呼び出しリージョン: 入口でバンプアリーナの先頭を印に取り、すべての出口で印へ戻す（O(1) の一括解放）
         // call regions: take the bump arenas' tops as marks at entry and reset them at every exit (an O(1) bulk free)
         self.rewinds = self.s.call_regions.get(fi).cloned().unwrap_or_default();
@@ -3716,6 +3876,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             self.block_stmts(&fd.body, None);
             self.commit(&end_site);
             self.emit_rewinds();
+            self.emit_scrub();
         } else {
             let rv = self.new_tmp("rv");
             let decl = self.cdecl(&f.ret, &rv);
@@ -3732,6 +3893,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             self.block_stmts(&fd.body, Some(&rv));
             self.commit(&end_site);
             self.emit_rewinds();
+            self.emit_scrub();
             let rv2 = rv.clone();
             self.emit(format!("return {};", rv2));
         }
@@ -3833,7 +3995,11 @@ impl<'a, 'p> Cg<'a, 'p> {
             };
             if !code.is_empty() {
                 let moved = self.fr.moved_locals.contains(b);
-                let note = if moved {
+                let note = if self.s.has_qubit(&t) {
+                    // 量子ビット: 測定もリセットもされずに残った量子ビットは |0> へリセットしてスロットを返す / qubits: one left
+                    // without measure or reset is reset to |0> and its slot returned
+                    self.c(&format!("`{}` のスコープ終了: 残った量子ビットを |0> へリセットしてスロットを返す（測定・リセット・移動済みなら 0 なので何もしない）", self.local(*b).name), &format!("at the end of the scope of `{}`: a qubit still held is reset to |0> and its slot returned (after measure, reset or a move it is 0, so nothing happens)", self.local(*b).name))
+                } else if moved {
                     self.c(&format!("`{}` のスコープ終了: 所有リージョンを一括解放（移動済みなら NULL なので何もしない）", self.local(*b).name), &format!("end of `{}`'s scope: bulk-free its own region (a moved value is NULL, so nothing happens)", self.local(*b).name))
                 } else {
                     self.c(&format!("`{}` のスコープ終了: 所有リージョンを一括解放", self.local(*b).name), &format!("end of `{}`'s scope: bulk-free its own region", self.local(*b).name))
@@ -3861,6 +4027,34 @@ impl<'a, 'p> Cg<'a, 'p> {
                 );
                 self.emit(format!("fascon_frame_release({}); /* {} */", mark, note));
             }
+            // 暗号モード: 秘密を持つ変数を 0 で埋める（#[secret] の構造体は解放関数が埋める） / crypto mode: zero a variable
+            // that holds secrets (#[secret] structs are zeroed by their drop function)
+            if self.crypto_wipe(*b) {
+                let glue = matches!(&t, Ty::Struct(x) if self.s.t.structs[*x].secret);
+                let z = match &t {
+                    Ty::Int(_) | Ty::Bool => Some(format!("FASCON_WIPE({});", n)),
+                    Ty::Array(..) => Some(format!("fascon_secure_zero({}, sizeof {});", n, n)),
+                    Ty::Struct(_) | Ty::Option(_) | Ty::Result(..) if !glue => Some(format!("fascon_secure_zero(&{}, sizeof {});", n, n)),
+                    _ => None,
+                };
+                if let Some(z) = z {
+                    let note = if matches!(&t, Ty::Int(_) | Ty::Bool) {
+                        self.c(&format!("`{}` は秘密: 0 を入れて asm の壁でレジスタ・置き場を上書き", self.local(*b).name), &format!("`{}` holds a secret: store 0 and overwrite its register or slot behind an asm barrier", self.local(*b).name))
+                    } else {
+                        self.c(&format!("`{}` は秘密: 揮発性の 0 埋め + バリア", self.local(*b).name), &format!("`{}` holds a secret: volatile zeroing + barrier", self.local(*b).name))
+                    };
+                    self.emit(format!("{} /* {} */", z, note));
+                }
+            }
+        }
+    }
+
+    /// 暗号モードで出口に 0 で埋める変数か（参照は指す先の持ち主が埋める） / whether crypto mode zeroes this variable on exit
+    /// (a reference is zeroed by the owner of what it points to)
+    fn crypto_wipe(&self, b: BindId) -> bool {
+        match &self.s.crypto {
+            Some(c) => c.binds.contains(&b) && !matches!(self.local(b).ty, Ty::Ref(..)),
+            None => false,
         }
     }
 
@@ -3868,6 +4062,35 @@ impl<'a, 'p> Cg<'a, 'p> {
         let n = self.scopes.len();
         for d in (depth..n).rev() {
             self.emit_scope_drops(d, "exit");
+        }
+        if depth == 0 {
+            self.emit_scrub();
+        }
+    }
+
+    /// ct_eq の整数の引数の値（`&x` なら x、参照の型の式なら中身） / the value of an integer ct_eq argument (x for `&x`, the
+    /// referent for an expression of reference type)
+    fn ct_int(&mut self, a: &Expr) -> String {
+        if let ExprKind::Ref { inner, .. } = &a.kind {
+            return self.val(inner);
+        }
+        let x = self.val(a);
+        if matches!(self.ty(a), Ty::Ref(..)) {
+            format!("(*{})", paren(&x))
+        } else {
+            x
+        }
+    }
+
+    /// 暗号モード: 関数の出口で、crypto:: の呼び先が使ったスタック（見積もり）を自分の下で 0 に消す
+    /// crypto mode: on a function exit, zero the stack (the estimate) the crypto:: callees used, below this function
+    fn emit_scrub(&mut self) {
+        if let Some(b) = self.scrub_now {
+            let c = self.c(
+                "crypto:: の呼び先が使ったスタック（退避された秘密の一時値を含む）を 0 で消す",
+                "zero the stack the crypto:: callees used (spilled secret temporaries included)",
+            );
+            self.emit(format!("fascon_stack_scrub_{}(); /* {} */", b, c));
         }
     }
 
@@ -3885,7 +4108,7 @@ impl<'a, 'p> Cg<'a, 'p> {
         }
         self.used.insert(n.clone());
         self.names.insert(b, n.clone());
-        if self.s.t.needs_drop(&l.ty) && !matches!(l.ty, Ty::Ref(..)) {
+        if (self.s.t.needs_drop(&l.ty) || self.crypto_wipe(b)) && !matches!(l.ty, Ty::Ref(..)) {
             self.scopes.last_mut().unwrap().push(b);
         }
         self.gc_note_local(&n, &l.ty);
@@ -4010,7 +4233,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             }
             Ty::User(i) if matches!(**i, Ty::Str) => "(f20_ustr_t){ 0u, 0u }".to_string(),
             Ty::Option(i) if Self::opt_niche(i) => match &**i {
-                Ty::Id(_) | Ty::Dma(_) | Ty::GpuBuf(_) => "0u".to_string(),
+                Ty::Id(_) | Ty::Dma(_) | Ty::GpuBuf(_) | Ty::Qubit(_) | Ty::QReg(..) => "0u".to_string(),
                 Ty::Str => "(FasconStr){ NULL, 0u }".to_string(),
                 _ => "NULL".to_string(),
             },
@@ -4199,7 +4422,11 @@ impl<'a, 'p> Cg<'a, 'p> {
                         // 巻き戻す前に戻り値を求め終える（戻り値の式がバンプアリーナを読んでもよいように）
                         // finish computing the return value before rewinding (the expression may read a bump arena)
                         let drops = self.scopes.iter().any(|s| !s.is_empty());
-                        let tmp = if drops && self.gc_on() && self.gc_own_root(&rt) {
+                        let wipes = self.s.crypto.is_some() && (self.scopes.iter().flatten().any(|b| self.crypto_wipe(*b)) || self.scrub_now.is_some());
+                        let tmp = if wipes {
+                            // 戻り値を先に写してから秘密の変数を 0 で埋める / copy the return value first, then zero the secret variables
+                            self.hoist_force(&rt, &val)
+                        } else if drops && self.gc_on() && self.gc_own_root(&rt) {
                             // fascon-gc: 戻り値を根にしてから残りのローカルを解放する（#[on_drop] が回収しうる）
                             // fascon-gc: root the return value, then drop the remaining locals (an #[on_drop] may collect)
                             let n = self.hoist_force(&rt, &val);
@@ -4605,7 +4832,7 @@ impl<'a, 'p> Cg<'a, 'p> {
                 match inner {
                     // Option<Dma<..>>: ハンドル（0 = None）の置き場へのポインタ。None なら NULL
                     // Option<Dma<..>>: the pointer to where the handle (0 = None) is stored; NULL when None
-                    Some(Ty::Dma(_) | Ty::GpuBuf(_)) => (format!("((*{r}) != 0u ? {r} : NULL)", r = r), SK::Ptr, false),
+                    Some(Ty::Dma(_) | Ty::GpuBuf(_) | Ty::Qubit(_) | Ty::QReg(..)) => (format!("((*{r}) != 0u ? {r} : NULL)", r = r), SK::Ptr, false),
                     // Option<own T>: 所有ポインタは *r / the owning pointer is *r
                     Some(i) if Self::opt_niche(&i) => (format!("(*{})", r), SK::Ptr, false),
                     Some(_) => (r, SK::OptPtr, false),
@@ -4615,7 +4842,7 @@ impl<'a, 'p> Cg<'a, 'p> {
                 match inner {
                     // Option<Dma<..>> の場所: ハンドルは参照で束縛する（置き場へのポインタ。None なら NULL）
                     // an Option<Dma<..>> place: the handle is bound by reference (a pointer to its storage; NULL when None)
-                    Some(Ty::Dma(a) | Ty::GpuBuf(a)) => {
+                    Some(Ty::Dma(a) | Ty::GpuBuf(a) | Ty::Qubit(a) | Ty::QReg(a, _)) => {
                         let p = self.addr_place(scrut);
                         let ct = self.id_name(a);
                         let q = self.new_tmp("p");
@@ -4713,7 +4940,7 @@ impl<'a, 'p> Cg<'a, 'p> {
                         SK::OptPtr => format!("{}->is_some", m),
                         SK::Val => match &inner_ty {
                             Some(i) if Self::opt_niche(i) && !is_res => match i {
-                                Ty::Id(_) | Ty::Dma(_) | Ty::GpuBuf(_) => format!("{} != 0u", m),
+                                Ty::Id(_) | Ty::Dma(_) | Ty::GpuBuf(_) | Ty::Qubit(_) | Ty::QReg(..) => format!("{} != 0u", m),
                                 Ty::Str => format!("{}.ptr != NULL", m),
                                 _ => format!("{} != NULL", m),
                             },
@@ -4777,6 +5004,9 @@ impl<'a, 'p> Cg<'a, 'p> {
                         }
                     };
                     let d = match (&l.ty, lookup_ts) {
+                        // `Ok(())` の値（`e?` で Result<(), E> を受けたとき）: C の変数は要らない / the value of `Ok(())`
+                        // (when `e?` takes a Result<(), E>): no C variable is needed
+                        (Ty::Unit, _) => String::new(),
                         (Ty::Array(..), _) => {
                             let d = self.cdecl(&l.ty, &n);
                             self.emit(format!("{};", d));
@@ -5203,7 +5433,7 @@ impl<'a, 'p> Cg<'a, 'p> {
     /// nobody else shares only
     fn rmw_plan<'b>(&self, a: usize, var: BindId, body: &'b Block) -> Option<(Vec<&'b Expr>, String, bool, &'b Expr)> {
         let x = &self.s.t.arenas[a];
-        if x.bump || x.dma || x.gpu || x.gc || x.shared || x.task_stack.is_some() {
+        if x.bump || x.dma || x.gpu || x.qpu || x.gc || x.shared || x.task_stack.is_some() {
             return None;
         }
         if self.s.ctx.env_all.touches(a) || self.s.ctx.env_all.allocs.contains(&a) || self.s.ctx.shared.iter().any(|s| s.0 == a) {
@@ -7226,6 +7456,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             ExprKind::Unit => "(void)0".to_string(),
             ExprKind::TypeCall { .. } => self.type_call_val(e),
             ExprKind::Path(_) => match self.s.res.get(&e.id) {
+                Some(Res::Local(b)) if self.local(*b).ty == Ty::Unit => "(void)0".to_string(),
                 Some(Res::Local(b)) => {
                     let n = self.names.get(b).cloned().unwrap_or_else(|| "/*?*/0".to_string());
                     if self.s.auto_deref.contains(&e.id) {
@@ -7396,6 +7627,18 @@ impl<'a, 'p> Cg<'a, 'p> {
                 let at = self.ty(a);
                 let bt = self.ty(b);
                 let vs = self.operands(&[a, b]);
+                // 暗号モード: 秘密どうしの == / != は定数時間（早く抜けない比較。結果の bool も秘密）
+                // crypto mode: == / != on secrets is constant-time (no early exit; the bool is secret too)
+                if matches!(op, BinOp::Eq | BinOp::Ne) && self.s.crypto.as_ref().map_or(false, |c| c.ct_cmp.contains(&e.id)) {
+                    let eq = match &at {
+                        Ty::Int(_) | Ty::Bool => Some(format!("fascon_ct_eq_u64((uint64_t){}, (uint64_t){})", paren(&vs[0]), paren(&vs[1]))),
+                        Ty::Array(el, _) if el.is_int() => Some(format!("fascon_ct_memeq({a}, {b}, sizeof({a}))", a = vs[0], b = vs[1])),
+                        _ => None,
+                    };
+                    if let Some(eq) = eq {
+                        return if *op == BinOp::Eq { eq } else { format!("(!{})", eq) };
+                    }
+                }
                 self.binop_c(*op, &vs[0], &vs[1], &at, &bt)
             }
             ExprKind::Cast(x, _) => {
@@ -8300,7 +8543,7 @@ impl<'a, 'p> Cg<'a, 'p> {
                 format!("fascon_exit({})", v)
             }
             // ユニバーサル OS 拡張（universal_builtin が先に処理する） / universal-OS extension (handled first by universal_builtin)
-            Builtin::CopyFromUser | Builtin::CopyToUser | Builtin::SubmitDma | Builtin::CtEq | Builtin::Schedule | Builtin::SleepTicks | Builtin::RcuSynchronize | Builtin::ClockMonoNs | Builtin::CpuThis | Builtin::Fault => "0".to_string(),
+            Builtin::CopyFromUser | Builtin::CopyToUser | Builtin::SubmitDma | Builtin::CtEq | Builtin::Schedule | Builtin::SleepTicks | Builtin::RcuSynchronize | Builtin::ClockMonoNs | Builtin::CpuThis | Builtin::Fault | Builtin::Select | Builtin::Declassify | Builtin::RandomBytes => "0".to_string(),
             Builtin::MmioRead(bits) => {
                 let t = self.ty(&args[0]);
                 let v = self.val(&args[0]);
@@ -8349,7 +8592,7 @@ impl<'a, 'p> Cg<'a, 'p> {
                 let i = opt_inner.unwrap_or(Ty::Err);
                 let some = if Self::opt_niche(&i) {
                     match i {
-                        Ty::Id(_) | Ty::GpuBuf(_) => format!("({} != 0u)", v),
+                        Ty::Id(_) | Ty::GpuBuf(_) | Ty::Qubit(_) | Ty::QReg(..) => format!("({} != 0u)", v),
                         Ty::Str => format!("({}.ptr != NULL)", v),
                         _ => format!("({} != NULL)", v),
                     }
@@ -8379,7 +8622,7 @@ impl<'a, 'p> Cg<'a, 'p> {
                 let (test, value) = if Self::opt_niche(&i) {
                     (
                         match i {
-                            Ty::Id(_) | Ty::GpuBuf(_) => format!("{} == 0u", tmp),
+                            Ty::Id(_) | Ty::GpuBuf(_) | Ty::Qubit(_) | Ty::QReg(..) => format!("{} == 0u", tmp),
                             Ty::Str => format!("{}.ptr == NULL", tmp),
                             _ => format!("{} == NULL", tmp),
                         },
@@ -8434,7 +8677,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             },
             MethodKind::IdIndex | MethodKind::IdGeneration => {
                 let (n, bump) = match rt.deref_all() {
-                    Ty::Id(a) | Ty::Dma(a) | Ty::GpuBuf(a) => (self.s.t.arenas[*a].name.clone(), self.s.t.arenas[*a].bump),
+                    Ty::Id(a) | Ty::Dma(a) | Ty::GpuBuf(a) | Ty::Qubit(a) | Ty::QReg(a, _) => (self.s.t.arenas[*a].name.clone(), self.s.t.arenas[*a].bump),
                     _ => (String::new(), false),
                 };
                 // バンプアリーナの Id は 64 ビット（F20_BID_*） / Ids of bump arenas are 64 bits (F20_BID_*)
@@ -8527,6 +8770,135 @@ impl<'a, 'p> Cg<'a, 'p> {
                 let n = self.s.t.arenas[a].name.clone();
                 let f = self.val(&args[0]);
                 format!("arena_{}_reclaim({}, {})", n, f, if matches!(k, MethodKind::GpuReclaimWait(_)) { 1 } else { 0 })
+            }
+            // qpu_arena: 装置に触る前に、それまでの検査の結果（ラッチ）を確かめる / qpu_arena: check the latched results
+            // before touching the device
+            MethodKind::QpuAlloc(a) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let site = self.site(e.span);
+                self.commit(&site);
+                format!("arena_{}_qalloc(1u)", n)
+            }
+            MethodKind::QpuAllocReg(a, count) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let site = self.site(e.span);
+                self.commit(&site);
+                format!("arena_{}_qalloc({}u)", n, count)
+            }
+            // レジスタへのゲート: レジスタは借りるだけなので、ハンドルの値（`&mut r` の r、`&mut QReg` の引数なら `*r`）を渡す。
+            // 添字は uint64_t にして範囲を確かめる（負の値は大きな値になって範囲外）
+            // a gate on a register: the register is only borrowed, so the handle value is passed (r of `&mut r`, `*r` for a
+            // `&mut QReg` parameter); indices become uint64_t and are range-checked (a negative value turns into a large one)
+            MethodKind::QpuGateAt(a, op, count) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let (nq, angle) = crate::sema::qpu_gate(op).map_or((1u8, false), |g| (g.1, g.2));
+                let r = match args.first().map(|x| &x.kind) {
+                    Some(ExprKind::Ref { inner, .. }) => self.val(inner),
+                    _ => match args.first() {
+                        Some(x) => self.val(x),
+                        None => "0u".to_string(),
+                    },
+                };
+                let r = self.hoist_any(&Ty::QReg(a, count), &r);
+                let mut idx: Vec<String> = Vec::new();
+                for x in args.iter().skip(1).take(nq as usize) {
+                    let v = self.val(x);
+                    let v = self.hoist_any(&Ty::Int(IntTy::U64), &format!("(uint64_t)({})", v));
+                    idx.push(v);
+                }
+                let param = if angle {
+                    match args.get(1 + nq as usize) {
+                        Some(x) => {
+                            let v = self.val(x);
+                            format!("(double)({})", v)
+                        }
+                        None => "0.0".to_string(),
+                    }
+                } else {
+                    "0.0".to_string()
+                };
+                let site = self.site(e.span);
+                self.commit(&site);
+                let op_c = crate::sema::qpu_gate_macro(op);
+                if nq == 2 && idx.len() == 2 {
+                    format!("arena_{}_gate2_at({}, {}, {}u, {}, {}, {})", n, op_c, r, count, idx[0], idx[1], param)
+                } else {
+                    format!("arena_{}_gate1_at({}, {}, {}u, {}, {})", n, op_c, r, count, idx.first().cloned().unwrap_or_else(|| "0u".to_string()), param)
+                }
+            }
+            MethodKind::QpuMeasureReg(a, count) | MethodKind::QpuResetReg(a, count) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let r = self.val(&args[0]);
+                let site = self.site(e.span);
+                self.commit(&site);
+                if matches!(k, MethodKind::QpuMeasureReg(..)) {
+                    format!("arena_{}_measure_reg({}, {}u)", n, r, count)
+                } else {
+                    format!("arena_{}_qreset_reg({}, {}u)", n, r, count)
+                }
+            }
+            // ゲート: 量子ビットは借りるだけなので、ハンドルの値（`&mut q` の q、`&mut Qubit` の引数なら `*q`）を渡す
+            // gates: qubits are only borrowed, so the handle values are passed (q of `&mut q`, `*q` for a `&mut Qubit` parameter)
+            MethodKind::QpuGate(a, op) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let (nq, angle) = crate::sema::qpu_gate(op).map_or((1u8, false), |g| (g.1, g.2));
+                let mut qs: Vec<String> = Vec::new();
+                for x in args.iter().take(nq as usize) {
+                    let v = match &x.kind {
+                        ExprKind::Ref { inner, .. } => self.val(inner),
+                        _ => self.val(x),
+                    };
+                    let v = self.hoist_any(&Ty::Qubit(a), &v);
+                    qs.push(v);
+                }
+                let param = if angle {
+                    match args.get(nq as usize) {
+                        Some(x) => {
+                            let v = self.val(x);
+                            format!("(double)({})", v)
+                        }
+                        None => "0.0".to_string(),
+                    }
+                } else {
+                    "0.0".to_string()
+                };
+                let site = self.site(e.span);
+                self.commit(&site);
+                let op_c = crate::sema::qpu_gate_macro(op);
+                if nq == 2 && qs.len() == 2 {
+                    format!("arena_{}_gate2({}, {}, {}, {})", n, op_c, qs[0], qs[1], param)
+                } else {
+                    format!("arena_{}_gate1({}, {}, {})", n, op_c, qs.first().cloned().unwrap_or_else(|| "0u".to_string()), param)
+                }
+            }
+            MethodKind::QpuMeasure(a) | MethodKind::QpuReset(a) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let q = self.val(&args[0]);
+                let site = self.site(e.span);
+                self.commit(&site);
+                if matches!(k, MethodKind::QpuMeasure(_)) {
+                    format!("arena_{}_measure({})", n, q)
+                } else {
+                    format!("arena_{}_qreset({})", n, q)
+                }
+            }
+            MethodKind::QpuDispatch(a) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let c = self.val(&args[0]);
+                let c = self.hoist_any(&Ty::Int(IntTy::U32), &c);
+                let s = self.val(&args[1]);
+                let site = self.site(e.span);
+                self.commit(&site);
+                format!("arena_{}_qdispatch((uint32_t)({}), (uint32_t)({}))", n, c, s)
+            }
+            MethodKind::QpuReclaim(a) | MethodKind::QpuReclaimWait(a) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let f = self.val(&args[0]);
+                if matches!(k, MethodKind::QpuReclaimWait(_)) {
+                    format!("(void)arena_{}_qreclaim({}, 1)", n, f)
+                } else {
+                    format!("arena_{}_qreclaim({}, 0)", n, f)
+                }
             }
             MethodKind::DmaPhys(a) => {
                 let n = self.s.t.arenas[a].name.clone();
@@ -8659,6 +9031,8 @@ impl<'a, 'p> Cg<'a, 'p> {
                 format!("fsc_task_exit_{}()", n)
             }
             MethodKind::ArenaLen(a) if self.s.t.arenas[a].bump => format!("((uintptr_t)arena_{}.st.top)", self.s.t.arenas[a].name),
+            // qpu_arena: 持っている量子ビットの数（レジスタは N 本と数える） / qpu_arena: the number of qubits held (a register counts N)
+            MethodKind::ArenaLen(a) if self.s.t.arenas[a].qpu => format!("((uintptr_t)arena_{}_qpu_used)", self.s.t.arenas[a].name),
             MethodKind::ArenaLen(a) => format!("((uintptr_t)arena_{}.st.live)", self.s.t.arenas[a].name),
             MethodKind::ArenaCapacity(a) => format!("((uintptr_t){}u)", self.s.t.arenas[a].cap),
             MethodKind::ArenaValidate(a) => {
@@ -9427,7 +9801,10 @@ impl<'a, 'p> Cg<'a, 'p> {
                 let t = self.ty(&args[0]).strip_ref().clone();
                 match t {
                     Ty::Int(_) => {
-                        let (x, y) = (self.val(&args[0]), self.val(&args[1]));
+                        // 整数は値を比べる（`ct_eq(&a, &b)` の参照は中身へたどる。番地を比べない）
+                        // integers compare values (the references of `ct_eq(&a, &b)` are followed; addresses are never
+                        // compared)
+                        let (x, y) = (self.ct_int(&args[0]), self.ct_int(&args[1]));
                         format!("fascon_ct_eq_u64((uint64_t){}, (uint64_t){})", paren(&x), paren(&y))
                     }
                     other => {
@@ -9452,6 +9829,39 @@ impl<'a, 'p> Cg<'a, 'p> {
             }
             Builtin::ClockMonoNs => "fascon_clock_mono_ns()".to_string(),
             Builtin::CpuThis => "fascon_cpu_this()".to_string(),
+            // `select(c, a, b)`: マスク演算（マスクは asm の値の壁を通すので、C コンパイラが分岐へ戻せない）
+            // `select(c, a, b)`: mask arithmetic (the mask goes through an asm value barrier, so the C compiler cannot turn it
+            // back into a branch)
+            Builtin::Select => {
+                let t = self.ty(e);
+                let c = self.val(&args[0]);
+                let x = self.val(&args[1]);
+                let y = self.val(&args[2]);
+                if t == Ty::Bool {
+                    format!("((bool)(fascon_ct_select_u64({}, (uint64_t){}, (uint64_t){}) & 1u))", strip_parens(&c), paren(&x), paren(&y))
+                } else {
+                    let ct = self.cty(&t);
+                    format!("(({})fascon_ct_select_u64({}, (uint64_t){}, (uint64_t){}))", ct, strip_parens(&c), paren(&x), paren(&y))
+                }
+            }
+            // `declassify(v)`: 値はそのまま（公開してよいという印だけ） / the value as it is (only a mark that it may be public)
+            Builtin::Declassify => self.val(&args[0]),
+            // `random_bytes(&mut buf)`: プラットフォーム層の暗号論的乱数。失敗したら buf を 0 にして EIO
+            // `random_bytes(&mut buf)`: cryptographic random bytes from the platform layer; on failure buf is zeroed and the
+            // result is EIO
+            Builtin::RandomBytes => {
+                let rt = self.ty(e);
+                let rc = self.cty(&rt);
+                let from = self.s.slice_args.get(&args[0].id).copied().unwrap_or(crate::sema::SliceFrom::Slice);
+                let w = self.slice_arg(&args[0], from);
+                let r = self.new_tmp("rb");
+                let ws = self.new_tmp("w");
+                self.emit(format!("{} {}; __builtin_memset(&{}, 0, sizeof {});", rc, r, r, r));
+                self.emit(format!("const f20_slice_t {} = *({});", ws, w));
+                let c = self.c("fascon_plat_csprng_fill で埋める（エントロピー源の異常は EIO。途中まで埋めた分は 0 に戻す）", "fill from fascon_plat_csprng_fill (a failed entropy source is EIO; anything filled so far is zeroed again)");
+                self.emit(format!("if (fascon_random_bytes({ws}.p, (uint64_t){ws}.n)) {{ {r}.is_some = true; }} else {{ {r}.err = INT64_C(5); }} /* {c} */", ws = ws, r = r, c = c));
+                r
+            }
             Builtin::Fault => {
                 let v = self.val(&args[0]);
                 format!("((int64_t){})", paren(&v))
@@ -9848,6 +10258,11 @@ impl<'a, 'p> Cg<'a, 'p> {
         }
         use crate::sema::Builtin as B;
         if s.calls.values().any(|k| matches!(k, CallKind::Builtin(B::CopyFromUser | B::CopyToUser | B::SubmitDma | B::CtEq | B::Schedule | B::SleepTicks | B::RcuSynchronize | B::ClockMonoNs | B::CpuThis))) {
+            return true;
+        }
+        // 暗号モード（select・declassify・random_bytes・crypto:: のモジュール） / crypto mode (select, declassify, random_bytes,
+        // crypto:: modules)
+        if s.crypto.is_some() {
             return true;
         }
         let mut found = false;

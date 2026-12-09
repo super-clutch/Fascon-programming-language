@@ -566,6 +566,69 @@
     ],
     "description": "<名前>.gpu.c に書く C のカーネル（PC ではワーカースレッドが走らせる）/ a C kernel written in <name>.gpu.c (run by the worker thread on the PC)"
   },
+  "qpu_arena": {
+    "prefix": "qpu_arena",
+    "body": [
+      "qpu_arena @${1:qpu}: Qubit[${2:64}];",
+      ""
+    ],
+    "description": "量子ビットの表（容量 1〜4096: F2710。容量を省くと 4096）。Qubit・QReg は移動専用（コピー・clone なし: 複製不可能定理）/ a table of qubits (capacity 1 to 4096: F2710; 4096 when omitted); Qubit and QReg are move-only (no copy, no clone: the no-cloning theorem)"
+  },
+  "qpu: Bell state": {
+    "prefix": "bell",
+    "body": [
+      "let ${2:q0}: Qubit<@${1:qpu}> = @${1:qpu}.alloc().unwrap();",
+      "let ${3:q1}: Qubit<@${1:qpu}> = @${1:qpu}.alloc().unwrap();",
+      "@${1:qpu}.h(&mut ${2:q0});",
+      "@${1:qpu}.cx(&mut ${2:q0}, &mut ${3:q1});",
+      "let ${4:m0}: u8 = @${1:qpu}.measure(${2:q0});",
+      "let ${5:m1}: u8 = @${1:qpu}.measure(${3:q1});",
+      "$0"
+    ],
+    "description": "ベル状態: H と CX でもつれさせて測る（2 つの結果はいつも一致）。測った量子ビットはもう使えない（F0382）/ a Bell state: entangle with H and CX, then measure (the two results always agree); a measured qubit cannot be used again (F0382)"
+  },
+  "qpu: register (QReg)": {
+    "prefix": "qreg",
+    "body": [
+      "let ${2:r}: QReg<@${1:qpu}, ${3:4}> = @${1:qpu}.alloc_reg(${3:4}).unwrap();",
+      "for ${4:i} in 0..${3:4} {",
+      "\t@${1:qpu}.h_at(&mut ${2:r}, ${4:i});",
+      "}",
+      "@${1:qpu}.cx_at(&mut ${2:r}, 0, 1);",
+      "let ${5:bits}: u64 = @${1:qpu}.measure_reg(${2:r});",
+      "$0"
+    ],
+    "description": "量子レジスタ: 連続した N 本を alloc_reg で確保し、`_at` のゲートを添字で掛け、measure_reg で全体を測る（量子ビット i の結果がビット i。64 本まで）。制御と標的が同じ添字は F2715 / パニック 0x0014 / a quantum register: allocate N contiguous qubits with alloc_reg, apply `_at` gates by index and measure it whole with measure_reg (the result of qubit i in bit i; up to 64 qubits); the same index as control and target is F2715 / panic 0x0014"
+  },
+  "qpu: dispatch / reclaim_wait": {
+    "prefix": "qdispatch",
+    "body": [
+      "let ${2:f} = @${1:qpu}.dispatch(${3:CIRCUIT}, ${4:1000});",
+      "while !@${1:qpu}.reclaim(${2:f}) {",
+      "\t$0",
+      "}",
+      "@${1:qpu}.reclaim_wait(${2:f});"
+    ],
+    "description": "量子回路のバッチ実行を出し、待たない reclaim で確かめながら古典の計算を進め、reclaim_wait で待つ（Sleep 効果: critical・irq では F2603）/ queue a batch circuit run, keep classical work going while the non-blocking reclaim checks, then wait with reclaim_wait (the Sleep effect: F2603 in critical and irq)"
+  },
+  "qpu: circuit (C)": {
+    "prefix": "FASCON_QPU_CIRCUIT",
+    "body": [
+      "#include \"fascon2_rt.h\"",
+      "",
+      "static uint32_t ${2:counts}[4];",
+      "",
+      "FASCON_QPU_CIRCUIT(${1:1}) {",
+      "\tfascon_qpu_job_gate1(job, FASCON_QPU_H, 0u, 0.0);",
+      "\tfascon_qpu_job_gate2(job, FASCON_QPU_CX, 0u, 1u, 0.0);",
+      "\tconst uint8_t a = fascon_qpu_job_measure(job, 0u), b = fascon_qpu_job_measure(job, 1u);",
+      "\t${2:counts}[(a << 1) | b]++;",
+      "}",
+      "",
+      "uint32_t ${3:circuit_count}(uint32_t k) { return ${2:counts}[k & 3u]; }"
+    ],
+    "description": "<名前>.qpu.c に書く C の量子回路（1 ショットごとに |0..0> から。PC ではワーカースレッドがシミュレータで走らせる。結果は extern \"C\" の関数で Fascon へ）/ a C quantum circuit written in <name>.qpu.c (each shot starts from |0..0>; run by the worker thread on the simulator on the PC; results go to Fascon through an extern \"C\" function)"
+  },
   "hpc: target + topology": {
     "prefix": "fascon-target-hpc",
     "body": [
@@ -591,5 +654,34 @@
       "}"
     ],
     "description": "計算コアから届く I/O をわざと使う関数（F3901 を外す）/ a function that uses I/O reachable from compute cores on purpose (lifts F3901)"
+  },
+  "crypto: constant-time lookup": {
+    "prefix": "ctlookup",
+    "body": [
+      "let mut ${1:acc} = ${2:table}[0];",
+      "for ${3:k} in 0..${2:table}.len() {",
+      "\t${1:acc} = select(ct_eq(&${3:k}, &(${4:secret_index} as usize)), ${2:table}[${3:k}], ${1:acc});",
+      "}$0"
+    ],
+    "description": "秘密の添字の定数時間の表引き（全要素を読み select で選ぶ。F3305 の直し方）/ a constant-time lookup with a secret index (read every element, pick with select; the fix for F3305)"
+  },
+  "crypto: ML-KEM-768 round trip": {
+    "prefix": "mlkem",
+    "body": [
+      "import crypto::ml_kem;",
+      "",
+      "fn ${1:kem_round_trip}() -> Result<bool, FaultError> {",
+      "\tlet mut pk = ml_kem::MlKem768Public { ek: [0; 1184] };",
+      "\tlet mut sk = ml_kem::MlKem768Secret { dk: [0; 2400] };",
+      "\tml_kem::keygen768(&mut pk, &mut sk)?;",
+      "\tlet mut ct: [u8; 1088] = [0; 1088];",
+      "\tlet mut k1: [u8; 32] = [0; 32];",
+      "\tml_kem::encaps768(&pk, &mut ct, &mut k1)?;",
+      "\tlet mut k2: [u8; 32] = [0; 32];",
+      "\tml_kem::decaps768(&sk, &ct, &mut k2)?;",
+      "\tOk(declassify(k1 == k2))$0",
+      "}"
+    ],
+    "description": "ML-KEM-768 の鍵生成・カプセル化・解除（秘密は自動で 0 埋め、== は定数時間）/ ML-KEM-768 key generation, encapsulation and decapsulation (secrets are zeroed automatically, == is constant-time)"
   }
 }

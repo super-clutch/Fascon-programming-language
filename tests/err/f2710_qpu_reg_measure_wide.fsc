@@ -1,0 +1,9 @@
+// expect: F2710
+// measure_reg は結果を u64 で返すので 64 本まで: 100 本のレジスタは measure_reg で測れない
+// measure_reg returns a u64, so at most 64 qubits: a register of 100 qubits cannot be read with measure_reg
+qpu_arena @qpu: Qubit[128];
+fn main() {
+    let reg: QReg<@qpu, 100> = @qpu.alloc_reg(100).unwrap();
+    @qpu.h_at(&mut reg, 0);
+    print_int(@qpu.measure_reg(reg) as i64);
+}

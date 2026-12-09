@@ -427,7 +427,7 @@ pub fn is_smp_c(c_file: &Path) -> bool {
 /// turn the profile #defines at the top of the generated C (`--target rtos` / `--target generic-os`) into -D flags for the
 /// BSP and platform-layer translation units too (so the ABI, such as the Id width, matches); empty for Classic programs
 pub fn profile_defs(c_file: &Path) -> Vec<String> {
-    const KEYS: [&str; 9] = ["FASCON2_RTOS", "FASCON2_GENERIC_OS", "FASCON2_ID64", "FASCON2_UNIVERSAL", "FASCON2_BOARD", "FASCON2_GC", "FASCON2_GPU", "FASCON2_GPU_OFF", "FASCON2_HPC"];
+    const KEYS: [&str; 12] = ["FASCON2_RTOS", "FASCON2_GENERIC_OS", "FASCON2_ID64", "FASCON2_UNIVERSAL", "FASCON2_BOARD", "FASCON2_GC", "FASCON2_GPU", "FASCON2_GPU_OFF", "FASCON2_HPC", "FASCON2_CRYPTO", "FASCON2_QPU", "FASCON2_QPU_OFF"];
     let mut out = Vec::new();
     if let Ok(t) = std::fs::read_to_string(c_file) {
         for l in t.lines().take(40) {
@@ -532,19 +532,92 @@ pub fn is_gpu_c(c_file: &Path) -> bool {
     d.iter().any(|x| x == "-DFASCON2_GPU=1") && !d.iter().any(|x| x == "-DFASCON2_GPU_OFF=1")
 }
 
+/// 生成 C が qpu_arena を使い、シミュレータへ出すか（PC では回路のバッチ実行をワーカースレッドで走らせる: -pthread が要る）
+/// whether the generated C uses a qpu_arena and the simulator (the PC runs batch circuits on a worker thread: -pthread is
+/// needed)
+pub fn is_qpu_c(c_file: &Path) -> bool {
+    let d = profile_defs(c_file);
+    d.iter().any(|x| x == "-DFASCON2_QPU=1") && !d.iter().any(|x| x == "-DFASCON2_QPU_OFF=1")
+}
+
+/// `fascon run` の 32 ビットの実行の仕方: (C コンパイラ, 足すフラグ, 実行する前置き（qemu-arm など）)。i686 は PC の cc -m32
+/// をそのまま、armv7 は arm-linux-gnueabihf-gcc か clang（--target=arm-linux-gnueabihf、静的リンク）で作り、ARM でない PC
+/// では qemu-arm で動かす。M プロファイル・RV32 はベアメタルなので fascon run の対象外
+/// how `fascon run` runs a 32-bit program: (C compiler, extra flags, a runner prefix such as qemu-arm). i686 uses the PC's
+/// cc with -m32; armv7 is built with arm-linux-gnueabihf-gcc or clang (--target=arm-linux-gnueabihf, static) and runs under
+/// qemu-arm on PCs that are not ARM. The M profile and RV32 are bare metal and not covered by fascon run
+pub fn host_cpu32(c: crate::target::Cpu32, lang: Lang, cc_pref: Option<&str>) -> Result<(PathBuf, Vec<String>, Vec<String>), String> {
+    use crate::target::Cpu32;
+    match c {
+        Cpu32::I686 => {
+            if cfg!(target_os = "macos") || !(cfg!(target_arch = "x86_64") || cfg!(target_arch = "x86")) {
+                return Err(lang.pick("--target i686 のプログラムは x86 / x86-64 の Linux・Windows の PC で動かせます（macOS は 32 ビットのプログラムを動かせません）。fascon build で C を作ることはどこでもできます", "--target i686 programs run on x86 / x86-64 Linux and Windows PCs (macOS cannot run 32-bit programs); fascon build makes the C anywhere").to_string());
+            }
+            let cc = match cc_pref {
+                Some(p) => PathBuf::from(p),
+                None => find_tool(&["cc", "gcc", "clang"]).ok_or_else(|| lang.pick("C コンパイラ（cc / gcc / clang）が見つかりません", "no C compiler (cc / gcc / clang) found").to_string())?,
+            };
+            // SSE2 の浮動小数点（x87 の倍の丸めを避け、f32 / f64 を 64 ビットと同じビットにする） / SSE2 floating point (no
+            // x87 double rounding: f32 / f64 give the same bits as on 64 bits)
+            Ok((cc, vec!["-m32".into(), "-msse2".into(), "-mfpmath=sse".into()], Vec::new()))
+        }
+        Cpu32::Armv7 => {
+            let (cc, flags): (PathBuf, Vec<String>) = if let Some(p) = cc_pref {
+                (PathBuf::from(p), vec!["-march=armv7-a".into(), "-mfpu=neon".into(), "-mfloat-abi=hard".into(), "-static".into()])
+            } else if let Some(g) = find_tool(&["arm-linux-gnueabihf-gcc"]) {
+                (g, vec!["-march=armv7-a".into(), "-mfpu=neon".into(), "-mfloat-abi=hard".into(), "-static".into()])
+            } else if let Some(cl) = find_tool(&["clang"]) {
+                let mut f: Vec<String> = vec!["--target=arm-linux-gnueabihf".into(), "-march=armv7-a".into(), "-mfpu=neon".into(), "-mfloat-abi=hard".into(), "-static".into()];
+                if find_tool(&["ld.lld"]).is_some() {
+                    f.push("-fuse-ld=lld".into());
+                }
+                (cl, f)
+            } else {
+                return Err(lang.pick("--target armv7 を PC で動かすには arm-linux-gnueabihf-gcc か clang（と ARM の C ライブラリ: Debian / Ubuntu は libc6-dev-armhf-cross）が要ります", "running --target armv7 on a PC needs arm-linux-gnueabihf-gcc or clang (and the ARM C library: libc6-dev-armhf-cross on Debian / Ubuntu)").to_string());
+            };
+            let runner = if cfg!(target_arch = "arm") {
+                Vec::new()
+            } else {
+                match find_tool(&["qemu-arm", "qemu-arm-static"]) {
+                    Some(q) => vec![q.to_string_lossy().to_string()],
+                    None => return Err(lang.pick("--target armv7 のプログラムを ARM でない PC で動かすには qemu-arm（Debian / Ubuntu: qemu-user）が要ります", "running --target armv7 programs on a PC that is not ARM needs qemu-arm (Debian / Ubuntu: qemu-user)").to_string()),
+                }
+            };
+            Ok((cc, flags, runner))
+        }
+        other => Err(lang
+            .pick(
+                &format!("--target {} はベアメタルの CPU なので fascon run の対象外です。fascon build で作った C を、移植用の参照プラットフォーム層（bsp/portable-stub。-DFASCON_STUB_LINUX_USER なら qemu-arm / qemu-riscv32 の上でも動く）かボードの BSP と一緒にビルドしてください", other.name()),
+                &format!("--target {} is a bare-metal CPU, which fascon run does not cover; build the C from fascon build with the reference platform layer (bsp/portable-stub; with -DFASCON_STUB_LINUX_USER it also runs on qemu-arm / qemu-riscv32) or your board's BSP", other.name()),
+            )
+            .to_string()),
+    }
+}
+
 /// `extra`: 一緒にコンパイルする C のファイル（`<名前>.gpu.c` の GPU カーネルなど） / `extra`: C files compiled along (GPU
 /// kernels in `<name>.gpu.c`, ...)
-pub fn build_host(c_file: &Path, out_dir: &Path, name: &str, lang: Lang, native: bool, extra: &[PathBuf]) -> Result<PathBuf, String> {
+/// cpu32 = Some((C コンパイラ, フラグ, 前置き)) なら 32 ビットのプログラムとして作る（前置きはそのまま返す） / with cpu32 =
+/// Some((compiler, flags, runner)) the program is built as a 32-bit program (the runner prefix is passed back)
+pub fn build_host_as(c_file: &Path, out_dir: &Path, name: &str, lang: Lang, native: bool, extra: &[PathBuf], cpu32: Option<(PathBuf, Vec<String>, Vec<String>)>) -> Result<(PathBuf, Vec<String>), String> {
     let shim = out_dir.join("fascon2_plat_host.c");
     std::fs::write(&shim, assets::HOST_SHIM).map_err(|e| e.to_string())?;
     let exe = out_dir.join(if cfg!(windows) { format!("{}.exe", name) } else { name.to_string() });
-    let cc = find_tool(&["cc", "gcc", "clang"]).ok_or_else(|| {
-        lang.pick(
-            "PC 用の C コンパイラ（cc / gcc / clang）が見つかりません（Windows: MSYS2 の gcc か、LLVM + Visual Studio Build Tools）",
-            "no C compiler for the PC (cc / gcc / clang) found (Windows: gcc from MSYS2, or LLVM + Visual Studio Build Tools)",
-        )
-        .to_string()
-    })?;
+    let cross = cpu32.as_ref().map_or(false, |(_, f, _)| f.iter().any(|x| x.starts_with("--target=") || x.starts_with("-march=armv")));
+    let (cc32, flags32, runner) = match cpu32 {
+        Some((c, f, r)) => (Some(c), f, r),
+        None => (None, Vec::new(), Vec::new()),
+    };
+    let native = native && !cross;
+    let cc = match cc32 {
+        Some(c) => c,
+        None => find_tool(&["cc", "gcc", "clang"]).ok_or_else(|| {
+            lang.pick(
+                "PC 用の C コンパイラ（cc / gcc / clang）が見つかりません（Windows: MSYS2 の gcc か、LLVM + Visual Studio Build Tools）",
+                "no C compiler for the PC (cc / gcc / clang) found (Windows: gcc from MSYS2, or LLVM + Visual Studio Build Tools)",
+            )
+            .to_string()
+        })?,
+    };
     // 試す順のフラグの組（最後は何も足さない）。Windows の GCC（MinGW）は、AVX の 32 B の値をスタックへ退避するとき 16 B
     // にしか揃っていないスタックへ整列前提の命令を出すことがある（GCC PR 54412）ので、アセンブラに整列前提のベクトル移動を
     // 整列なしの命令へ置き換えさせる（binutils 2.38 以降。受け付けない clang などは次の組へ）
@@ -570,6 +643,12 @@ pub fn build_host(c_file: &Path, out_dir: &Path, name: &str, lang: Lang, native:
     tries.push(Vec::new());
     let smp = is_smp_c(c_file);
     let gpu = is_gpu_c(c_file);
+    let qpu = is_qpu_c(c_file);
+    // i686 の 64 ビットのアトミック: clang は 4 バイトに揃った uint64_t への不可分操作を libatomic の呼び出しにする（GCC は
+    // CMPXCHG8B で済ませる）ので、32 ビットの libatomic があれば最後にリンクする
+    // 64-bit atomics on i686: clang turns atomic operations on 4-byte-aligned uint64_t into libatomic calls (GCC inlines
+    // CMPXCHG8B), so the 32-bit libatomic is linked last when there is one
+    let libs32: Vec<&str> = if flags32.iter().any(|f| f == "-m32") && has_libatomic32(&cc) { vec!["-latomic"] } else { Vec::new() };
     let build = |flags: &[&str]| -> Result<(), String> {
         let mut c = Command::new(&cc);
         c.args(["-O2", "-std=c11", "-Wall", "-Wextra", "-DFASCON2_HOSTED_MMIO"]);
@@ -582,22 +661,34 @@ pub fn build_host(c_file: &Path, out_dir: &Path, name: &str, lang: Lang, native:
                 c.arg("-pthread");
             }
         }
-        // GPU の真似のワーカースレッド / the worker thread of the GPU emulation
-        if gpu && !smp && !cfg!(windows) {
+        // GPU の真似・QPU の回路のバッチ実行のワーカースレッド / the worker threads of the GPU emulation and of batch QPU
+        // circuit runs
+        if (gpu || qpu) && !smp && !cfg!(windows) {
             c.arg("-pthread");
         }
         c.args(profile_defs(c_file));
+        c.args(&flags32);
         c.args(flags);
         // FASCON_CFLAGS: 追加の C のフラグ（例: -DFASCON2_GC_TRACE） / extra C flags (e.g. -DFASCON2_GC_TRACE)
         if let Ok(x) = std::env::var("FASCON_CFLAGS") {
             c.args(x.split_whitespace());
         }
-        c.arg(format!("-I{}", out_dir.display())).arg(c_file).arg(&shim).args(extra).arg("-o").arg(&exe);
+        c.arg(format!("-I{}", out_dir.display())).arg(c_file).arg(&shim).args(extra).arg("-o").arg(&exe).args(&libs32);
         if cfg!(windows) {
             c.arg("-D_CRT_SECURE_NO_WARNINGS");
         }
         run_cmd(&mut c, "cc")
     };
+    // QPU の FASCON_QPU_LIB は dlopen を使う: glibc 2.34 より前の Linux では libdl が別なので、-ldl を付けた組も試す
+    // FASCON_QPU_LIB of the QPU emulation uses dlopen: on Linux with glibc older than 2.34 libdl is separate, so sets with
+    // -ldl are tried as well
+    if qpu && cfg!(target_os = "linux") {
+        tries = tries.into_iter().flat_map(|t| {
+            let mut with = t.clone();
+            with.push("-ldl");
+            vec![t, with]
+        }).collect();
+    }
     let mut last = Ok(());
     for t in &tries {
         last = build(t);
@@ -606,7 +697,24 @@ pub fn build_host(c_file: &Path, out_dir: &Path, name: &str, lang: Lang, native:
         }
     }
     last?;
-    Ok(exe)
+    Ok((exe, runner))
+}
+
+/// C コンパイラが 32 ビットの libatomic を見つけられるか（`-m32 -print-file-name`） / whether the C compiler finds a 32-bit
+/// libatomic (`-m32 -print-file-name`)
+fn has_libatomic32(cc: &Path) -> bool {
+    ["libatomic.so", "libatomic.a"].iter().any(|lib| {
+        Command::new(cc)
+            .args(["-m32", &format!("-print-file-name={}", lib)])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|out| {
+                let p = PathBuf::from(out.trim());
+                p.is_absolute() && p.exists()
+            })
+            .unwrap_or(false)
+    })
 }
 
 // ───────────── PNG（固定ハフマンの deflate） / PNG (deflate with fixed Huffman codes) ─────────────

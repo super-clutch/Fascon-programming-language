@@ -36,7 +36,7 @@ MTIME = time.mktime((2026, 11, 11, 0, 0, 0, 0, 0, -1))
 LEGACY_DOCS_SUPERSEDED = ("SPEC-1.1-SMP.ja.md",)
 PLATS = {"win32-x64": ".exe", "linux-x64": "", "linux-arm64": "", "darwin-universal": ""}
 # 配布する 1.0 の例 / the 1.0 examples shipped in the VSIX and the archives
-EXAMPLES = ("kernel_core.fsc", "gui_desktop.fsc", "gui_dual.fsc", "bios_dual.fsc", "rust_style.rs", "app_wordfreq.fsc", "vruntime_scan.fsc", "own_callbacks.fsc", "kernel_preempt.fsc", "kernel_storage.fsc", "kernel_net.fsc", "kernel_user.fsc", "user_init.fsc", "user_init.bin", "smp_kernel.fsc", "genos_smp.fsc", "genos_qemu.fsc", "gc_graph.fsc")
+EXAMPLES = ("kernel_core.fsc", "gui_desktop.fsc", "gui_dual.fsc", "bios_dual.fsc", "rust_style.rs", "app_wordfreq.fsc", "vruntime_scan.fsc", "own_callbacks.fsc", "kernel_preempt.fsc", "kernel_storage.fsc", "kernel_net.fsc", "kernel_user.fsc", "user_init.fsc", "user_init.bin", "smp_kernel.fsc", "genos_smp.fsc", "genos_qemu.fsc", "gc_graph.fsc", "crypto_pqc.fsc", "quantum_bell.fsc")
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--bin2", required=True)

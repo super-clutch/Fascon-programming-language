@@ -361,10 +361,18 @@ impl<'a> Parser<'a> {
         // アリーナの `#[numa_node(n)]`（--target hpc で使う。ほかのプロファイルでは C を変えない） / `#[numa_node(n)]` on
         // arenas (used by --target hpc; other profiles leave the C unchanged)
         let numa = attrs.iter().find(|a| a.name == "numa_node").map(|a| (a.int_arg.map_or(u128::MAX, |x| x.0), a.span));
+        // qpu_arena の `#[allow(qpu_stub)]`（--qpu=off のスタブは意図どおり: F2713 を出さない） / `#[allow(qpu_stub)]` on a
+        // qpu_arena (the --qpu=off stub is intended: no F2713)
+        let stub_ok = attrs.iter().any(|a| a.name == "allow" && a.ident_arg.as_deref() == Some("qpu_stub"));
         let it = self.parse_item_inner(attrs)?;
         Ok(match it {
-            Item::Arena(mut a) if numa.is_some() => {
-                a.numa_node = numa;
+            Item::Arena(mut a) if numa.is_some() || stub_ok => {
+                if numa.is_some() {
+                    a.numa_node = numa;
+                }
+                if stub_ok && a.qpu {
+                    a.allow_qpu_stub = true;
+                }
                 Item::Arena(a)
             }
             other => other,
@@ -424,6 +432,10 @@ impl<'a> Parser<'a> {
                 a.gpu = true;
             }
             return Ok(it);
+        }
+        // `qpu_arena qpu: Qubit[N];`: 量子ビットの表（文脈依存キーワード） / a table of qubits (a contextual keyword)
+        if self.ident_at(0, "qpu_arena") && matches!(self.peek_at(1), Tok::ArenaName(_) | Tok::Ident(_)) && self.peek_at(2) == &Tok::Colon {
+            return self.parse_qpu_arena();
         }
         // `gc_arena nodes: Node[N];`・`shared gc_arena g: T[N];`: fascon-gc が回収するアリーナ / arenas reclaimed by fascon-gc
         if self.ident_at(0, "gc_arena") || (self.ident_at(0, "shared") && self.ident_at(1, "gc_arena")) {
@@ -748,7 +760,36 @@ impl<'a> Parser<'a> {
             task_stack = Some(self.parse_expr()?);
         }
         let end = self.expect(Tok::Semi, "`;` が必要です", "`;` expected")?;
-        Ok(Item::Arena(ArenaDef { name, name_span, elem, cap, span: start.to(end), bump, task_stack, dma, gc: false, shared, gpu: false, numa_node: None }))
+        Ok(Item::Arena(ArenaDef { name, name_span, elem, cap, span: start.to(end), bump, task_stack, dma, gc: false, shared, gpu: false, qpu: false, allow_qpu_stub: false, numa_node: None }))
+    }
+
+    /// `qpu_arena q: Qubit[64];`（`qpu_arena q: [64];` も。容量を省いた `qpu_arena q:;` は上限の 4096 本）。要素は書かない:
+    /// スロットにはプラットフォーム層が割り当てた装置の量子ビット番号と本数（u64）が入る
+    /// `qpu_arena q: Qubit[64];` (also `qpu_arena q: [64];`; `qpu_arena q:;` without a capacity has the maximum, 4096
+    /// qubits). No element type is written: a slot holds the device qubit number and count the platform layer assigned (u64)
+    fn parse_qpu_arena(&mut self) -> PResult<Item> {
+        let start = self.bump().span;
+        let (name, name_span) = self.region_name("qpu_arena の名前が必要です（例: `qpu_arena qpu: Qubit[64];`）", "a qpu_arena name is expected (e.g. `qpu_arena qpu: Qubit[64];`)")?;
+        self.expect(Tok::Colon, "`:` が必要です（`qpu_arena 名前: Qubit[容量];`）", "`:` expected (`qpu_arena name: Qubit[capacity];`)")?;
+        let cap = if self.peek() == &Tok::Semi {
+            let sp = self.prev_span();
+            self.new_expr(ExprKind::Int(crate::sema::QPU_CAP_MAX as u128, None), sp)
+        } else {
+            if self.ident_at(0, "Qubit") {
+                self.bump();
+            }
+            self.expect(
+                Tok::LBracket,
+                "容量 `[N]` が必要です（`qpu_arena 名前: Qubit[容量];`。要素はいつも量子ビットです）",
+                "a capacity `[N]` is expected (`qpu_arena name: Qubit[capacity];`; the elements are always qubits)",
+            )?;
+            let cap = self.parse_expr()?;
+            self.expect(Tok::RBracket, "`]` が必要です", "`]` expected")?;
+            cap
+        };
+        let end = self.expect(Tok::Semi, "`;` が必要です", "`;` expected")?;
+        let elem = TypeExpr::Path { name: "u64".to_string(), args: Vec::new(), span: name_span };
+        Ok(Item::Arena(ArenaDef { name, name_span, elem, cap, span: start.to(end), bump: false, task_stack: None, dma: false, gc: false, shared: false, gpu: false, qpu: true, allow_qpu_stub: false, numa_node: None }))
     }
 
     /// `port_io com1 at_port 0x3f8;` / `port_io com1: [u8; 8] at_port 0x3f8;`
@@ -964,6 +1005,11 @@ impl<'a> Parser<'a> {
                             Tok::Ident(a) if self.arena_arg_name(&a) && matches!(after, Tok::Comma | Tok::Gt | Tok::Shr | Tok::Ge | Tok::ShrEq) => {
                                 let sp = self.bump().span;
                                 args.push(GenericArg::Arena(a, sp));
+                            }
+                            // 整数の引数（`QReg<@q, 8>`） / an integer argument (`QReg<@q, 8>`)
+                            Tok::Int(v, _) => {
+                                let sp = self.bump().span;
+                                args.push(GenericArg::Int(v, sp));
                             }
                             _ => args.push(GenericArg::Type(self.parse_type()?)),
                         }

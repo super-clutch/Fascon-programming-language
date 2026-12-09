@@ -1,0 +1,7 @@
+// expect: F2712
+// GC の表に量子ビットを置けない（回収のときに持ち主が分からなくなる） / qubits cannot be kept in a gc_arena (the owner would be
+// lost when it is collected)
+qpu_arena @qpu: Qubit[8];
+gc_arena @lost: Option<Qubit<@qpu>>[4];
+fn main() {
+}

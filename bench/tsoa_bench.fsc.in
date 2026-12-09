@@ -7,6 +7,9 @@
 // a task_struct-like Task (32 bytes). Reads: the sum of vruntime (the reduction of examples/vruntime_scan.fsc), the
 // vruntime sum, count and minimum over runnable tasks. Writes: vruntime += 1 for runnable tasks (a conditional
 // read-modify-write), vruntime += 1 for every task (a bulk update), vruntime = x for every task (a bulk overwrite)
+// 2026-12: 疎の条件付きの読み書き（prio == 7: 40 タスクに 1 つ = 64 スロットの語に 1〜2 ビット。密 / 疎のハイブリッドの疎の道）
+// 2026-12: a sparse conditional read-modify-write (prio == 7: one task in 40 = 1-2 bits per 64-slot word; the sparse path
+// of the dense / sparse hybrid)
 
 struct Task {
     pid: u32,
@@ -22,6 +25,7 @@ arena @task: Task[@CAP@];
 
 static N: u64 = @CAP@;
 static RUNNING: u32 = 1;
+static SEVEN: u32 = 7;
 
 fn build() -> u64 {
     let mut k: u64 = 0;
@@ -86,6 +90,14 @@ fn pick_next_pid() -> u64 {
 fn charge_running() {
     for id in @task {
         if @task[id].state == RUNNING {
+            @task[id].vruntime += 1;
+        }
+    }
+}
+
+fn charge_sparse() {
+    for id in @task {
+        if @task[id].prio == SEVEN {
             @task[id].vruntime += 1;
         }
     }

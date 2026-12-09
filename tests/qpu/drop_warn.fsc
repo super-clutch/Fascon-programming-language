@@ -1,0 +1,35 @@
+// drop_warn.fsc — 警告 F2714: measure も reset もされずに有効範囲を出る量子ビット・レジスタ（自動的に |0> へリセットされて
+// 返る）。tests/run_tests.py が警告の行を確かめる（エラーではないので tests/err には置かない）
+//   警告は宣言の行に出る: 16 行目 r（早い return）・24 行目 a（main の終わり）・25 行目 b（if let のアームの終わり）・
+//   30 行目（文の値として捨てる）。measure・reset_reg した量子ビットと、関数へ渡した量子ビット（c）には出ない
+// warning F2714: qubits and registers leaving their scope without measure or reset (reset to |0> and returned
+// automatically). tests/run_tests.py checks the warning lines (a warning, not an error, so this is not in tests/err):
+// line 16 r (early return), 24 a (end of main), 25 b (end of the if-let arm), 30 (thrown away as a statement value);
+// none for qubits that were measured or reset_reg-ed, or handed to a function (c)
+qpu_arena @qpu: Qubit[16];
+
+fn take(q: Qubit<@qpu>) -> u8 {
+    @qpu.measure(q)
+}
+
+fn early(flag: bool) -> u64 {
+    let r = @qpu.alloc_reg(2).unwrap();
+    if flag {
+        return 0u64;
+    }
+    @qpu.measure_reg(r)
+}
+
+fn main() {
+    let a = @qpu.alloc().unwrap();
+    if let Some(b) = @qpu.alloc() {
+        @qpu.h(&mut b);
+    }
+    let c = @qpu.alloc().unwrap();
+    print_int(take(c) as i64);
+    @qpu.alloc().unwrap();
+    let d = @qpu.alloc_reg(3).unwrap();
+    @qpu.reset_reg(d);
+    print_int(early(true) as i64);
+    @qpu.h(&mut a);
+}
