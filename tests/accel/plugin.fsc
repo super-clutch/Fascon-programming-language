@@ -1,0 +1,51 @@
+// plugin.fsc — 共通プラグイン ABI の雛形 examples/accel_plugin_stub.c（古典の小さな装置）を FASCON_QPU_LIB・
+// FASCON_PHOTONIC_LIB・FASCON_SPE_LIB で読み込んで走らせる。量子の X・CX・SWAP の結果は組み込みのエンジンと同じ、光は雛形が
+// 単一光子を足し算で数えるので組み込みと違う（2 と 1）。tests/run_tests.py が出力と読み込みの行を確かめる
+// plugin.fsc — runs the template of the common plugin ABI, examples/accel_plugin_stub.c (a small classical device), loaded
+// with FASCON_QPU_LIB, FASCON_PHOTONIC_LIB and FASCON_SPE_LIB. The quantum results of X, CX and SWAP equal the built-in
+// engine; the photonic ones differ (2 against 1) because the template adds single photons up. tests/run_tests.py checks the
+// output and the loading lines
+#[wire(le)]
+struct C {
+    v: [u32; 16],
+}
+#[local_store(262144)]
+spe_arena @spe: C[4];
+photonic_arena @opt: 8;
+quantum_arena @qpu: 8;
+
+#[spe_kernel]
+fn twice(c: &mut C, k: u32) {
+    for i in 0..16 {
+        c.v[i] = c.v[i] * 2u32 + k;
+    }
+}
+
+fn main() {
+    let a: Qubit<@qpu> = @qpu.alloc().unwrap();
+    let b: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.x(&mut a);
+    @qpu.cnot(&mut a, &mut b);
+    put(@qpu.measure(a) as i64);
+    put(" ");
+    print_int(@qpu.measure(b) as i64);
+    let mut r: QReg<@qpu, 3> = @qpu.alloc_reg(3).unwrap();
+    @qpu.x_at(&mut r, 0);
+    @qpu.x_at(&mut r, 2);
+    @qpu.swap_at(&mut r, 0, 1);
+    print_int(@qpu.measure_reg(r) as i64);
+    let mut bus: OptBus<@opt, 2> = @opt.alloc_bus(2).unwrap();
+    @opt.single_photon_at(&mut bus, 0);
+    @opt.single_photon_at(&mut bus, 0);
+    @opt.beam_splitter_at(&mut bus, 0, 1, 1.5707963267948966, 0.0);
+    print_int(@opt.detect_bus(bus) as i64);
+    let m: OptMode<@opt> = @opt.alloc().unwrap();
+    @opt.single_photon(&mut m);
+    @opt.single_photon(&mut m);
+    print_int(@opt.photon_detect(m) as i64);
+    let h: SpeBuf<@spe> = @spe.alloc(C { v: [3u32; 16] }).unwrap();
+    let f = @spe.dispatch(twice, 8u32, h);
+    let back = @spe.reclaim_wait(f).unwrap();
+    print_int(@spe[back].v[0] as i64);
+    @spe.free(back);
+}

@@ -83,6 +83,23 @@ bsp・lsp・doctor・stack・pkg）を読み分けるだけで、診断の文言
 6. `data/*.json` に番号を足し、`tools/sync_dictionary.py` と `tools/check_dictionary.py` を通す。
 7. `tests/ok`・`tests/err`・`tests/run_tests.py` にテストを足し、`tools/compare_c.py` で既存の C が変わらないことを確かめる。
 
+## 6. 加速器の道筋（spe_arena・photonic_arena・quantum_arena、2026-12）
+
+仕様は `docs/SPEC-1.0-ACCEL.ja.md`。1 つの機能がどのファイルを通るかの例として:
+
+| 段 | ファイル | していること |
+| --- | --- | --- |
+| 字句・構文 | `prescan.rs`・`parser.rs`・`ast.rs` | `spe_arena` / `photonic_arena` / `quantum_arena` を項目の先頭の `名前 @x:` の形でだけキーワードとして読む。`#[local_store(N)]`・`#[spe_kernel]`、トップレベルの文 `@x.bind_spe(@s);`。`ArenaDef` の印（spe・photonic・quantum・local_store） |
+| 型 | `types.rs` | 新しい型は足さず、`SpeBuf` / `SpeFence` は `Ty::GpuBuf` / `GpuFence`（spe の印）、`OptMode` / `OptBus` / `OptFence` と quantum_arena のハンドルは `Ty::Qubit` / `QReg` / `QpuFence`（photonic・quantum の印）を使い回す。`accel()` = 光か量子 |
+| 意味 | `sema.rs` | メソッドを `MethodKind`（`SpeDispatch`・`AccelElem`・`AccelBindSpe`・`OptHomodyne` など）へ。素子とゲートの表 `OPT_ELEMS`・`QUANTUM_GATE1_IDS` / `QUANTUM_GATE2_IDS`、F2710〜F2735 の検査、カーネルの純粋さ（F2712） |
+| 流れ | `flow.rs` | 移動専用のハンドル（F0382・F0499）、有効範囲の出口の後始末（quench / reset と F2724 / F2734。合流は「持っているかもしれない」の和） |
+| 文脈 | `universal.rs`・`context.rs`・`hpc.rs` | `reclaim_wait` の Sleep 効果（F2603）、`critical` / `irq` / `rcu_read` / `atomic` の中のフラッシュ（F3911）、計算コアから届く操作（F3910） |
+| C | `codegen_kernel.rs`・`codegen_ir.rs` | 表ごとの静的なコマンドの列・ビットマップ・ローカルストアのレーン・カーネルごとの DMA の踏み台。出口の自動の返却が関数の最後の文なら省く（厳格形の明示の文と同じ C にするため） |
+| 実行層 | `runtime/fascon2_rt.h`・`include/fascon_accel_abi.h` | `f20_spe_*`・`f20_accel_*` とスタブ。装置へは 9 つのフックだけ |
+| PC | `bsp/host/fascon2_plat_host.c` | 仮想 SPE の溜まり・動的なセル分割・Fock / コヒーレントのエンジン・タイリング・プラグインの読み込み。`qemu.rs` が `-pthread` / `-ldl` を足し、`main.rs` が `<名前>.accel.c` を一緒にビルドする |
+| 報告 | `driver.rs`・`strict.rs`・`pkg.rs` | `fascon regions` の節（`accel_summary`・`mvm_tile_plan`）、厳格形（`accel_desugar`・`accel_releases`）、安全性のラベル |
+| データ | `data/*.json`・`src/stdlib.rs`・`lib/quantum/`・`lib/photonic/` | 辞書・解説・修正と、組み込みのライブラリ |
+
 ---
 
 <a id="english"></a>
@@ -172,3 +189,20 @@ Add new methods to the file whose responsibility fits, as `pub(super) fn`; nothi
 6. Add the codes to `data/*.json` and pass `tools/sync_dictionary.py` and `tools/check_dictionary.py`.
 7. Add tests to `tests/ok`, `tests/err` and `tests/run_tests.py`, and confirm with `tools/compare_c.py` that existing C
    does not change.
+
+### 6. The accelerator path (spe_arena, photonic_arena, quantum_arena, December 2026)
+
+The specification is `docs/SPEC-1.0-ACCEL.md`. As an example of the files one feature goes through:
+
+| Stage | Files | What happens |
+| --- | --- | --- |
+| Tokens and syntax | `prescan.rs`, `parser.rs`, `ast.rs` | `spe_arena` / `photonic_arena` / `quantum_arena` are keywords only at the start of an item in the form `name @x:`; `#[local_store(N)]`, `#[spe_kernel]` and the top-level statement `@x.bind_spe(@s);`; flags on `ArenaDef` (spe, photonic, quantum, local_store) |
+| Types | `types.rs` | No new types: `SpeBuf` / `SpeFence` reuse `Ty::GpuBuf` / `GpuFence` (with the spe flag), `OptMode` / `OptBus` / `OptFence` and the quantum_arena handles reuse `Ty::Qubit` / `QReg` / `QpuFence` (with the photonic / quantum flags); `accel()` = photonic or quantum |
+| Semantics | `sema.rs` | Methods become `MethodKind` values (`SpeDispatch`, `AccelElem`, `AccelBindSpe`, `OptHomodyne`, ...); the element and gate tables `OPT_ELEMS`, `QUANTUM_GATE1_IDS` / `QUANTUM_GATE2_IDS`; the checks F2710–F2735 and kernel purity (F2712) |
+| Flow | `flow.rs` | Move-only handles (F0382, F0499) and the clean-up at scope exits (quench / reset with F2724 / F2734; a join takes the union of "may still hold") |
+| Contexts | `universal.rs`, `context.rs`, `hpc.rs` | The Sleep effect of `reclaim_wait` (F2603), flushes inside `critical` / `irq` / `rcu_read` / `atomic` (F3911), operations reached from compute cores (F3910) |
+| C | `codegen_kernel.rs`, `codegen_ir.rs` | Static command queues, bitmaps and local-store lanes per table, one DMA trampoline per kernel; an automatic give-back that is the last statement of a function is skipped (so the explicit statement of the strict form gives the same C) |
+| Runtime | `runtime/fascon2_rt.h`, `include/fascon_accel_abi.h` | `f20_spe_*`, `f20_accel_*` and the stubs; devices only through the nine hooks |
+| PC | `bsp/host/fascon2_plat_host.c` | The virtual-SPE pool, dynamic cell partitioning, the Fock / coherent engine, tiling and plugin loading; `qemu.rs` adds `-pthread` / `-ldl` and `main.rs` builds `<name>.accel.c` along |
+| Reports | `driver.rs`, `strict.rs`, `pkg.rs` | The regions section (`accel_summary`, `mvm_tile_plan`), the strict form (`accel_desugar`, `accel_releases`), the safety label |
+| Data | `data/*.json`, `src/stdlib.rs`, `lib/quantum/`, `lib/photonic/` | Dictionary, explanations and fixes, and the built-in libraries |

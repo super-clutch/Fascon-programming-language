@@ -4,6 +4,9 @@
   python3 tests/run_tests.py [path/to/fascon] [--qemu] [--fuzz N]
 
 - tests/err/*.fsc : 1 行目の `// expect: F....` のエラーコードが出ること / the error code on line 1 must be reported
+                    3 行目までに `// fascon-test: warning` があれば、その番号だけが警告で出てエラーがないこと（設計上の警告）
+                    with `// fascon-test: warning` in the first three lines, exactly that code is reported as a warning and
+                    no error (warnings by design)
 - tests/ok/*.fsc  : PC 上で実行し、出力が *.expected と一致すること（C コンパイラが要る）
                     run on the PC; the output must match *.expected (needs a C compiler)
 - tests/ok/tsoa_*: 完全列化（True SoA）・非時間的ストア・浮動小数点の列（#[fast_math]）・条件付き一括更新（Masked Column RMW）。
@@ -29,6 +32,22 @@
                     armv7); warning F2734 of tests/qpu/drop_warn.fsc; panic 0x0014 of tests/qpu/self_index.fsc; FASCON_QPU_LIB
                     (tests/qpu/plugin_backend.c built as a shared library and loaded: a 40-qubit register and the number of
                     batches); regions and the package label
+- spe_arena / photonic_arena / quantum_arena（Cell 理論・光・量子、2026-12）:
+                    生成 C と実行層が fascon_plat_spe_* の 3 つと fascon_plat_accel_* の 6 つだけを使う（malloc・スレッド・SDK・
+                    アセンブリを書かない、ローカルストアは静的な配列）。公開ヘッダ include/fascon_accel_abi.h と実行層の一致、
+                    PC の実装（仮想 SPE・セル分割・Fock / コヒーレント・タイリング）を ASan + UBSan と TSan で、-Werror（gcc / clang、
+                    本物とスタブ）、--spe=off / --photonic=off / --quantum=off のスタブ（F2713 / F2723 / F2733、#[allow(..._stub)]）、
+                    乱数の種（i686・armv7 でも同じビット）、F2724 / F2734 / F3910 の場所、パニック 0x0015 / 0x0016、プラグインの雛形
+                    （examples/accel_plugin_stub.c、版違い・無いライブラリ）、regions、パッケージのラベル、厳格形、C ライブラリなしの
+                    Cortex-M0 / M3・RV32 のスタブ
+                    the generated C and runtime use only the three fascon_plat_spe_* and six fascon_plat_accel_* hooks (no malloc,
+                    threads, SDK or assembly; local stores are static arrays); the public header include/fascon_accel_abi.h agrees
+                    with the runtime; the PC implementation (virtual SPEs, cell partitioning, Fock / coherent, tiling) under
+                    ASan + UBSan and TSan; -Werror (gcc / clang, real and stub); the --spe=off / --photonic=off / --quantum=off
+                    stubs (F2713 / F2723 / F2733, #[allow(..._stub)]); seeds (the same bits on i686 and armv7); where F2724 / F2734 /
+                    F3910 land; panics 0x0015 / 0x0016; the plugin template (examples/accel_plugin_stub.c, a version mismatch, a
+                    missing library); regions; the package label; the strict form; the stubs on Cortex-M0 / M3 and RV32 without a
+                    C library
 - --target hpc    : tests/ok/hpc_compute.fsc の生成 C（64 ビット Id・コアの入口のピン留めと NUMA の固定）と regions の HPC の節、
                     tests/hpc/io_noise.fsc の警告 F3901 / the C of tests/ok/hpc_compute.fsc (64-bit Ids, pinning and NUMA binding
                     at core entries), the HPC section of regions, and the F3901 warning of tests/hpc/io_noise.fsc
@@ -139,12 +158,19 @@ for f in sorted(os.listdir(os.path.join(ROOT, "tests", "err"))):
         k, v = head[1].split("env:")[1].strip().split("=", 1)
         extra_env = dict(os.environ)
         extra_env[k.strip()] = v.strip()
+    # 3 行目までの `// fascon-test: warning` は警告の番号のテスト（F2713 などの設計上の警告）: その番号だけが警告で出て、
+    # エラーは出ないこと / `// fascon-test: warning` within the first three lines marks a test of a warning code (warnings by
+    # design such as F2713): exactly that code is reported as a warning and no error is reported
+    want_warn = any("fascon-test: warning" in h for h in head)
     r = run([FASCON, "check", path, "--json", "--lang", "en", "--engine", "1"], env=extra_env) if extra_env else run([FASCON, "check", path, "--json", "--lang", "en", "--engine", "1"])
     try:
-        got = sorted({d["code"] for d in json.loads(r.stdout) if d.get("severity") == "error"})
+        ds = json.loads(r.stdout)
+        got = sorted({d["code"] for d in ds if d.get("severity") == "error"})
+        if want_warn:
+            got = got + ["<error>"] if got else sorted({d["code"] for d in ds if d.get("severity") == "warning"})
     except Exception as e:  # noqa: BLE001
         got = ["<%s>" % e]
-    report(got == [expect], "err/" + f, "expected %s, got %s" % (expect, got))
+    report(got == [expect], "err/" + f + (" (warning)" if want_warn else ""), "expected %s, got %s" % (expect, got))
 
 have_cc = any(shutil.which(c) for c in ("cc", "gcc", "clang"))
 # 1 行目の印: `// fascon-test: qemu-only` は QEMU でだけ動かす（EL0 のタスクなど。下の --qemu の節）、`// fascon-abi:` は
@@ -1279,6 +1305,303 @@ if CC64:
         if rr.returncode == 0:
             rr = run([exe], timeout=300)
         report(rr.returncode == 0 and rr.stdout == open(os.path.join(ROOT, "tests", "crypto", "ffi.expected"), encoding="utf-8").read(), "crypto::ffi_bridge with %s (SHA-256, AES-256-GCM, ChaCha20-Poly1305, X25519 through #[stable_abi] tables; the same results as crypto::aead / crypto::x25519)" % lib, (rr.stdout + rr.stderr)[-400:])
+
+
+# ───── Cell 理論・光・量子（spe_arena / photonic_arena / quantum_arena） / Cell theory, photonic and quantum ─────
+# Cell 理論（spe_arena）・光（photonic_arena）・量子（quantum_arena）の拡張（2026-12）:
+# - 生成 C は実行層の f20_spe_* / f20_accel_* を通して fascon_plat_spe_* の 3 つと fascon_plat_accel_* の 6 つだけを呼び、
+#   malloc もスレッドの生成も、量子・光の SDK もアセンブリも書かない。ローカルストアは静的な配列（.bss・128 バイト境界）
+# - PC の実装（仮想 SPE の溜まり・動的なセル分割・Fock / コヒーレントのエンジン・自動タイリング）を ASan + UBSan と TSan で、
+#   生成 C と PC の実装と <名前>.accel.c を -Wall -Wextra -Werror（gcc / clang、本物とスタブ）で
+# - --spe=off / --photonic=off / --quantum=off のスタブ（F2713 / F2723 / F2733、PC のエンジンをリンクしない、
+#   #[allow(..._stub)]）、乱数の種（i686・armv7 でも同じビット）、警告 F2724 / F2734 の場所（流れの解析）、F3910、パニック
+#   0x0015 / 0x0016、プラグイン（examples/accel_plugin_stub.c を FASCON_*_LIB で読み込む・版違い・無いライブラリ）、
+#   regions の節、パッケージのラベル、厳格形（糖衣の展開・明示の返却・bind_spe）、C ライブラリなしの Cortex-M / RV32 のスタブ、
+#   公開ヘッダ include/fascon_accel_abi.h と実行層の ABI の一致
+# the Cell-theory (spe_arena), photonic (photonic_arena) and quantum (quantum_arena) extensions (December 2026):
+# - the generated C calls only the three fascon_plat_spe_* and six fascon_plat_accel_* hooks (through f20_spe_* / f20_accel_*
+#   of the runtime) and writes no malloc, no thread creation, no quantum / photonic SDK and no assembly; local stores are
+#   static arrays (.bss, 128-byte boundary)
+# - the PC implementation (virtual-SPE pool, dynamic cell partitioning, Fock / coherent engine, automatic tiling) under
+#   ASan + UBSan and TSan; the generated C, the PC implementation and <name>.accel.c under -Wall -Wextra -Werror (gcc / clang,
+#   real and stub)
+# - the --spe=off / --photonic=off / --quantum=off stubs (F2713 / F2723 / F2733, the PC engines not linked,
+#   #[allow(..._stub)]), the seeds (the same bits on i686 and armv7), where warnings F2724 / F2734 land (flow analysis),
+#   F3910, panics 0x0015 / 0x0016, plugins (examples/accel_plugin_stub.c loaded through FASCON_*_LIB, a version mismatch, a
+#   missing library), the regions section, the package label, the strict form (sugar expanded, explicit give-backs,
+#   bind_spe), the stubs on Cortex-M / RV32 without a C library, and the public header include/fascon_accel_abi.h agreeing
+#   with the runtime ABI
+ACC_OK = ["spe_cell_quantum", "photonic_cell_mesh", "quantum_cell_tiled", "photonic_hom", "quantum_bell", "quantum_cell_64q"]
+ACC_SDK = (r"\bqiskit", r"\bcirq\b", r"\bbraket", r"\bstrawberryfields", r"\bperceval", r"\bpennylane", r"\bcuQuantum", r"\bhost_acc_", r"\bhost_q_", r"\bhost_o_", r"\bmalloc\s*\(", r"\bcalloc\s*\(", r"\brealloc\s*\(", r"\bthrd_create\b", r"\bCreateThread\b")
+acc_gen = {}
+for stem in ACC_OK:
+    o = os.path.join(tmp, "acc-gen-" + stem)
+    r = run([FASCON, "build", os.path.join(ROOT, "tests", "ok", stem + ".fsc"), "--out-dir", o, "--lang", "en", "--engine", "1"])
+    acc_gen[stem] = (o, open(os.path.join(o, stem + ".fascon.c"), encoding="utf-8").read() if r.returncode == 0 else "")
+rt = open(os.path.join(ROOT, "runtime", "fascon2_rt.h"), encoding="utf-8").read()
+asec = rt.split("#if defined(FASCON2_SPE) || defined(FASCON2_ACCEL)\n", 1)[1].split("#endif /* FASCON2_SPE || FASCON2_ACCEL */", 1)[0] if "#if defined(FASCON2_SPE) || defined(FASCON2_ACCEL)\n" in rt else ""
+ahooks = sorted(set(re.findall(r"\bfascon_plat_(?:accel|spe)_[a-z0-9_]+", c_code_only(asec))))
+abanned = [w for w in BANNED_C + ACC_SDK if re.search(w, c_code_only(asec))]
+bad = []
+for stem, (o, gen) in acc_gen.items():
+    if not gen:
+        bad.append(stem + ": no C")
+        continue
+    hit = [w for w in BANNED_C + ACC_SDK if re.search(w, c_code_only(gen))]
+    if hit:
+        bad.append("%s: %s" % (stem, hit))
+    direct = sorted(set(re.findall(r"\bfascon_plat_(?:accel|spe)_[a-z0-9_]+", c_code_only(gen))))
+    if direct:
+        bad.append("%s calls hooks directly: %s" % (stem, direct))
+need = {
+    "spe_cell_quantum": ["#define FASCON2_SPE 1", "#define ARENA_spe_LS 262144u", "static FASCON_MAYBE_UNUSED F20_ALIGN128 uint8_t arena_spe_ls[ARENA_spe_SPE_LANES][ARENA_spe_LS];", "_Static_assert(sizeof(fsc_QChunk) <= ARENA_spe_LS", "static F20_SPE_KERNEL void fsc_hadamard_low(fsc_QChunk *F20_RESTRICT c, uint64_t q) {", "F20_SPE_SIMD"],
+    "photonic_cell_mesh": ["#define FASCON2_PHOTONIC 1", "static F20AccelArena arena_opt_acc = { F20_OPT_HOOKS, &arena_opt_acc_q, ", "static F20AccelQueue arena_opt_acc_q;", "(uint16_t)FASCON_ACCEL_DOMAIN_PHOTONIC"],
+    "quantum_cell_tiled": ["#define FASCON2_QUANTUM 1", "static F20AccelArena arena_qpu_acc = { F20_QTM_HOOKS, &arena_qpu_acc_q, ", "(uint16_t)FASCON_ACCEL_DOMAIN_QUANTUM"],
+}
+for stem, items in need.items():
+    gen = acc_gen[stem][1]
+    miss = [x for x in items if x not in gen]
+    if miss:
+        bad.append("%s missing %s" % (stem, miss))
+ok = not bad and not abanned and ahooks == ["fascon_plat_accel_dispatch", "fascon_plat_accel_flush_batch", "fascon_plat_accel_init", "fascon_plat_accel_poll", "fascon_plat_accel_release_range", "fascon_plat_accel_wait", "fascon_plat_spe_dispatch", "fascon_plat_spe_poll", "fascon_plat_spe_wait"]
+report(ok, "accel: generated C and runtime use only fascon_plat_spe_* (3) and fascon_plat_accel_* (6), static local stores, no malloc / threads / SDK / asm", "bad: %s, runtime banned: %s, hooks: %s" % (bad, abanned, ahooks))
+# 公開ヘッダと実行層の ABI の区画は同じ: どちらを先に取り込んでも -Werror で通る（C と C++） / the public header and the ABI
+# block of the runtime agree: either include order passes -Werror (C and C++)
+if have_cc:
+    bad = []
+    for order in (("abi", "rt"), ("rt", "abi")):
+        src = "".join('#include "fascon_accel_abi.h"\n' if x == "abi" else "#define FASCON2_ACCEL 1\n#define FASCON2_SPE 1\n#define FASCON2_QUANTUM 1\n#include \"fascon2_rt.h\"\n" for x in order)
+        src += "int main(void) { f20_accel_cmd_t c; c.domain = (uint16_t)FASCON_ACCEL_DOMAIN_QUANTUM; return (int)(sizeof c) - 32 + (int)FASCON_ACCEL_OP_ID(FASCON_ACCEL_OP_TILE | FASCON_QUANTUM_U3) - 13 + (int)c.domain - 2; }\n"
+        d_ = tempfile.mkdtemp(prefix="abi-", dir=tmp)
+        with open(os.path.join(d_, "a.c"), "w") as fh:
+            fh.write(src)
+        cc_ = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        r = run([cc_, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", os.path.join(ROOT, "include"), "-I", os.path.join(ROOT, "runtime"), os.path.join(d_, "a.c"), "-o", os.path.join(d_, "a")])
+        if r.returncode != 0 or run([os.path.join(d_, "a")]).returncode != 0:
+            bad.append("%s: %s" % ("/".join(order), r.stderr[-300:]))
+    if shutil.which("g++"):
+        d_ = tempfile.mkdtemp(prefix="abi-cxx-", dir=tmp)
+        with open(os.path.join(d_, "a.cc"), "w") as fh:
+            fh.write('#include "fascon_accel_abi.h"\nint main() { return (int)sizeof(f20_accel_cmd_t) - 32; }\n')
+        r = run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", os.path.join(ROOT, "include"), os.path.join(d_, "a.cc"), "-o", os.path.join(d_, "a")])
+        if r.returncode != 0:
+            bad.append("c++: " + r.stderr[-300:])
+    report(not bad, "include/fascon_accel_abi.h (the public plugin ABI agrees with the runtime: both include orders, C11 and C++17, 32-byte commands)", "; ".join(bad))
+# PC の実装を ASan + UBSan と TSan で（tests/ok の 6 つ + ライブラリ） / the PC implementation under ASan + UBSan and TSan
+if have_cc and shutil.which("gcc"):
+    bad = []
+    progs = ACC_OK + ["lib_accel"]
+    for tag, flags in (("asan", ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]), ("tsan", ["-fsanitize=thread"])):
+        for stem in progs:
+            o = os.path.join(tmp, "acc-%s-%s" % (tag, stem))
+            r = run([FASCON, "build", os.path.join(ROOT, "tests", "ok", stem + ".fsc"), "--out-dir", o, "--lang", "en", "--engine", "1"])
+            cfile = os.path.join(o, stem + ".fascon.c")
+            if r.returncode != 0:
+                bad.append("%s build: %s" % (stem, r.stderr[-200:]))
+                continue
+            defs = [l.split()[1] for l in open(cfile, encoding="utf-8").read().split("\n")[:80] if l.startswith("#define FASCON2_") and l.split()[1] != "FASCON2_RT_IMPLEMENTATION"]
+            extra = [os.path.join(ROOT, "tests", "ok", stem + ".accel.c")] if os.path.isfile(os.path.join(ROOT, "tests", "ok", stem + ".accel.c")) else []
+            exe = os.path.join(o, "a-" + tag)
+            r = run(["gcc", "-std=c11", "-O1", "-g", "-pthread", "-DFASCON2_HOSTED_MMIO"] + ["-D%s=1" % d for d in defs] + ["-I" + o, cfile, os.path.join(ROOT, "bsp", "host", "fascon2_plat_host.c")] + extra + ["-o", exe, "-ldl"] + flags)
+            if r.returncode != 0:
+                if any(x in r.stderr for x in ("sanitize", "asan", "tsan", "libclang_rt")):
+                    continue
+                bad.append("%s %s cc: %s" % (tag, stem, r.stderr[-300:]))
+                continue
+            r = run([exe], timeout=900)
+            want = open(os.path.join(ROOT, "tests", "ok", stem + ".expected"), encoding="utf-8").read()
+            if r.returncode != 0 or r.stdout != want or "WARNING: ThreadSanitizer" in r.stderr or "ERROR: AddressSanitizer" in r.stderr or "runtime error" in r.stderr:
+                bad.append("%s %s: rc=%d %s" % (tag, stem, r.returncode, r.stderr[-400:]))
+    report(not bad, "accel PC implementation under ASan + UBSan and TSan (virtual SPEs, cell partitioning, Fock / coherent engine, tiling, batch jobs: no races, no memory errors, same output)", "; ".join(bad))
+    # -Wall -Wextra -Werror: 生成 C・PC の実装・<名前>.accel.c（gcc / clang、本物とスタブ） / the generated C, the PC
+    # implementation and <name>.accel.c (gcc / clang, real and stub)
+    bad = []
+    for cc_ in [c for c in ("gcc", "clang") if shutil.which(c)]:
+        for stem in ACC_OK:
+            for off in ([], ["--spe=off", "--photonic=off", "--quantum=off"]):
+                o = os.path.join(tmp, "acc-werror-%s-%s-%d" % (cc_, stem, len(off)))
+                r = run([FASCON, "build", os.path.join(ROOT, "tests", "ok", stem + ".fsc"), "--out-dir", o, "--lang", "en", "--engine", "1"] + off)
+                cfile = os.path.join(o, stem + ".fascon.c")
+                if r.returncode != 0:
+                    bad.append("%s build" % stem)
+                    continue
+                defs = [l.split()[1] for l in open(cfile, encoding="utf-8").read().split("\n")[:80] if l.startswith("#define FASCON2_") and l.split()[1] != "FASCON2_RT_IMPLEMENTATION"]
+                extra = [os.path.join(ROOT, "tests", "ok", stem + ".accel.c")] if os.path.isfile(os.path.join(ROOT, "tests", "ok", stem + ".accel.c")) else []
+                # -Wno-missing-braces: [None; N] の Option の配列を { 0 } で埋めるのは前からの生成 C（既存の C は 1 文字も変えない）
+                # -Wno-missing-braces: filling an array of Option with { 0 } for [None; N] is older generated C (existing C stays
+                # byte-identical)
+                r = run([cc_, "-std=c11", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", "-Werror=int-conversion", "-Werror=incompatible-pointer-types", "-Wno-missing-braces", "-DFASCON2_HOSTED_MMIO"] + ["-D%s=1" % d for d in defs] + ["-I" + o, cfile, os.path.join(ROOT, "bsp", "host", "fascon2_plat_host.c")] + extra + ["-o", os.path.join(o, "a.out"), "-ldl"])
+                if r.returncode != 0:
+                    bad.append("%s %s%s: %s" % (cc_, stem, " (stubs)" if off else "", r.stderr[-300:]))
+        rr = run([cc_, "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-I", os.path.join(ROOT, "include"), os.path.join(ROOT, "examples", "accel_plugin_stub.c"), "-o", os.path.join(tmp, "acc-stub-%s.so" % cc_)])
+        if rr.returncode != 0:
+            bad.append("%s plugin template: %s" % (cc_, rr.stderr[-300:]))
+    report(not bad, "accel: generated C, PC implementation, <name>.accel.c and the plugin template under -Wall -Wextra -Werror (gcc / clang, real and stub)", "; ".join(bad))
+# スタブ: --spe=off は同じ出力（その場で順に）、--photonic=off / --quantum=off は素子・ゲートが何もしない。警告、PC のエンジンを
+# リンクしない、#[allow(..._stub)] で黙り、厳格形に残る / the stubs: --spe=off prints the same (in place, in order),
+# --photonic=off / --quantum=off do nothing in elements and gates; warnings, the PC engines not linked, #[allow(..._stub)]
+# silences them and survives the strict form
+if have_cc:
+    bad = []
+    for stem, flag, code, want in (("spe_cell_quantum", "--spe=off", "F2713", None), ("photonic_hom", "--photonic=off", "F2723", "hom 0 0\n0\n0\n0\n"), ("quantum_cell_64q", "--quantum=off", "F2733", "20\n10\n0\n0\n")):
+        o = os.path.join(tmp, "acc-off-" + stem)
+        r = run([FASCON, "run", os.path.join(ROOT, "tests", "ok", stem + ".fsc"), "--out-dir", o, "--lang", "en", flag])
+        if want is None:
+            want = open(os.path.join(ROOT, "tests", "ok", stem + ".expected"), encoding="utf-8").read()
+        exe = os.path.join(o, stem + (".exe" if sys.platform.startswith("win") else ""))
+        linked = False
+        if shutil.which("nm") and os.path.isfile(exe):
+            nm = run(["nm", exe])
+            linked = nm.returncode != 0 or re.search(r"\b(host_acc_|host_q_|host_o_|host_spe_)", nm.stdout) is not None
+        if r.returncode != 0 or r.stdout != want or ("warning[%s]" % code) not in r.stderr or linked:
+            bad.append("%s %s: rc=%d linked=%s %s %s" % (stem, flag, r.returncode, linked, r.stdout[-200:], r.stderr[-300:]))
+    report(not bad, "accel stubs (--spe=off same output in place, --photonic=off / --quantum=off do nothing; F2713 / F2723 / F2733; no PC engine linked)", "; ".join(bad))
+qs = os.path.join(tmp, "acc-allow")
+os.makedirs(qs, exist_ok=True)
+with open(os.path.join(qs, "allowed.fsc"), "w", encoding="utf-8") as fh:
+    fh.write(open(os.path.join(ROOT, "tests", "accel", "bare_stub.fsc"), encoding="utf-8").read().replace("#[local_store(4096)]\nspe_arena", "#[allow(spe_stub)]\n#[local_store(4096)]\nspe_arena").replace("photonic_arena @opt", "#[allow(photonic_stub)]\nphotonic_arena @opt").replace("quantum_arena @qpu", "#[allow(quantum_stub)]\nquantum_arena @qpu"))
+r = run([FASCON, "check", os.path.join(qs, "allowed.fsc"), "--spe=off", "--photonic=off", "--quantum=off", "--lang", "en", "--engine", "1"])
+r2 = run([FASCON, "build", os.path.join(qs, "allowed.fsc"), "--spe=off", "--photonic=off", "--quantum=off", "--emit-strict-fascon", "--out-dir", os.path.join(qs, "out"), "--lang", "en", "--engine", "1"])
+strict_text = open(os.path.join(qs, "out", "allowed.strict.fsc"), encoding="utf-8").read() if os.path.isfile(os.path.join(qs, "out", "allowed.strict.fsc")) else ""
+ok = r.returncode == 0 and not any(c in r.stderr for c in ("F2713", "F2723", "F2733")) and "#[allow(spe_stub)]\n#[local_store(4096)]\nspe_arena spe: C[4];" in strict_text and "#[allow(photonic_stub)]\nphotonic_arena opt: 8;" in strict_text and "#[allow(quantum_stub)]\nquantum_arena qpu: 8;" in strict_text
+report(ok, "accel: #[allow(spe_stub)] / #[allow(photonic_stub)] / #[allow(quantum_stub)] lift F2713 / F2723 / F2733 and survive the strict form", r.stderr[-300:] + r2.stderr[-300:])
+# 乱数の種 / the seeds
+if have_cc:
+    seed_src = os.path.join(ROOT, "tests", "accel", "seed.fsc")
+    def aseeded(seed, tag, extra=()):
+        env = dict(os.environ)
+        env["FASCON_QPU_SEED"] = seed
+        env["FASCON_PHOTONIC_SEED"] = seed
+        return run([FASCON, "run", seed_src, "--out-dir", os.path.join(tmp, "acc-seed-" + tag), "--lang", "en"] + list(extra), env=env)
+    a1, a2, b1 = aseeded("0x5eed", "a1"), aseeded("0x5eed", "a2"), aseeded("42", "b1")
+    ok = a1.returncode == 0 and a1.stdout == a2.stdout and a1.stdout != b1.stdout and len(a1.stdout.split("\n")) == 8
+    detail = a1.stderr[-300:] + a1.stdout[-300:]
+    cpus = []
+    for cpu, tool in (("i686", GCC32), ("armv7", ARM_LINUX)):
+        if ok and tool:
+            rr = aseeded("0x5eed", cpu, ["--target", cpu, "--engine", "1"])
+            cpus.append(cpu)
+            if rr.returncode != 0 or rr.stdout != a1.stdout:
+                ok = False
+                detail = cpu + ": " + rr.stderr[-300:] + rr.stdout[-300:]
+    report(ok, "accel/seed.fsc (FASCON_QPU_SEED / FASCON_PHOTONIC_SEED fix measurements and detections%s; other seeds change them)" % ((", the same bits on " + " and ".join(cpus)) if cpus else ""), detail)
+# 警告の場所: F2724 / F2734（流れの解析で合流を和に）と F3910（--target hpc） / where warnings land: F2724 / F2734 (flow
+# analysis, the union at joins) and F3910 (--target hpc)
+r = run([FASCON, "check", os.path.join(ROOT, "tests", "accel", "drop_warn.fsc"), "--json", "--lang", "en", "--engine", "1"])
+try:
+    ds = [(d["code"], d["severity"], d["line"]) for d in json.loads(r.stdout)]
+except Exception:
+    ds = []
+r2 = run([FASCON, "check", os.path.join(ROOT, "tests", "accel", "hpc_accel.fsc"), "--json", "--lang", "en"])
+try:
+    ds2 = [(d["code"], d["severity"], d["line"]) for d in json.loads(r2.stdout)]
+except Exception:
+    ds2 = []
+ok = ds == [("F2724", "warning", 14), ("F2724", "warning", 23), ("F2724", "warning", 32), ("F2734", "warning", 36), ("F2734", "warning", 45)]
+ok = ok and ds2 == [("F3910", "warning", 12), ("F3910", "warning", 13), ("F3910", "warning", 14)]
+report(ok, "accel/drop_warn.fsc, hpc_accel.fsc (F2724 / F2734 on early returns, one-branch reads and discarded values, none for teleportation; F3910 for a compute-core root, none under #[allow(hpc_io)] or on the management core)", "%s / %s" % (ds, ds2))
+# 実行時に同じ添字: 光は 0x0015、量子は 0x0016 / equal indices at run time: 0x0015 for photonic, 0x0016 for quantum
+if have_cc:
+    bad = []
+    for stem, code in (("self_index_photonic", "0x0015"), ("self_index_quantum", "0x0016")):
+        r = run([FASCON, "run", os.path.join(ROOT, "tests", "accel", stem + ".fsc"), "--out-dir", os.path.join(tmp, "acc-" + stem), "--lang", "en"])
+        if not (r.returncode == 70 and r.stdout == "before\n" and ("FASCON PANIC " + code) in r.stderr):
+            bad.append("%s rc=%d %s %s" % (stem, r.returncode, r.stdout[-100:], r.stderr[-200:]))
+    report(not bad, "accel/self_index_*.fsc (equal bus / register indices at run time: panic 0x0015 photonic, 0x0016 quantum)", "; ".join(bad))
+# プラグイン: 雛形 examples/accel_plugin_stub.c を FASCON_QPU_LIB / FASCON_PHOTONIC_LIB / FASCON_SPE_LIB で。版違いと無い
+# ライブラリは理由を出してパニック / plugins: the template examples/accel_plugin_stub.c through FASCON_QPU_LIB /
+# FASCON_PHOTONIC_LIB / FASCON_SPE_LIB; a version mismatch and a missing library stop with the reason
+if have_cc and sys.platform.startswith("linux") and shutil.which("cc"):
+    pd = os.path.join(tmp, "acc-plugin")
+    os.makedirs(pd, exist_ok=True)
+    lib = os.path.join(pd, "libaccstub.so")
+    lib2 = os.path.join(pd, "libaccstub2.so")
+    rb = run(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-I", os.path.join(ROOT, "include"), "-o", lib, os.path.join(ROOT, "examples", "accel_plugin_stub.c")])
+    rb2 = run(["cc", "-shared", "-fPIC", "-O2", "-DSTUB_ABI_VERSION=2", "-I", os.path.join(ROOT, "include"), "-o", lib2, os.path.join(ROOT, "examples", "accel_plugin_stub.c")])
+    psrc = os.path.join(ROOT, "tests", "accel", "plugin.fsc")
+    r0 = run([FASCON, "run", psrc, "--out-dir", os.path.join(pd, "builtin"), "--lang", "en"])
+    env = dict(os.environ)
+    env.update({"FASCON_QPU_LIB": lib, "FASCON_PHOTONIC_LIB": lib, "FASCON_SPE_LIB": lib})
+    r1 = run([FASCON, "run", psrc, "--out-dir", os.path.join(pd, "plug"), "--lang", "en"], env=env)
+    env2 = dict(os.environ)
+    env2["FASCON_QPU_LIB"] = lib2
+    r2 = run([FASCON, "run", psrc, "--out-dir", os.path.join(pd, "v2"), "--lang", "en"], env=env2)
+    env3 = dict(os.environ)
+    env3["FASCON_PHOTONIC_LIB"] = os.path.join(pd, "missing.so")
+    r3 = run([FASCON, "run", psrc, "--out-dir", os.path.join(pd, "missing"), "--lang", "en"], env=env3)
+    ok = rb.returncode == 0 and rb2.returncode == 0 and r0.returncode == 0 and r0.stdout == "1 1\n6\n2\n1\n14\n"
+    ok = ok and r1.returncode == 0 and r1.stdout == "1 1\n6\n2\n2\n14\n" and all(("%s=%s" % (v, lib)) in r1.stderr for v in ("FASCON_QPU_LIB", "FASCON_PHOTONIC_LIB", "FASCON_SPE_LIB"))
+    ok = ok and r2.returncode == 70 and "speaks plugin ABI version 2; this host speaks version 1" in r2.stderr and "FASCON PANIC 0x0015" in r2.stderr
+    ok = ok and r3.returncode == 70 and "cannot load FASCON_PHOTONIC_LIB=" in r3.stderr and "FASCON PANIC 0x0015" in r3.stderr
+    report(ok, "accel/plugin.fsc (examples/accel_plugin_stub.c loaded through FASCON_QPU_LIB / FASCON_PHOTONIC_LIB / FASCON_SPE_LIB; ABI version 2 and a missing library stop with panic 0x0015)", "%s | %s %s | %s %s | %s | %s" % (rb.stderr[-200:], r0.stdout, r0.stderr[-200:], r1.stdout, r1.stderr[-300:], r2.stderr[-300:], r3.stderr[-300:]))
+# fascon regions の節: 塊とローカルストアの比・カーネルの検査・静的なメモリ・タイリングの分け方・フラッシュの行・ハンドルの消え方
+# the regions section: chunk / local store, kernel checks, static memory, tiling splits, flush lines, how handles are consumed
+r1 = run([FASCON, "regions", os.path.join(ROOT, "tests", "ok", "spe_cell_quantum.fsc"), "--lang", "en"])
+r2 = run([FASCON, "regions", os.path.join(ROOT, "tests", "ok", "quantum_cell_tiled.fsc"), "--lang", "en"])
+r3 = run([FASCON, "regions", os.path.join(ROOT, "tests", "ok", "photonic_cell_mesh.fsc"), "--lang", "en"])
+r4 = run([FASCON, "regions", os.path.join(ROOT, "tests", "accel", "drop_warn.fsc"), "--lang", "en"])
+lines = [
+    (r1, "spe_arena spe: chunk = 131,072 B / 262,144 B local_store (50.0% — fits in L2 cache)"),
+    (r1, "#[spe_kernel] fn hadamard_low(c: &mut QChunk, q: u64) — checked (F2712)"),
+    (r1, "local-store lanes: 8 × 262,144 B = 2,097,152 B (.bss, static arrays on a 128 B boundary"),
+    (r2, "bind_spe(spe) static (top level; from initialization): tile = local store 262,144 B / 16 B = 2^14 amplitudes (the low 14 qubits of a cell)"),
+    (r2, "QReg<@qpu, 16>: 1,048,576 B cell (when fully entangled) → 4 chunks × 2^14 (262,144 B)"),
+    (r2, "quantum_arena qpu: 64 channels; static runtime memory"),
+    (r3, "OptBus<@opt, 64>:"),
+    (r3, "batch flushes (lines that send the command queue; also whenever the queue is full): "),
+    (r4, "how handles are consumed: "),
+    (r4, "automatic (exit lines): "),
+]
+missing = [x for (rr, x) in lines if x not in rr.stdout]
+report(all(rr.returncode == 0 for rr in (r1, r2, r3, r4)) and not missing, "accel regions (chunk / local store, kernel checks, lanes, tiling splits, static memory, flush lines, explicit / automatic give-backs)", "missing: %s" % missing)
+# パッケージのラベル / the package label
+pk = os.path.join(tmp, "acc-pkg")
+os.makedirs(pk, exist_ok=True)
+with open(os.path.join(pk, "fascon.toml"), "w", encoding="utf-8") as fh:
+    fh.write('[package]\nname = "apkg"\nversion = "1.0.0"\n')
+shutil.copy(os.path.join(ROOT, "tests", "ok", "spe_cell_quantum.fsc"), os.path.join(pk, "main.fsc"))
+r = run([FASCON, "build", os.path.join(pk, "main.fsc"), "--out-dir", os.path.join(pk, "build"), "--lang", "en"])
+toml = open(os.path.join(pk, "fascon.toml"), encoding="utf-8").read()
+report(r.returncode == 0 and 'safety = "Low-Level / Hardware"' in toml and "Cell-SPE / Photonic / Quantum offload (main.fsc:" in toml, "pkg safety label (spe_arena / photonic_arena / quantum_arena: Cell-SPE / Photonic / Quantum offload)", toml[-500:])
+# 厳格形: 糖衣は elem / gate へ、出口の自動の返却は明示の文へ（同じ C）、トップレベルの bind_spe は文のまま
+# the strict form: sugar becomes elem / gate, the automatic give-back at an exit an explicit statement (the same C), a
+# top-level bind_spe stays a statement
+bad = []
+for stem, items in (("quantum_bell", ["qpu.gate1(a, 1u32, 0.0f64, 0.0f64, 0.0f64);", "qpu.gate2(a, b, 32u32, 0.0f64, 0.0f64, 0.0f64);", "qpu.reset(b); // automatic reset (F2734)", "qpu.reset(a); // automatic reset (F2734)"]),
+                    ("photonic_cell_mesh", ["opt.elem2_at(bus, i, i + 1u32, 2u32, theta, 0.0f64);", "opt.elem1_at(&mut bus, 0i32, 2u32, 6.0f64, 0.0f64);", "opt.bind_spe(spe); // automatic tiling", "photonic_arena opt: 128;"]),
+                    ("spe_cell_quantum", ["#[local_store(262144)]\nspe_arena spe: QChunk[4];", "spe[h0].re[i] = (ar + br) * R2;", "SpeBuf<spe>"])):
+    o = os.path.join(tmp, "acc-strict-" + stem)
+    r = run([FASCON, "build", os.path.join(ROOT, "tests", "ok", stem + ".fsc"), "--emit-strict-fascon", "--out-dir", o, "--lang", "en", "--engine", "1"])
+    p = os.path.join(o, stem + ".strict.fsc")
+    text = open(p, encoding="utf-8").read() if os.path.isfile(p) else ""
+    miss = [x for x in items if x not in text]
+    if r.returncode != 0 or miss:
+        bad.append("%s: %s" % (stem, miss))
+report(not bad, "accel strict form (sugar expanded to gate1 / gate2 / elem1 / elem2, explicit give-backs at scope exits, bind_spe kept, local_store written)", "; ".join(bad))
+# C ライブラリなしの 32 ビット（Cortex-M0 / M3・RV32）と AArch64 で、実行層のスタブ / the runtime stubs on 32-bit without a C
+# library (Cortex-M0 / M3, RV32)
+bad = []
+for name, cmd, extra, runner in BARE:
+    cpu = name.split("-")[0]
+    o = os.path.join(tmp, "acc-bare-" + name)
+    r = run([FASCON, "build", os.path.join(ROOT, "tests", "accel", "bare_stub.fsc"), "--engine", "1", "--target", cpu, "--out-dir", o, "--lang", "en"])
+    c = os.path.join(o, "bare_stub.fascon.c")
+    if r.returncode != 0:
+        bad.append("%s build" % name)
+        continue
+    exe = os.path.join(o, "bare_stub.elf")
+    r = run(cmd + FREE + ["-Wno-unused", "-I", o, c, os.path.join(STUB, "fascon2_plat_stub.c")] + extra + ["-lgcc", "-e", "_start", "-o", exe])
+    if r.returncode != 0:
+        bad.append("%s cc: %s" % (name, r.stderr[-300:]))
+        continue
+    r = run(runner + [exe], timeout=300)
+    if r.returncode != 0 or r.stdout != open(os.path.join(ROOT, "tests", "accel", "bare_stub.expected"), encoding="utf-8").read():
+        bad.append("%s rc=%d %s" % (name, r.returncode, (r.stdout + r.stderr)[-200:]))
+if BARE:
+    report(not bad, "accel/bare_stub.fsc (spe / photonic / quantum stubs without a C library on %s: no malloc, no threads, SPE kernels in place)" % ", ".join(n for n, _, _, _ in BARE), "; ".join(bad))
+else:
+    skip("accel/bare_stub.fsc without a C library", "arm-none-eabi-gcc / riscv64-unknown-elf-gcc with qemu-arm / qemu-riscv32 are needed")
+
 
 # `fascon dict` で日英とも引けること。`fascon explain` が tests/err のどのファイルにも 3 つのステップを出すこと
 # the dictionary: the audit (every error code the compiler can emit has an entry, both languages are present, the

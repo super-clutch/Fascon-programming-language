@@ -1,0 +1,14 @@
+// expect: F2721
+// ふつうの表を OptMode<..> に書いた / an ordinary table named in OptMode<..>
+struct P {
+    v: u32,
+}
+arena @plain: P[4];
+
+fn take(m: OptMode<@plain>) -> u32 {
+    0
+}
+
+fn main() {
+    print_int(0);
+}

@@ -1,0 +1,13 @@
+// expect: F2722
+// 光モードを #[wire] の構造体に保存しようとした / an optical mode stored in a #[wire] struct
+photonic_arena @opt: 8;
+
+#[wire(le)]
+struct Packet {
+    mode: OptMode<@opt>,
+    n: u32,
+}
+
+fn main() {
+    print_int(0);
+}

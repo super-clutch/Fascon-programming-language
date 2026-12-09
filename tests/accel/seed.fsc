@@ -1,0 +1,31 @@
+// seed.fsc — 乱数の種: FASCON_QPU_SEED（測定）と FASCON_PHOTONIC_SEED（検出）が同じなら同じ並び（i686・armv7 でも同じビット:
+// PC のエンジンは C ライブラリの数学関数を使わない）、別の種なら別の並び。tests/run_tests.py が確かめる
+// seed.fsc — the seeds: the same FASCON_QPU_SEED (measurements) and FASCON_PHOTONIC_SEED (detections) give the same
+// sequence (the same bits on i686 and armv7: the PC engines use no math functions of the C library), other seeds another
+// sequence. tests/run_tests.py checks it
+quantum_arena @qpu: 8;
+photonic_arena @opt: 8;
+
+fn main() {
+    let mut bits = 0u64;
+    let mut i = 0u64;
+    while i < 64u64 {
+        let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+        @qpu.h(&mut q);
+        bits = bits | ((@qpu.measure(q) as u64) << i);
+        i += 1u64;
+    }
+    put((bits >> 32u64) as i64);
+    put(" ");
+    print_int((bits & 4294967295u64) as i64);
+    let mut k = 0u32;
+    while k < 6u32 {
+        let m: OptMode<@opt> = @opt.alloc().unwrap();
+        @opt.displace(&mut m, 2.0, 0.0);
+        put(@opt.photon_detect(m) as i64);
+        put(" ");
+        let v: OptMode<@opt> = @opt.alloc().unwrap();
+        print_int((@opt.homodyne(v, 0.0) * 1000000.0) as i64);
+        k += 1u32;
+    }
+}

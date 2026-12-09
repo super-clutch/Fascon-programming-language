@@ -1,0 +1,20 @@
+// expect: F2724
+// fascon-test: warning
+// 片方の枝だけで検出する光モード: 合流では「まだ持っているかもしれない」ので、スコープの出口で自動の遮断（quench）と警告
+// an optical mode detected in one branch only: at the join it "may still be held", so it is quenched automatically at the
+// scope exit with a warning
+photonic_arena @opt: 8;
+
+fn maybe(flag: bool) -> u32 {
+    let m: OptMode<@opt> = @opt.alloc().unwrap();
+    @opt.single_photon(&mut m);
+    let mut n = 0u32;
+    if flag {
+        n = @opt.photon_detect(m);
+    }
+    n
+}
+
+fn main() {
+    print_int(maybe(true) as i64);
+}

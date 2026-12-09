@@ -402,7 +402,7 @@ pub fn run(args: &[String], lang: Lang) -> i32 {
             for (p, t) in crate::stdlib::FILES {
                 let first = t.lines().find(|l| l.starts_with("//")).unwrap_or("").trim_start_matches('/').trim();
                 let label = if scan_text(t, p).is_empty() { "[Pure Safe]" } else { "[Low-Level / Hardware]" };
-                println!("import {};{}{} {}", p.replace('/', "::"), " ".repeat(26usize.saturating_sub(p.len() + 9)), label, first);
+                println!("import {};{}{} {}", p.replace('/', "::"), " ".repeat(26usize.saturating_sub(p.len() + 9).max(1)), label, first);
             }
             Ok(())
         }

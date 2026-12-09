@@ -180,7 +180,7 @@
         },
         {
           "name": "storage.modifier.universal.fascon",
-          "match": "\\b(dma|user|shared|gc_arena|task_arena|dma_arena|gpu_arena|qpu_arena|user_mem|chan|irq|syscall|trap)\\b"
+          "match": "\\b(dma|user|shared|gc_arena|task_arena|dma_arena|gpu_arena|qpu_arena|spe_arena|photonic_arena|quantum_arena|user_mem|chan|irq|syscall|trap)\\b"
         },
         {
           "name": "keyword.control.fascon",
@@ -220,7 +220,7 @@
       "patterns": [
         {
           "name": "support.type.universal.fascon",
-          "match": "\\b(Result|FaultError|Id|Dma|GpuBuf|GpuFence|Qubit|QReg|QpuFence|Str|Option)\\b"
+          "match": "\\b(Result|FaultError|Id|Dma|GpuBuf|GpuFence|Qubit|QReg|QpuFence|SpeBuf|SpeFence|OptMode|OptBus|OptFence|Str|Option)\\b"
         },
         {
           "name": "storage.type.primitive.fascon",
@@ -314,6 +314,39 @@
           "captures": {
             "1": {
               "name": "storage.type.gpu-arena.fascon"
+            },
+            "2": {
+              "name": "variable.other.region.arena.fascon"
+            }
+          }
+        },
+        {
+          "match": "\\b(spe_arena)\\s+(@?[A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.spe-arena.fascon"
+            },
+            "2": {
+              "name": "variable.other.region.arena.fascon"
+            }
+          }
+        },
+        {
+          "match": "\\b(photonic_arena)\\s+(@?[A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.photonic-arena.fascon"
+            },
+            "2": {
+              "name": "variable.other.region.arena.fascon"
+            }
+          }
+        },
+        {
+          "match": "\\b(quantum_arena)\\s+(@?[A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.quantum-arena.fascon"
             },
             "2": {
               "name": "variable.other.region.arena.fascon"

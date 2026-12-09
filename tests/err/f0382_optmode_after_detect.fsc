@@ -1,0 +1,11 @@
+// expect: F0382
+// 検出で消えた光モードを使った / an optical mode used after detection consumed it
+photonic_arena @opt: 8;
+
+fn main() {
+    let m: OptMode<@opt> = @opt.alloc().unwrap();
+    @opt.single_photon(&mut m);
+    let n = @opt.photon_detect(m);
+    @opt.phase_shift(&mut m, 1.0);
+    print_int(n as i64);
+}

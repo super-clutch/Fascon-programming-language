@@ -1,0 +1,15 @@
+// expect: F2715
+// 量子の自動タイリングの最小のタイルは 32,768 バイト / the minimum quantum tile is 32,768 bytes
+#[wire(le)]
+struct C {
+    v: [f64; 16],
+}
+#[local_store(16384)]
+spe_arena @spe: C[4];
+quantum_arena @qpu: 16;
+@qpu.bind_spe(@spe);
+
+fn main() {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    print_int(@qpu.measure(q) as i64);
+}

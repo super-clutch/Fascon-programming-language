@@ -1,0 +1,9 @@
+bell 256 1
+ghz 64
+gates 1 0 1 1 1 0 0 1 1 1 0 1 1
+controlled 10 11 11 11 11 0
+held 3 2 0
+forget 0
+pool 20 0
+batch 500 0 1
+flips 80 240

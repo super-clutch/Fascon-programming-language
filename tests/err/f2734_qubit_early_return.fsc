@@ -1,0 +1,19 @@
+// expect: F2734
+// fascon-test: warning
+// 早い return の道で測らない量子ビット: その道の出口で自動のリセットと警告（ほかの道では測っている）
+// a qubit not measured on an early-return path: it is reset automatically at that exit with a warning (the other path
+// measures it)
+quantum_arena @qpu: 8;
+
+fn sample(skip: bool) -> u8 {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.h(&mut q);
+    if skip {
+        return 2u8;
+    }
+    @qpu.measure(q)
+}
+
+fn main() {
+    print_int(sample(true) as i64);
+}

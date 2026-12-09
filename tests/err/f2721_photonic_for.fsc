@@ -1,0 +1,11 @@
+// expect: F2721
+// photonic_arena を for で回した（光の状態は検出でしか取り出せない） / a photonic_arena iterated with for (the state of light comes out only through detection)
+photonic_arena @opt: 8;
+
+fn main() {
+    let mut n = 0u32;
+    for id in @opt {
+        n += 1u32;
+    }
+    print_int(n as i64);
+}

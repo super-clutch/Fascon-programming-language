@@ -1,0 +1,109 @@
+// 標準ライブラリ: quantum::bell_qft・quantum::cell_statevec・photonic::mesh・photonic::cell_mesh（2026-12）
+//   - bell_qft: ベル対・GHZ・テレポーテーション（フィードフォワード）・QFT の往復・位相推定（確率 1 の結果だけを出す）
+//   - cell_statevec: 14 量子ビットの GHZ（4 チャンク。下位 12 ビットのゲートは融合して SPE で、上位は PPE で）と恒等回路
+//   - mesh: HOM（同時計数 0）、bar のメッシュ（光子はそのまま）、cross の Clements メッシュ（モード 0 → 7）
+//   - cell_mesh: 16 モード × 64 波長の Clements メッシュ（2 つの塊を並列に。光の強さの和が保たれる）と bar の Reck メッシュ
+// the standard library: quantum::bell_qft, quantum::cell_statevec, photonic::mesh, photonic::cell_mesh (December 2026)
+//   - bell_qft: Bell pairs, GHZ, teleportation (feed-forward), the QFT round trip and phase estimation (only results of
+//     probability 1 are printed)
+//   - cell_statevec: a 14-qubit GHZ state (4 chunks; gates on the low 12 bits fused on SPEs, the high bits on the PPE) and
+//     an identity circuit
+//   - mesh: HOM (no coincidences), a bar mesh (photons stay), a cross Clements mesh (mode 0 -> 7)
+//   - cell_mesh: a 16-mode Clements mesh over 64 wavelengths (2 chunks in parallel; the total power is conserved) and a
+//     bar Reck mesh
+import quantum::bell_qft;
+import quantum::cell_statevec;
+import photonic::mesh;
+import photonic::cell_mesh;
+
+static PI: f64 = 3.141592653589793;
+
+fn main() {
+    let b = bell_qft::bell();
+    print_int((b == 0u8 || b == 3u8) as i64);
+    let g = bell_qft::ghz8();
+    print_int((g == 0u64 || g == 255u64) as i64);
+    print_int(bell_qft::teleport(1u8) as i64);
+    print_int(bell_qft::teleport(0u8) as i64);
+    print_int(bell_qft::qft_roundtrip(13) as i64);
+    print_int(bell_qft::phase_estimate(5) as i64);
+    print_int(bell_qft::in_use() as i64);
+
+    cell_statevec::init(14, 7);
+    cell_statevec::h(0);
+    let mut q = 1u32;
+    while q < 14u32 {
+        cell_statevec::cx(q - 1u32, q);
+        q += 1u32;
+    }
+    print_int(((cell_statevec::prob(0) - 0.5) * 1000000.0) as i64);
+    print_int(((cell_statevec::prob(16383) - 0.5) * 1000000.0) as i64);
+    let x = cell_statevec::measure_all();
+    print_int((x == 0u64 || x == 16383u64) as i64);
+    print_int(cell_statevec::chunks() as i64);
+    print_int(cell_statevec::fused() as i64);
+    cell_statevec::init(14, 3);
+    cell_statevec::x(13);
+    q = 0u32;
+    while q < 14u32 {
+        cell_statevec::h(q);
+        cell_statevec::rz(q, 0.3);
+        cell_statevec::rz(q, 0.0 - 0.3);
+        cell_statevec::h(q);
+        q += 1u32;
+    }
+    print_int(cell_statevec::measure_all() as i64);
+
+    print_int(mesh::hom(50) as i64);
+    let bar: [f64; 28] = [PI; 28];
+    let zero: [f64; 28] = [0.0; 28];
+    print_int(mesh::boson8(5u8, &bar, &zero, 0u32) as i64);
+    print_int(mesh::boson8(5u8, &bar, &zero, 1u32) as i64);
+    print_int(mesh::boson8(1u8, &zero, &zero, 0u32) as i64);
+    print_int(mesh::in_use() as i64);
+
+    let mut th: [f64; 120] = [0.0; 120];
+    let mut ph: [f64; 120] = [0.0; 120];
+    let mut k = 0usize;
+    let mut r = 12345u64;
+    while k < 120usize {
+        r = r.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+        th[k] = ((r >> 11u64) as f64) / 9007199254740992.0 * 6.283185307179586;
+        r = r.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+        ph[k] = ((r >> 11u64) as f64) / 9007199254740992.0 * 6.283185307179586;
+        k += 1usize;
+    }
+    cell_mesh::load_clements(&th, &ph);
+    let mut w = 0u32;
+    while w < 64u32 {
+        cell_mesh::set_field(w, w % 16u32, 1.0, 0.0);
+        w += 1u32;
+    }
+    print_int(cell_mesh::run(64) as i64);
+    let mut tot = 0.0;
+    w = 0u32;
+    while w < 64u32 {
+        let mut m = 0u32;
+        while m < 16u32 {
+            tot = tot + cell_mesh::power(w, m);
+            m += 1u32;
+        }
+        w += 1u32;
+    }
+    print_int(((tot - 64.0) * 1000000000.0) as i64);
+    let bar120: [f64; 120] = [PI; 120];
+    let z120: [f64; 120] = [0.0; 120];
+    cell_mesh::load_reck(&bar120, &z120);
+    w = 0u32;
+    while w < 3u32 {
+        let mut m = 0u32;
+        while m < 16u32 {
+            cell_mesh::set_field(w, m, if m == 5u32 { 1.0 } else { 0.0 }, 0.0);
+            m += 1u32;
+        }
+        w += 1u32;
+    }
+    print_int(cell_mesh::run(3) as i64);
+    print_int((cell_mesh::power(2, 5) * 1000000.0 + 0.5) as i64);
+    print_int(cell_mesh::runs() as i64);
+}

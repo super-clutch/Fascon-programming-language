@@ -1,0 +1,9 @@
+// expect: F2725
+// 光バスの 2 入力の素子で 2 つの添字が同じ / two equal indices in a two-input element on an optical bus
+photonic_arena @opt: 16;
+
+fn main() {
+    let mut bus: OptBus<@opt, 4> = @opt.alloc_bus(4).unwrap();
+    @opt.beam_splitter_at(&mut bus, 1, 1, 0.7853981633974483, 0.0);
+    print_int(@opt.detect_bus(bus) as i64);
+}

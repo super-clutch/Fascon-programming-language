@@ -1,0 +1,9 @@
+// expect: F2735
+// quantum_arena のレジスタで cnot_at の制御と標的が同じ / control and target of cnot_at on a quantum_arena register are the same
+quantum_arena @qpu: 16;
+
+fn main() {
+    let mut r: QReg<@qpu, 4> = @qpu.alloc_reg(4).unwrap();
+    @qpu.cnot_at(&mut r, 2, 2);
+    print_int(@qpu.measure_reg(r) as i64);
+}

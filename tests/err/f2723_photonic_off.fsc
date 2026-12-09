@@ -1,0 +1,13 @@
+// expect: F2723
+// env: FASCON_PHOTONIC=off
+// fascon-test: warning
+// photonic_arena を --photonic=off（FASCON_PHOTONIC=off）でコンパイルする: 光の素子は何もせず、検出はいつも 0（警告）
+// a photonic_arena compiled with --photonic=off (FASCON_PHOTONIC=off): optical elements do nothing and detection always
+// gives 0 (warning)
+photonic_arena @opt: 8;
+
+fn main() {
+    let m: OptMode<@opt> = @opt.alloc().unwrap();
+    @opt.single_photon(&mut m);
+    print_int(@opt.photon_detect(m) as i64);
+}

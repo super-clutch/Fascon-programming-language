@@ -656,7 +656,7 @@ fn accel_summary(s: &Sema, src: &SourceFile, diags: &[Diag], lang: Lang, ptr_bit
                 match *k {
                     MethodKind::QpuMeasure(a) | MethodKind::QpuMeasureReg(a, _) | MethodKind::QpuReset(a) | MethodKind::QpuResetReg(a, _) if t.arenas[a].accel() => consume[a].push((line(e.span), method.clone())),
                     MethodKind::OptDetect(a) | MethodKind::OptHomodyne(a) | MethodKind::OptDetectBus(a, _) => consume[a].push((line(e.span), method.clone())),
-                    MethodKind::SpeDispatch(a, fi) => {
+                    MethodKind::SpeDispatch(a, fi) if fi < s.t.fns.len() => {
                         dispatch[a].push((line(e.span), s.t.fns[fi].name.clone()));
                         let v = kernel_arena.entry(fi).or_default();
                         if !v.contains(&a) {
@@ -666,7 +666,7 @@ fn accel_summary(s: &Sema, src: &SourceFile, diags: &[Diag], lang: Lang, ptr_bit
                     MethodKind::SpeReclaim(a) => reclaim[a].push((line(e.span), "reclaim".to_string())),
                     MethodKind::SpeReclaimWait(a) => reclaim[a].push((line(e.span), "reclaim_wait".to_string())),
                     MethodKind::QpuDispatch(a) if t.arenas[a].accel() => dispatch[a].push((line(e.span), method.clone())),
-                    MethodKind::AccelBindSpe(a, sp) => binds[a].push((line(e.span), t.arenas[sp].name.clone())),
+                    MethodKind::AccelBindSpe(a, sp) if sp < t.arenas.len() => binds[a].push((line(e.span), t.arenas[sp].name.clone())),
                     _ => {}
                 }
             }

@@ -1,0 +1,85 @@
+// 警告 F2724 / F2734 の場所（流れの解析: 合流で「まだ持っているかもしれない」を和にする）
+//   - 光: 早い return の道で検出しない光モード（14 行）、片方の枝だけで検出する光モード（23 行）、文の値として捨てる（32 行）
+//   - 量子（quantum_arena）: 早い return の道で測らない量子ビット（36 行）、片方の枝だけで測る（45 行）
+//   - 警告が出ない: すべての道で検出・測定・受け渡しするもの（テレポーテーションのフィードフォワード）
+// where warnings F2724 / F2734 land (flow analysis: "may still hold" is the union at joins)
+//   - photonic: a mode not detected on an early-return path (line 14), detected in one branch only (line 23), a statement
+//     value thrown away (line 32)
+//   - quantum (quantum_arena): a qubit not measured on an early-return path (line 36), measured in one branch only (line 45)
+//   - no warning: values detected, measured or handed over on every path (the feed-forward of teleportation)
+photonic_arena @opt: 16;
+quantum_arena @qpu: 16;
+
+fn early(flag: bool) -> u32 {
+    let m: OptMode<@opt> = @opt.alloc().unwrap();
+    @opt.single_photon(&mut m);
+    if flag {
+        return 7u32;
+    }
+    @opt.photon_detect(m)
+}
+
+fn one_branch(flag: bool) -> u32 {
+    let m: OptMode<@opt> = @opt.alloc().unwrap();
+    let mut n = 0u32;
+    if flag {
+        n = @opt.photon_detect(m);
+    }
+    n
+}
+
+fn thrown() {
+    @opt.alloc().unwrap();
+}
+
+fn q_early(flag: bool) -> u8 {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.h(&mut q);
+    if flag {
+        return 1u8;
+    }
+    @qpu.measure(q)
+}
+
+fn q_branch(flag: bool) -> u8 {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    let mut b = 0u8;
+    if flag {
+        b = @qpu.measure(q);
+    }
+    b
+}
+
+fn teleport(bit: u8) -> u8 {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    let a: Qubit<@qpu> = @qpu.alloc().unwrap();
+    let b: Qubit<@qpu> = @qpu.alloc().unwrap();
+    if bit == 1u8 {
+        @qpu.x(&mut q);
+    }
+    @qpu.h(&mut a);
+    @qpu.cnot(&mut a, &mut b);
+    @qpu.cnot(&mut q, &mut a);
+    @qpu.h(&mut q);
+    let m1 = @qpu.measure(q);
+    let m2 = @qpu.measure(a);
+    if m2 == 1u8 {
+        @qpu.x(&mut b);
+    }
+    if m1 == 1u8 {
+        @qpu.z(&mut b);
+    }
+    @qpu.measure(b)
+}
+
+fn main() {
+    print_int(early(true) as i64);
+    print_int(one_branch(false) as i64);
+    thrown();
+    print_int(q_early(true) as i64);
+    print_int(q_branch(false) as i64);
+    print_int(teleport(1u8) as i64);
+    print_int(teleport(0u8) as i64);
+    print_int(@opt.len() as i64);
+    print_int(@qpu.len() as i64);
+}

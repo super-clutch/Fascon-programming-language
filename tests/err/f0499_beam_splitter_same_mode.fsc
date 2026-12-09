@@ -1,0 +1,9 @@
+// expect: F0499
+// 同じ光モードを 2 回 &mut で借りたビームスプリッタ / a beam splitter borrowing one optical mode twice with &mut
+photonic_arena @opt: 8;
+
+fn main() {
+    let m: OptMode<@opt> = @opt.alloc().unwrap();
+    @opt.beam_splitter(&mut m, &mut m, 0.7853981633974483, 0.0);
+    print_int(@opt.photon_detect(m) as i64);
+}

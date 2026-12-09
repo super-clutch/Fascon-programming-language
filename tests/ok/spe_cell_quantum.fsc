@@ -1,0 +1,168 @@
+// テスト: spe_arena と #[local_store(262144)]・#[spe_kernel] の Cell 型の状態ベクトル（15 量子ビット = 4 チャンク × 2^13 振幅、
+// 1 チャンク 128 KiB でローカルストアの半分: 2 つを同時に持つダブルバッファリング）
+//   - 下位 13 量子ビットのアダマールは SPE のカーネルでチャンクごとに（2 つずつ重ねて dispatch → reclaim_wait）
+//   - 上位の量子ビット 13 のアダマールは PPE がチャンクの組を混ぜる
+//   - 全部に H を 2 回掛けると元へ戻る（ノルムと振幅を 10^6 倍の整数で確かめる）
+// test: a Cell-style state vector with spe_arena, #[local_store(262144)] and #[spe_kernel] (15 qubits = 4 chunks x 2^13
+// amplitudes; one chunk is 128 KiB, half the local store: double buffering keeps two at once)
+//   - Hadamards on the low 13 qubits run per chunk in an SPE kernel (two dispatches overlap, then reclaim_wait)
+//   - the Hadamard on the high qubit 13 mixes chunk pairs on the PPE
+//   - H twice on everything comes back (norm and amplitudes checked as integers scaled by 10^6)
+
+#[wire(le)]
+struct QChunk {
+    re: [f64; 8192],
+    im: [f64; 8192],
+}
+
+#[local_store(262144)]
+spe_arena @spe: QChunk[4];
+
+struct Held {
+    bufs: [Option<SpeBuf<@spe>>; 4],
+    fl: [Option<SpeFence<@spe>>; 4],
+}
+arena @held: Held[1];
+
+static R2: f64 = 0.7071067811865476;
+
+// 低い量子ビット q（0〜12）へのアダマール（自分のチャンクだけを触る） / a Hadamard on a low qubit q (0 to 12), touching only
+// its own chunk
+#[spe_kernel]
+fn hadamard_low(c: &mut QChunk, q: u64) {
+    let m = 1usize << (q as usize);
+    for i in 0..8192 {
+        if (i & m) == 0usize {
+            let j = i | m;
+            let ar = c.re[i];
+            let ai = c.im[i];
+            let br = c.re[j];
+            let bi = c.im[j];
+            c.re[i] = (ar + br) * R2;
+            c.im[i] = (ai + bi) * R2;
+            c.re[j] = (ar - br) * R2;
+            c.im[j] = (ai - bi) * R2;
+        }
+    }
+}
+
+// 4 チャンクにカーネルを流す: 2 つを重ねて出し、古いほうを待ってから次を出す（ダブルバッファリング）
+// run the kernel on 4 chunks: two overlap, the older is waited for before the next goes out (double buffering)
+fn run_low(s: Id<@held>, q: u64) {
+    let mut c = 0usize;
+    while c < 4usize {
+        let h = @held[s].bufs[c].take().unwrap();
+        @held[s].fl[c] = Some(@spe.dispatch(hadamard_low, q, h));
+        if c >= 1usize {
+            let f = @held[s].fl[c - 1usize].take().unwrap();
+            @held[s].bufs[c - 1usize] = Some(@spe.reclaim_wait(f).unwrap());
+        }
+        c += 1usize;
+    }
+    let f = @held[s].fl[3].take().unwrap();
+    @held[s].bufs[3] = Some(@spe.reclaim_wait(f).unwrap());
+}
+
+// 上位の量子ビット 13（チャンクの番号のビット 0）へのアダマール: チャンク 0 と 1、2 と 3 を PPE で混ぜる
+// a Hadamard on the high qubit 13 (bit 0 of the chunk number): the PPE mixes chunks 0 and 1, 2 and 3
+fn hadamard_13(s: Id<@held>) {
+    let mut c = 0usize;
+    while c < 4usize {
+        let h0 = @held[s].bufs[c].take().unwrap();
+        let h1 = @held[s].bufs[c + 1usize].take().unwrap();
+        let mut i = 0usize;
+        while i < 8192usize {
+            let ar = @spe[h0].re[i];
+            let ai = @spe[h0].im[i];
+            let br = @spe[h1].re[i];
+            let bi = @spe[h1].im[i];
+            @spe[h0].re[i] = (ar + br) * R2;
+            @spe[h0].im[i] = (ai + bi) * R2;
+            @spe[h1].re[i] = (ar - br) * R2;
+            @spe[h1].im[i] = (ai - bi) * R2;
+            i += 1usize;
+        }
+        @held[s].bufs[c] = Some(h0);
+        @held[s].bufs[c + 1usize] = Some(h1);
+        c += 2usize;
+    }
+}
+
+// ノルム（10^6 倍）と 0 でない振幅の数 / the norm (x 10^6) and the number of non-zero amplitudes
+fn report(s: Id<@held>) {
+    let mut norm = 0.0;
+    let mut nonzero = 0u32;
+    let mut c = 0usize;
+    while c < 4usize {
+        let h = @held[s].bufs[c].take().unwrap();
+        let mut i = 0usize;
+        while i < 8192usize {
+            let p = @spe[h].re[i] * @spe[h].re[i] + @spe[h].im[i] * @spe[h].im[i];
+            norm = norm + p;
+            if p > 0.000000000001 {
+                nonzero += 1u32;
+            }
+            i += 1usize;
+        }
+        @held[s].bufs[c] = Some(h);
+        c += 1usize;
+    }
+    put((norm * 1000000.0 + 0.5) as i64);
+    put(" ");
+    print_int(nonzero as i64);
+}
+
+fn amp(s: Id<@held>, c: usize, i: usize) -> i64 {
+    let h = @held[s].bufs[c].take().unwrap();
+    let v = @spe[h].re[i];
+    @held[s].bufs[c] = Some(h);
+    (v * 1000000.0 + if v >= 0.0 { 0.5 } else { 0.0 - 0.5 }) as i64
+}
+
+fn main() {
+    let s = @held.alloc(Held { bufs: [None; 4], fl: [None; 4] }).unwrap();
+    let mut c = 0usize;
+    while c < 4usize {
+        let h: SpeBuf<@spe> = @spe.alloc(QChunk { re: [0.0; 8192], im: [0.0; 8192] }).unwrap();
+        if c == 0usize {
+            @spe[h].re[0] = 1.0;
+        }
+        @held[s].bufs[c] = Some(h);
+        c += 1usize;
+    }
+    print_int(@spe.local_store() as i64);
+    // 下位 13 量子ビットに H: チャンク 0 の 8192 振幅がすべて 1/√8192 / H on the low 13 qubits: all 8192 amplitudes of chunk 0
+    // become 1/√8192
+    let mut q = 0u64;
+    while q < 13u64 {
+        run_low(s, q);
+        q += 1u64;
+    }
+    report(s);
+    print_int(amp(s, 0, 4095));
+    // 上位の量子ビット 13 に H（PPE）: チャンク 0 と 1 に広がる / H on the high qubit 13 (PPE): spreads over chunks 0 and 1
+    hadamard_13(s);
+    report(s);
+    print_int(amp(s, 1, 77));
+    // もう一度下位 13 量子ビットに H: |0> と |2^13> の重ね合わせ / H on the low 13 qubits again: a superposition of |0> and
+    // |2^13>
+    q = 0u64;
+    while q < 13u64 {
+        run_low(s, q);
+        q += 1u64;
+    }
+    report(s);
+    print_int(amp(s, 0, 0));
+    print_int(amp(s, 1, 0));
+    // 上位も戻すと |0>（いつも） / undoing the high qubit gives |0> (always)
+    hadamard_13(s);
+    print_int(amp(s, 0, 0));
+    report(s);
+    c = 0usize;
+    while c < 4usize {
+        let h = @held[s].bufs[c].take().unwrap();
+        @spe.free(h);
+        c += 1usize;
+    }
+    print_int(@spe.len() as i64);
+}

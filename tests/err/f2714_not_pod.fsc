@@ -1,0 +1,17 @@
+// expect: F2714
+// spe_arena の要素に Id を持たせた（ローカルストアへビットのまま写すと意味を失う） / an Id in an spe_arena element (it loses its meaning in a bitwise copy into a local store)
+struct Node {
+    v: u32,
+}
+arena @nodes: Node[8];
+
+struct C {
+    v: [f64; 16],
+    link: Id<@nodes>,
+}
+#[local_store(262144)]
+spe_arena @spe: C[4];
+
+fn main() {
+    print_int(@spe.capacity() as i64);
+}

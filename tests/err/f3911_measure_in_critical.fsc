@@ -1,0 +1,12 @@
+// expect: F3911
+// critical の中で measure（コマンドの列を装置へ送る） / measure inside critical (it sends the command queue to the device)
+quantum_arena @qpu: 8;
+
+fn main() {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.h(&mut q);
+    let m = critical {
+        @qpu.measure(q)
+    };
+    print_int(m as i64);
+}

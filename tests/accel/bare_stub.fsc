@@ -1,0 +1,37 @@
+// bare_stub.fsc — 装置の層の無いターゲット（C ライブラリなしの Cortex-M・RV32、ベアメタルの AArch64）では、spe_arena /
+// photonic_arena / quantum_arena は実行層のスタブで動く: SPE の dispatch はその場で順に走り（結果は同じ）、素子とゲートは
+// 何もせず、検出・測定は 0。生成 C は malloc もスレッドの生成もしない（C ライブラリなしでリンクできる）
+// on targets without a device layer (Cortex-M and RV32 without a C library, bare-metal AArch64) spe_arena /
+// photonic_arena / quantum_arena run on the runtime stubs: SPE dispatches run in place one by one (same results), elements
+// and gates do nothing, detections and measurements give 0. The generated C neither calls malloc nor creates threads (it
+// links without a C library)
+#[wire(le)]
+struct C {
+    v: [u32; 16],
+}
+#[local_store(4096)]
+spe_arena @spe: C[4];
+photonic_arena @opt: 8;
+quantum_arena @qpu: 8;
+
+#[spe_kernel]
+fn twice(c: &mut C, k: u32) {
+    for i in 0..16 {
+        c.v[i] = c.v[i] * 2u32 + k;
+    }
+}
+
+fn main() {
+    let h: SpeBuf<@spe> = @spe.alloc(C { v: [3u32; 16] }).unwrap();
+    let f = @spe.dispatch(twice, 1u32, h);
+    let back = @spe.reclaim_wait(f).unwrap();
+    print_int(@spe[back].v[15] as i64);
+    @spe.free(back);
+    let m: OptMode<@opt> = @opt.alloc().unwrap();
+    @opt.single_photon(&mut m);
+    print_int(@opt.photon_detect(m) as i64);
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.x(&mut q);
+    print_int(@qpu.measure(q) as i64);
+    print_int((@spe.len() + @opt.len() + @qpu.len()) as i64);
+}
