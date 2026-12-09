@@ -897,8 +897,9 @@ pub fn has_v2_markers(toks: &[Token]) -> bool {
             Tok::Type if matches!(next, Some(Tok::Ident(_))) => return true,
             // カーネル拡張の項目（文脈依存キーワード） / kernel-extension items (contextual keywords)
             Tok::Ident(s) if (s == "task_arena" || s == "dma_arena" || s == "gc_arena" || s == "gpu_arena") && matches!(next, Some(Tok::Ident(_)) | Some(Tok::ArenaName(_))) => return true,
-            // `qpu_arena 名前:` / `qpu_arena name:`
-            Tok::Ident(s) if s == "qpu_arena" && matches!(next, Some(Tok::Ident(_)) | Some(Tok::ArenaName(_))) && matches!(toks.get(k + 2).map(|t| &t.tok), Some(Tok::Colon)) => return true,
+            // `qpu_arena 名前:` / `qpu_arena name:`（spe_arena・photonic_arena・quantum_arena も同じ形） / (spe_arena,
+            // photonic_arena and quantum_arena take the same form)
+            Tok::Ident(s) if (s == "qpu_arena" || s == "spe_arena" || s == "photonic_arena" || s == "quantum_arena") && matches!(next, Some(Tok::Ident(_)) | Some(Tok::ArenaName(_))) && matches!(toks.get(k + 2).map(|t| &t.tok), Some(Tok::Colon)) => return true,
             Tok::Ident(s) if s == "dma" && matches!(next, Some(Tok::Ident(_)) | Some(Tok::ArenaName(_))) && matches!(toks.get(k + 2).map(|t| &t.tok), Some(Tok::Colon)) => return true,
             Tok::Ident(s) if s == "chan" && matches!(next, Some(Tok::Ident(_)) | Some(Tok::ArenaName(_))) && matches!(toks.get(k + 2).map(|t| &t.tok), Some(Tok::Colon)) => return true,
             Tok::Ident(s) if s == "user_mem" && matches!(next, Some(Tok::Ident(_)) | Some(Tok::ArenaName(_))) && matches!(toks.get(k + 2).map(|t| &t.tok), Some(Tok::For)) => return true,

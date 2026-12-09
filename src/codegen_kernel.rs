@@ -1819,3 +1819,231 @@ impl<'a, 'p> Cg<'a, 'p> {
         out
     }
 }
+
+// ───────────── Cell 理論（spe_arena）・光（photonic_arena）・量子（quantum_arena）の C（2026-12） ─────────────
+// ───────────── C for the Cell-theory (spe_arena), photonic (photonic_arena) and quantum (quantum_arena) extensions ─────────────
+
+/// 1 つの spe_arena のローカルストアのレーン（仮想 SPE）の数: 8 本（Cell の SPE の数）か、合わせて 64 MiB に収まる数
+/// the local-store lanes (virtual SPEs) of one spe_arena: 8 (the SPEs of a Cell), or as many as fit in 64 MiB
+pub fn spe_lanes(local_store: u64) -> u64 {
+    ((64u64 << 20) / local_store.max(1)).clamp(1, 8)
+}
+
+impl<'a, 'p> Cg<'a, 'p> {
+    /// spe_arena / photonic_arena / quantum_arena の実行層の C: (アリーナの節に置く部分, 関数の宣言のあとに置く部分 = DMA の踏み台)
+    /// the runtime C of spe_arena / photonic_arena / quantum_arena: (the part for the arena section, the part placed after
+    /// the function prototypes = the DMA trampolines)
+    pub(super) fn gen_accel_arenas(&mut self) -> (String, String) {
+        let mut out = String::new();
+        let mut tail = String::new();
+        let n_arenas = self.s.t.arenas.len();
+        // ── spe_arena ──
+        let spes: Vec<usize> = (0..n_arenas).filter(|&a| self.s.t.arenas[a].spe).collect();
+        for (si, &ai) in spes.iter().enumerate() {
+            let n = self.s.t.arenas[ai].name.clone();
+            let id = self.id_name(ai);
+            let ls = self.s.t.arenas[ai].local_store;
+            let lanes = spe_lanes(ls);
+            let elem = self.s.t.arenas[ai].elem.clone();
+            let ect = self.cty(&elem);
+            let mk = if self.o.profile.id64() { format!("F20_ID_MAKE(arena_{n}.gen[i], i, ARENA_{n}_K)", n = n) } else { format!("((uint32_t)arena_{n}.gen[i] << ARENA_{n}_K) | i", n = n) };
+            let c1 = self.c(
+                &format!("spe_arena {n}: Cell の SPE へ DMA の形で貸し出すチャンクの表（メインメモリ）。#[local_store({ls})] のローカルストアを {lanes} 本（仮想 SPE のレーン）、128 バイト境界の静的な配列として持つ。fly[i] = 0 なら PPE（管理コア）がスロットを持つ、それ以外は SPE へ出した dispatch の番号", n = n, ls = ls, lanes = lanes),
+                &format!("spe_arena {n}: the table of chunks (main memory) lent to Cell SPEs in the DMA model. {lanes} local stores of #[local_store({ls})] (the lanes of the virtual SPEs) are static 128-byte-aligned arrays. fly[i] = 0 means the PPE (management core) owns the slot, otherwise it is the number of the dispatch that sent it to an SPE", n = n, ls = ls, lanes = lanes),
+            );
+            let c2 = self.c(
+                "仮想 SPE へ出す: ハンドルを番号付きの引換券 [番号 32 | 添字 32] に替える。dma_fn はローカルストアへの DMA を含む踏み台、direct_fn は --spe=off とスタブでメインメモリの上で直接走らせる関数",
+                "dispatch to a virtual SPE: the handle becomes a numbered ticket [number 32 | index 32]. dma_fn is the trampoline with the DMA into a local store, direct_fn runs directly in main memory under --spe=off and on stubs",
+            );
+            let c3 = self.c(
+                "回収: 番号が合い、仕事が終わっていればハンドルを作り直して返す（wait = 1 なら終わるまで待つ）。古い・2 度目の引換券は 0（None）",
+                "reclaim: when the number matches and the work is done, rebuild and return the handle (wait = 1 waits until done); a stale or second ticket gives 0 (None)",
+            );
+            let _ = write!(
+                out,
+                "/* {c1} */\n#define ARENA_{n}_SPE_ID {si}u\n#define ARENA_{n}_LS {ls}u\n#define ARENA_{n}_SPE_LANES {lanes}u\n_Static_assert(sizeof({ect}) <= ARENA_{n}_LS, \"one chunk of the spe_arena {n} fits in its local store (F2710)\");\nstatic uint32_t arena_{n}_spe_seq;\nstatic uint32_t arena_{n}_spe_fly[F20_SLOTS(ARENA_{n}_K) + 1u];\nstatic uint64_t arena_{n}_spe_tok[F20_SLOTS(ARENA_{n}_K) + 1u];\nstatic volatile uint32_t arena_{n}_ls_busy;\nstatic F20_ALIGN128 uint8_t arena_{n}_ls[ARENA_{n}_SPE_LANES][ARENA_{n}_LS];\n\
+/* {c2} */\nstatic FASCON_MAYBE_UNUSED uint64_t arena_{n}_sdispatch(void (*dma_fn)(void *, uint64_t), void (*direct_fn)(void *, uint64_t), uint64_t arg, {id} h) {{\n    {ect} *p = arena_{n}_get(h);\n    if (FASCON_UNLIKELY(p == NULL)) fascon_plat_kernel_panic(FASCON_PANIC_SPE, \"spe_arena {n}: dispatch with a stale SpeBuf\");\n    const uint32_t i = F20_ID_INDEX(h, ARENA_{n}_K);\n    uint32_t seq = arena_{n}_spe_seq + 1u;\n    if (seq == 0u) seq = 1u;\n    arena_{n}_spe_seq = seq;\n    arena_{n}_spe_fly[i] = seq;\n    arena_{n}_spe_tok[i] = f20_spe_dispatch(ARENA_{n}_SPE_ID, i, dma_fn, direct_fn, (void *)p, sizeof *p, arg);\n    return ((uint64_t)seq << 32) | (uint64_t)i;\n}}\n\
+/* {c3} */\nstatic FASCON_MAYBE_UNUSED {id} arena_{n}_sreclaim(uint64_t f, int wait) {{\n    const uint32_t i = (uint32_t)f, seq = (uint32_t)(f >> 32);\n    if (i >= F20_SLOTS(ARENA_{n}_K) || seq == 0u || arena_{n}_spe_fly[i] != seq) return 0u;\n    if (wait) {{\n        f20_spe_wait(arena_{n}_spe_tok[i]);\n    }} else if (!f20_spe_poll(arena_{n}_spe_tok[i])) {{\n        return 0u;\n    }}\n    arena_{n}_spe_fly[i] = 0u;\n    return ({id})({mk});\n}}\n\n",
+                c1 = c1, c2 = c2, c3 = c3, n = n, id = id, mk = mk, si = si, ls = ls, lanes = lanes, ect = ect
+            );
+            // カーネルごとの DMA の踏み台（この表へ出すものだけ） / one DMA trampoline per kernel (only those sent to this table)
+            let mut kernels: Vec<usize> = self.s.methods.values().filter_map(|k| match k {
+                crate::sema::MethodKind::SpeDispatch(a, fi) if *a == ai && *fi != usize::MAX => Some(*fi),
+                _ => None,
+            }).collect();
+            kernels.sort_unstable();
+            kernels.dedup();
+            for fi in kernels {
+                let kname = self.fn_c_names.get(&fi).cloned().unwrap_or_else(|| self.s.t.fns[fi].name.clone());
+                let fname = self.s.t.fns[fi].name.clone();
+                let argc = match self.s.t.fns[fi].params.get(1).map(|p| p.ty.clone()) {
+                    Some(Ty::Float(FloatTy::F64)) => ", f20_f64_from_bits(arg)".to_string(),
+                    Some(Ty::Float(FloatTy::F32)) => ", f20_f32_from_bits((uint32_t)arg)".to_string(),
+                    Some(t) => format!(", ({})arg", self.cty(&t)),
+                    None => String::new(),
+                };
+                let unused = if argc.is_empty() { "    (void)arg;\n" } else { "" };
+                let c4 = self.c(
+                    &format!("仮想 SPE の上の `{f}`: ローカルストアのレーンを 1 本取り、チャンクを DMA で写し（get）、カーネルを restrict のポインタで走らせ、DMA で書き戻す（put）。レーンが空いていなければメインメモリの上で走らせる（同じ結果）", f = fname),
+                    &format!("`{f}` on a virtual SPE: take a local-store lane, copy the chunk in by DMA (get), run the kernel on a restrict pointer and write it back by DMA (put); with no free lane it runs in main memory (the same result)", f = fname),
+                );
+                let _ = write!(
+                    tail,
+                    "/* {c4} */\nstatic void fsc_spe_dma_{n}_{k}(void *main_mem, uint64_t arg) {{\n{unused}    const uint32_t lane = f20_spe_lane_take(&arena_{n}_ls_busy, ARENA_{n}_SPE_LANES);\n    if (lane < ARENA_{n}_SPE_LANES) {{\n        void *ls = (void *)arena_{n}_ls[lane];\n        f20_spe_dma(ls, main_mem, sizeof({ect}));\n        {kname}(({ect} *)ls{argc});\n        f20_spe_dma(main_mem, ls, sizeof({ect}));\n        f20_spe_lane_give(&arena_{n}_ls_busy, lane);\n    }} else {{\n        {kname}(({ect} *)main_mem{argc});\n    }}\n}}\nstatic void fsc_spe_direct_{n}_{k}(void *main_mem, uint64_t arg) {{\n{unused}    {kname}(({ect} *)main_mem{argc});\n}}\n\n",
+                    c4 = c4, n = n, k = fname, kname = kname, ect = ect, argc = argc, unused = unused
+                );
+            }
+        }
+        // ── photonic_arena / quantum_arena ──
+        let accels: Vec<usize> = (0..n_arenas).filter(|&a| self.s.t.arenas[a].accel()).collect();
+        let (mut opt_i, mut qtm_i) = (0u32, 0u32);
+        for &ai in &accels {
+            let n = self.s.t.arenas[ai].name.clone();
+            let id = self.id_name(ai);
+            let photonic = self.s.t.arenas[ai].photonic;
+            let (kw, dom, hooks, idx) = if photonic {
+                opt_i += 1;
+                ("photonic_arena", "FASCON_ACCEL_DOMAIN_PHOTONIC", "F20_OPT_HOOKS", opt_i - 1)
+            } else {
+                qtm_i += 1;
+                ("quantum_arena", "FASCON_ACCEL_DOMAIN_QUANTUM", "F20_QTM_HOOKS", qtm_i - 1)
+            };
+            let (spe_id, ls, lanes) = match self.s.t.arenas[ai].bind_spe {
+                Some(s) => {
+                    let sn = self.s.t.arenas[s].name.clone();
+                    let ls = self.s.t.arenas[s].local_store;
+                    (format!("ARENA_{}_SPE_ID", sn), ls, spe_lanes(ls))
+                }
+                None => ("FASCON_ACCEL_NO_SPE".to_string(), 0, 0),
+            };
+            let tile = u8::from(self.s.t.arenas[ai].bind_spe.is_some() && self.s.t.arenas[ai].bind_static);
+            let (noun_ja, noun_en, self_panic) = if photonic { ("光モード", "optical mode", "FASCON_PANIC_PHOTONIC_SELF") } else { ("量子ビット", "qubit", "FASCON_PANIC_QUANTUM_SELF") };
+            let c1 = self.c(
+                &format!("{kw} {n}: 共通プラグイン ABI（fascon_accel_abi.h）の表。チャネル（{noun_ja}）の空きの表・コマンドの列・バッチ実行の仕事の表は静的な配列。スロットの値は [本数 32 | 先頭のチャネル 32]。bind_spe: {spe}（ローカルストア {ls} バイト × {lanes} レーン）", kw = kw, n = n, noun_ja = noun_ja, spe = spe_id, ls = ls, lanes = lanes),
+                &format!("{kw} {n}: a table on the common plugin ABI (fascon_accel_abi.h). The free table of channels ({noun_en}s), the command queue and the job table of batch runs are static arrays; a slot holds [count 32 | first channel 32]. bind_spe: {spe} (local store {ls} bytes x {lanes} lanes)", kw = kw, n = n, noun_en = noun_en, spe = spe_id, ls = ls, lanes = lanes),
+            );
+            let c2 = self.c(
+                "確保: 空きの表から連続した count 本のチャネルを取り、スロットを取る（どちらかが無ければ 0 = None）",
+                "alloc: take count contiguous channels from the free table and a slot (0 = None when either is missing)",
+            );
+            let c3 = self.c(
+                "生きたハンドルの先頭のチャネル（本数も確かめる）。移動検査があるので古いハンドルは来ないが、来たら止める",
+                "the first channel of a live handle (the count is checked too); the move checker keeps stale handles out, and one that arrives anyway stops here",
+            );
+            let c4 = self.c(
+                &format!("素子・ゲート: チャネルは &mut で借りるだけ。コマンドの列に積むだけで、装置へはまとめて送る。光バス・レジスタの添字は範囲の中（外ならパニック 0x000C）、2 つの添字は別（同じならパニック {}）", if photonic { "0x0015" } else { "0x0016" }),
+                &format!("elements and gates: channels are only borrowed with &mut; an operation only goes into the command queue and reaches the device in a batch. Bus / register indices stay in range (panic 0x000C otherwise) and two indices differ (panic {} when equal)", if photonic { "0x0015" } else { "0x0016" }),
+            );
+            let c5 = self.c(
+                "読み出し（測定・検出・ホモダイン）: 列を送って値を読み、チャネルを返してスロットも返す（ハンドルはここで消える）",
+                "reads (measure, detect, homodyne): send the queue, read the value, give the channels back and free the slot (the handle ends here)",
+            );
+            let c6 = self.c(
+                &format!("返す（{}）: 読まずに |0> / 真空へ戻して返し、スロットを返す（測定・検出も返却もされずに有効範囲を出たハンドルもここへ来る: {}）", if photonic { "quench" } else { "reset" }, if photonic { "F2724" } else { "F2734" }),
+                &format!("give back ({}): return the channels in |0> / the vacuum without reading them and free the slot (handles that leave their scope without a read or a release come here too: {})", if photonic { "quench" } else { "reset" }, if photonic { "F2724" } else { "F2734" }),
+            );
+            let c7 = self.c(
+                "バッチ実行（登録した回路・メッシュ）: 表の j = (番号 - 1) % JOBS 番を使い、前の仕事がまだなら待ってから使う。完了の確認は何度聞いても同じ答え",
+                "a batch run (a registered circuit / mesh): entry j = (number - 1) % JOBS is used after the previous job there is done; asking for completion again gives the same answer",
+            );
+            let reads = if photonic {
+                format!("static FASCON_MAYBE_UNUSED uint32_t arena_{n}_detect({id} m) {{\n    const uint32_t ch = arena_{n}_qdev(m, 1u);\n    const double v = f20_accel_read(&arena_{n}_acc, FASCON_ACCEL_OP_DETECT, ch, 0.0);\n    (void)arena_{n}_free(m);\n    return v > 0.0 ? (uint32_t)(v + 0.5) : 0u;\n}}\nstatic FASCON_MAYBE_UNUSED double arena_{n}_homodyne({id} m, double theta) {{\n    const uint32_t ch = arena_{n}_qdev(m, 1u);\n    const double v = f20_accel_read(&arena_{n}_acc, FASCON_ACCEL_OP_HOMODYNE, ch, theta);\n    (void)arena_{n}_free(m);\n    return v;\n}}\nstatic FASCON_MAYBE_UNUSED uint64_t arena_{n}_detect_bus({id} b, uint32_t count) {{\n    const uint32_t base = arena_{n}_qdev(b, count);\n    const uint64_t bits = f20_accel_read_bus(&arena_{n}_acc, FASCON_ACCEL_OP_DETECT, base, count);\n    (void)arena_{n}_free(b);\n    return bits;\n}}\n", n = n, id = id)
+            } else {
+                format!("static FASCON_MAYBE_UNUSED uint8_t arena_{n}_measure({id} q) {{\n    const uint32_t ch = arena_{n}_qdev(q, 1u);\n    const double v = f20_accel_read(&arena_{n}_acc, FASCON_ACCEL_OP_MEASURE, ch, 0.0);\n    (void)arena_{n}_free(q);\n    return (uint8_t)(v > 0.5);\n}}\nstatic FASCON_MAYBE_UNUSED uint64_t arena_{n}_measure_reg({id} r, uint32_t count) {{\n    const uint32_t base = arena_{n}_qdev(r, count);\n    const uint64_t bits = f20_accel_read_bus(&arena_{n}_acc, FASCON_ACCEL_OP_MEASURE, base, count);\n    (void)arena_{n}_free(r);\n    return bits;\n}}\n", n = n, id = id)
+            };
+            let _ = write!(
+                out,
+                "/* {c1} */\n#define ARENA_{n}_ACC_ID {idx}u\n#define ARENA_{n}_ACC_JOBS 64u\nstatic uint64_t arena_{n}_acc_map[(ARENA_{n}_CAP + 63u) / 64u];\nstatic F20AccelQueue arena_{n}_acc_q;\nstatic uint32_t arena_{n}_acc_seq;\nstatic uint32_t arena_{n}_acc_jseq[ARENA_{n}_ACC_JOBS];\nstatic uint64_t arena_{n}_acc_jtok[ARENA_{n}_ACC_JOBS];\nstatic F20AccelArena arena_{n}_acc = {{ {hooks}, &arena_{n}_acc_q, arena_{n}_acc_map, ARENA_{n}_CAP, ARENA_{n}_ACC_ID, (uint16_t){dom}, (uint16_t)({spe}), {ls}u, {lanes}u, 0u, 0u, {tile}u }};\n#define arena_{n}_qpu_used (arena_{n}_acc.used)\n\
+/* {c2} */\nstatic FASCON_MAYBE_UNUSED {id} arena_{n}_qalloc(uint32_t count) {{\n    const uint32_t base = f20_accel_alloc(&arena_{n}_acc, count);\n    if (base == FASCON_ACCEL_NONE) return 0u;\n    const uint64_t none = 0u;\n    const {id} q = arena_{n}_alloc(&none);\n    if (q == 0u) {{\n        f20_accel_release(&arena_{n}_acc, base, count);\n        return 0u;\n    }}\n    *arena_{n}_get(q) = ((uint64_t)count << 32) | (uint64_t)base;\n    return q;\n}}\n\
+/* {c3} */\nstatic inline FASCON_MAYBE_UNUSED uint32_t arena_{n}_qdev({id} q, uint32_t count) {{\n    const uint64_t *p = arena_{n}_get(q);\n    if (FASCON_UNLIKELY(p == NULL || (uint32_t)(*p >> 32) != count)) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, \"{kw} {n}: a stale handle\");\n    return (uint32_t)*p;\n}}\n\
+/* {c4} */\nstatic FASCON_MAYBE_UNUSED void arena_{n}_op1(uint32_t op, {id} q, double p0, double p1, double p2) {{\n    f20_accel_op1(&arena_{n}_acc, op, arena_{n}_qdev(q, 1u), p0, p1, p2);\n}}\nstatic FASCON_MAYBE_UNUSED void arena_{n}_op2(uint32_t op, {id} q0, {id} q1, double p0, double p1, double p2) {{\n    const uint32_t c0 = arena_{n}_qdev(q0, 1u), c1 = arena_{n}_qdev(q1, 1u);\n    if (FASCON_UNLIKELY(c0 == c1)) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, \"{kw} {n}: a two-channel operation on a single channel\");\n    f20_accel_op2(&arena_{n}_acc, op, c0, c1, p0, p1, p2);\n}}\nstatic FASCON_MAYBE_UNUSED void arena_{n}_op1_at(uint32_t op, {id} r, uint32_t count, uint64_t i, double p0, double p1, double p2) {{\n    const uint32_t base = arena_{n}_qdev(r, count);\n    if (FASCON_UNLIKELY(i >= (uint64_t)count)) fascon_plat_kernel_panic(FASCON_PANIC_BOUNDS, \"{kw} {n}: a channel index outside the bus / register\");\n    f20_accel_op1(&arena_{n}_acc, op, base + (uint32_t)i, p0, p1, p2);\n}}\nstatic FASCON_MAYBE_UNUSED void arena_{n}_op2_at(uint32_t op, {id} r, uint32_t count, uint64_t i, uint64_t j, double p0, double p1, double p2) {{\n    const uint32_t base = arena_{n}_qdev(r, count);\n    if (FASCON_UNLIKELY(i >= (uint64_t)count || j >= (uint64_t)count)) fascon_plat_kernel_panic(FASCON_PANIC_BOUNDS, \"{kw} {n}: a channel index outside the bus / register\");\n    if (FASCON_UNLIKELY(i == j)) fascon_plat_kernel_panic({self_panic}, \"{kw} {n}: the two channels of the operation are the same\");\n    f20_accel_op2(&arena_{n}_acc, op, base + (uint32_t)i, base + (uint32_t)j, p0, p1, p2);\n}}\n\
+/* {c5} */\n{reads}\
+/* {c6} */\nstatic FASCON_MAYBE_UNUSED void arena_{n}_qreset({id} q) {{\n    const uint64_t *p = arena_{n}_get(q);\n    if (p == NULL) return;\n    const uint32_t base = (uint32_t)*p, count = (uint32_t)(*p >> 32);\n    f20_accel_release(&arena_{n}_acc, base, count);\n    (void)arena_{n}_free(q);\n}}\nstatic FASCON_MAYBE_UNUSED void arena_{n}_qreset_reg({id} r, uint32_t count) {{\n    (void)count;\n    arena_{n}_qreset(r);\n}}\n\
+/* {c7} */\nstatic FASCON_MAYBE_UNUSED uint64_t arena_{n}_qdispatch(uint32_t kernel, uint32_t batch) {{\n    uint32_t seq = arena_{n}_acc_seq + 1u;\n    if (seq == 0u) seq = 1u;\n    arena_{n}_acc_seq = seq;\n    const uint32_t j = (seq - 1u) % ARENA_{n}_ACC_JOBS;\n    if (arena_{n}_acc_jseq[j] != 0u) f20_accel_wait(&arena_{n}_acc, arena_{n}_acc_jtok[j]);\n    arena_{n}_acc_jseq[j] = seq;\n    arena_{n}_acc_jtok[j] = f20_accel_dispatch(&arena_{n}_acc, kernel, batch);\n    return ((uint64_t)seq << 32) | (uint64_t)j;\n}}\nstatic FASCON_MAYBE_UNUSED bool arena_{n}_qreclaim(uint64_t f, int wait) {{\n    const uint32_t j = (uint32_t)f, seq = (uint32_t)(f >> 32);\n    if (j >= ARENA_{n}_ACC_JOBS || seq == 0u || arena_{n}_acc_jseq[j] != seq) return true;\n    if (wait) {{\n        f20_accel_wait(&arena_{n}_acc, arena_{n}_acc_jtok[j]);\n        return true;\n    }}\n    return f20_accel_poll(&arena_{n}_acc, arena_{n}_acc_jtok[j]) != 0;\n}}\nstatic FASCON_MAYBE_UNUSED void arena_{n}_bind_spe(void) {{\n    f20_accel_bind(&arena_{n}_acc);\n}}\n\n",
+                c1 = c1, c2 = c2, c3 = c3, c4 = c4, c5 = c5, c6 = c6, c7 = c7, n = n, id = id, idx = idx, hooks = hooks, dom = dom, spe = spe_id, ls = ls, lanes = lanes, tile = tile, kw = kw, self_panic = self_panic, reads = reads
+            );
+        }
+        if !accels.is_empty() {
+            let c1 = self.c(
+                "回路・メッシュの登録簿: FASCON_QUANTUM_CIRCUIT(番号) / FASCON_OPT_MESH(番号) が起動前に登録し、PC のワーカースレッドとスタブの実行がここで引く",
+                "the registry of circuits and meshes: FASCON_QUANTUM_CIRCUIT(id) / FASCON_OPT_MESH(id) register before start-up; the PC worker threads and stub runs look them up here",
+            );
+            let _ = write!(
+                out,
+                "/* {c1} */\nstatic struct {{\n    uint16_t domain;\n    uint32_t id;\n    fascon_accel_kernel_fn fn;\n}} fascon__accel_kernels[FASCON2_ACCEL_KERNELS_MAX];\nstatic uint32_t fascon__accel_kernel_count;\nvoid fascon_accel_kernel_register(uint16_t domain, uint32_t kernel_id, fascon_accel_kernel_fn fn) {{\n    for (uint32_t k = 0u; k < fascon__accel_kernel_count; k++) {{\n        if (fascon__accel_kernels[k].domain == domain && fascon__accel_kernels[k].id == kernel_id) {{\n            fascon__accel_kernels[k].fn = fn;\n            return;\n        }}\n    }}\n    if (fascon__accel_kernel_count >= FASCON2_ACCEL_KERNELS_MAX) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, \"too many circuits / meshes (FASCON2_ACCEL_KERNELS_MAX)\");\n    fascon__accel_kernels[fascon__accel_kernel_count].domain = domain;\n    fascon__accel_kernels[fascon__accel_kernel_count].id = kernel_id;\n    fascon__accel_kernels[fascon__accel_kernel_count].fn = fn;\n    fascon__accel_kernel_count++;\n}}\nfascon_accel_kernel_fn fascon_accel_kernel_lookup(uint16_t domain, uint32_t kernel_id) {{\n    for (uint32_t k = 0u; k < fascon__accel_kernel_count; k++) {{\n        if (fascon__accel_kernels[k].domain == domain && fascon__accel_kernels[k].id == kernel_id) return fascon__accel_kernels[k].fn;\n    }}\n    return NULL;\n}}\n\n",
+                c1 = c1
+            );
+        }
+        (out, tail)
+    }
+
+    /// photonic_arena / quantum_arena の素子・ゲート（AccelOp）の C: `arena_<表>_op1(番号, h, p0, p1, p2)` など。糖衣と汎用の形は
+    /// 同じ C になる（番号は定数、足りない実数は 0.0。厳格形の往復で同じ C）
+    /// the C of a photonic_arena / quantum_arena element or gate (AccelOp): `arena_<table>_op1(number, h, p0, p1, p2)` and so
+    /// on; sugar and the generic form give the same C (a constant number, missing reals are 0.0: the strict-form round trip
+    /// gives the same C)
+    pub(super) fn accel_op_c(&mut self, e: &Expr, a: usize, op: crate::sema::AccelOp, args: &[Expr]) -> String {
+        let n = self.s.t.arenas[a].name.clone();
+        let (chans, id_pos, first_param) = op.layout();
+        let mut hs: Vec<String> = Vec::new();
+        if op.at {
+            let r = match args.first().map(|x| &x.kind) {
+                Some(ExprKind::Ref { inner, .. }) => self.val(inner),
+                _ => match args.first() {
+                    Some(x) => self.val(x),
+                    None => "0u".to_string(),
+                },
+            };
+            let r = self.hoist_any(&Ty::QReg(a, op.width), &r);
+            hs.push(r);
+            for x in args.iter().skip(1).take(op.modes as usize) {
+                let v = self.val(x);
+                let v = self.hoist_any(&Ty::Int(IntTy::U64), &format!("(uint64_t)({})", v));
+                hs.push(v);
+            }
+        } else {
+            for x in args.iter().take(chans) {
+                let v = match &x.kind {
+                    ExprKind::Ref { inner, .. } => self.val(inner),
+                    _ => self.val(x),
+                };
+                let v = self.hoist_any(&Ty::Qubit(a), &v);
+                hs.push(v);
+            }
+        }
+        let idc = match (op.id, id_pos) {
+            (Some(v), _) => format!("{}u", v),
+            (None, Some(p)) => match args.get(p) {
+                Some(x) => {
+                    let v = self.val(x);
+                    let v = self.hoist_any(&Ty::Int(IntTy::U32), &format!("(uint32_t)({})", v));
+                    v
+                }
+                None => "0u".to_string(),
+            },
+            (None, None) => "0u".to_string(),
+        };
+        let mut ps: Vec<String> = Vec::new();
+        for k in 0..3usize {
+            if k < op.nparams as usize {
+                match args.get(first_param + k) {
+                    Some(x) => {
+                        let v = self.val(x);
+                        ps.push(format!("(double)({})", v));
+                    }
+                    None => ps.push("(double)(0.0)".to_string()),
+                }
+            } else {
+                ps.push("(double)(0.0)".to_string());
+            }
+        }
+        let site = self.site(e.span);
+        self.commit(&site);
+        match (op.at, op.modes) {
+            (false, 1) => format!("arena_{}_op1({}, {}, {}, {}, {})", n, idc, hs[0], ps[0], ps[1], ps[2]),
+            (false, _) => format!("arena_{}_op2({}, {}, {}, {}, {}, {})", n, idc, hs[0], hs.get(1).cloned().unwrap_or_else(|| "0u".to_string()), ps[0], ps[1], ps[2]),
+            (true, 1) => format!("arena_{}_op1_at({}, {}, {}u, {}, {}, {}, {})", n, idc, hs[0], op.width, hs.get(1).cloned().unwrap_or_else(|| "0u".to_string()), ps[0], ps[1], ps[2]),
+            (true, _) => format!("arena_{}_op2_at({}, {}, {}u, {}, {}, {}, {}, {})", n, idc, hs[0], op.width, hs.get(1).cloned().unwrap_or_else(|| "0u".to_string()), hs.get(2).cloned().unwrap_or_else(|| "0u".to_string()), ps[0], ps[1], ps[2]),
+        }
+    }
+}

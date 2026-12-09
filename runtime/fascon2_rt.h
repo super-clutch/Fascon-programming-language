@@ -801,6 +801,524 @@ static inline FASCON_MAYBE_UNUSED void f20_qpu_wait(uint64_t fence) {
 }
 #endif
 
+/* ───── Cell 理論（spe_arena）・光（photonic_arena）・量子（quantum_arena）: 共通プラグイン ABI（FASCON2_SPE /
+ *       FASCON2_ACCEL のときだけ。2026-12、docs/SPEC-1.0-ACCEL.ja.md）
+ *       the Cell-theory (spe_arena), photonic (photonic_arena) and quantum (quantum_arena) extensions on the common plugin
+ *       ABI (only under FASCON2_SPE / FASCON2_ACCEL; December 2026, docs/SPEC-1.0-ACCEL.md)
+ *
+ *   生成 C は装置へ直接は触れず、f20_spe_* / f20_accel_* だけを呼び、それが次のフックだけを呼ぶ（include/fascon_accel_abi.h
+ *   と同じ形。プラグインはこのヘッダーだけを見ればよい）:
+ *   the generated C never touches devices; it calls f20_spe_* / f20_accel_* only, which call only these hooks (the same
+ *   shapes as include/fascon_accel_abi.h; a plugin needs that header alone):
+ *     fascon_plat_accel_init(domain, arena_id, capacity)                       表を使い始める / a table starts being used
+ *     fascon_plat_accel_flush_batch(domain, arena_id, cmds, len, out_vals)     コマンドを順に実行（測定・検出の値は同じ位置の
+ *                                                                              out_vals[k]）/ run the commands in order (the
+ *                                                                              value of a measurement / detection lands in
+ *                                                                              out_vals[k] at the same position)
+ *     fascon_plat_accel_release_range(domain, arena_id, base_ch, count)        チャネルを |0> / 真空へ戻して返す / give
+ *                                                                              channels back in |0> / the vacuum
+ *     fascon_plat_accel_dispatch / _poll / _wait                               登録した回路・メッシュのバッチ実行 / batch runs
+ *                                                                              of registered circuits / meshes
+ *     fascon_plat_spe_dispatch / _poll / _wait                                 チャンクを仮想 SPE へ（DMA の形）/ a chunk to a
+ *                                                                              virtual SPE (the DMA model)
+ *   表・コマンドの列・空きチャネルの表・SPE の仕事の表・ローカルストアは、どれも大きさがコンパイル時に決まる静的な配列
+ *   （.bss）で、この層は malloc もスレッドの作成もしない。--photonic=off / --quantum=off / --spe=off と、装置の層を持たない
+ *   ベアメタル（FASCON2_HOSTED_MMIO も FASCON2_BOARD_ACCEL / FASCON2_BOARD_SPE も無い）はスタブ（フックを呼ばない）
+ *   tables, command queues, free-channel tables, SPE job tables and local stores are all static arrays (.bss) whose sizes
+ *   are fixed at compile time; this layer neither mallocs nor creates threads. --photonic=off / --quantum=off / --spe=off
+ *   and bare metal without a device layer (neither FASCON2_HOSTED_MMIO nor FASCON2_BOARD_ACCEL / FASCON2_BOARD_SPE) run a
+ *   stub that calls no hook */
+#if defined(FASCON2_SPE) || defined(FASCON2_ACCEL)
+#ifndef FASCON_ACCEL_ABI_H
+#define FASCON_ACCEL_ABI_H
+#define FASCON_ACCEL_ABI_VERSION 1u
+#define FASCON_ACCEL_DOMAIN_PHOTONIC 1u /* 光 / photonic */
+#define FASCON_ACCEL_DOMAIN_QUANTUM 2u  /* 量子 / quantum */
+#define FASCON_ACCEL_DOMAIN_SPE 3u      /* Cell-SPE */
+/* 1 つのコマンド（32 バイト固定。op = 種類（上の 8 ビット）| 素子・ゲートの番号（下の 8 ビット）） / one command (32 bytes;
+ * op = kind (high 8 bits) | element or gate number (low 8 bits)) */
+typedef struct {
+    uint16_t domain; /* FASCON_ACCEL_DOMAIN_* */
+    uint16_t op;     /* FASCON_ACCEL_OP_* | 番号 / number */
+    uint16_t ch0;    /* チャネル（光モード・量子ビット） / channel (optical mode, qubit) */
+    uint16_t ch1;    /* 2 つ目のチャネル（2 入力の素子・制御ゲートの標的） / second channel (two-input element, target) */
+    double param0;
+    double param1;
+    double param2;
+} f20_accel_cmd_t;
+#define FASCON_ACCEL_OP_ELEM1 0x0100u    /* 1 チャネルの素子・ゲート / a one-channel element or gate */
+#define FASCON_ACCEL_OP_ELEM2 0x0200u    /* 2 チャネル（ch0, ch1） / two channels (ch0, ch1) */
+#define FASCON_ACCEL_OP_MEASURE 0x0300u  /* 量子: 計算基底で測る（0.0 / 1.0） / quantum: measure in the computational basis */
+#define FASCON_ACCEL_OP_DETECT 0x0400u   /* 光: 光子の数 / photonic: the photon count */
+#define FASCON_ACCEL_OP_HOMODYNE 0x0500u /* 光: 角度 param0 の直交位相 / photonic: the quadrature at angle param0 */
+#define FASCON_ACCEL_OP_RESET 0x0600u    /* ch0 を |0> / 真空へ戻して返す / give ch0 back in |0> / the vacuum */
+#define FASCON_ACCEL_OP_TILE 0x0700u     /* bind_spe: ch0 = spe_arena の番号、param0 = ローカルストアのバイト数、param1 = レーン数
+                                          * bind_spe: ch0 = spe_arena number, param0 = local-store bytes, param1 = lanes */
+#define FASCON_ACCEL_OP_KIND(op) ((uint32_t)(op) & 0xFF00u)
+#define FASCON_ACCEL_OP_ID(op) ((uint32_t)(op) & 0x00FFu)
+/* 光の素子（elem1 / elem2 の番号。128〜255 はプラグインが決める） / photonic elements (elem1 / elem2 numbers; 128-255 are
+ * defined by plugins) */
+#define FASCON_OPT_PHASE_SHIFT 1u   /* elem1: 位相 e^(i φ n)（p0 = φ） / phase e^(i φ n) (p0 = φ) */
+#define FASCON_OPT_DISPLACE 2u      /* elem1: 変位 D(r e^(iφ))（p0 = r、p1 = φ） / displacement (p0 = r, p1 = φ) */
+#define FASCON_OPT_SINGLE_PHOTON 3u /* elem1: 単一光子 |1> を用意する / prepare a single photon |1> */
+#define FASCON_OPT_BEAM_SPLITTER 1u /* elem2: ビームスプリッタ BS(θ, φ)（p0 = θ、p1 = φ。θ = π/4 で 50:50） / beam splitter */
+#define FASCON_OPT_MZI 2u           /* elem2: マッハツェンダー干渉計（Clements のセル。p0 = 内側の θ、p1 = 外側の φ） / MZI */
+/* 量子ゲート（gate1 / gate2 の番号。qpu_arena の FASCON_QPU_* と同じ。13 = U3） / quantum gates (gate1 / gate2 numbers, the
+ * same as FASCON_QPU_* of qpu_arena; 13 = U3) */
+#define FASCON_QUANTUM_H 1u
+#define FASCON_QUANTUM_X 2u
+#define FASCON_QUANTUM_Y 3u
+#define FASCON_QUANTUM_Z 4u
+#define FASCON_QUANTUM_S 5u
+#define FASCON_QUANTUM_SDG 6u
+#define FASCON_QUANTUM_T 7u
+#define FASCON_QUANTUM_TDG 8u
+#define FASCON_QUANTUM_RX 9u
+#define FASCON_QUANTUM_RY 10u
+#define FASCON_QUANTUM_RZ 11u
+#define FASCON_QUANTUM_P 12u
+#define FASCON_QUANTUM_U3 13u /* U3(θ = p0, φ = p1, λ = p2) */
+#define FASCON_QUANTUM_CX 32u
+#define FASCON_QUANTUM_CY 33u
+#define FASCON_QUANTUM_CZ 34u
+#define FASCON_QUANTUM_SWAP 35u
+#define FASCON_QUANTUM_CP 36u
+#define FASCON_QUANTUM_CRZ 37u
+uint32_t fascon_accel_plugin_abi_version(void);
+void fascon_plat_accel_init(uint16_t domain, uint32_t arena_id, uint32_t capacity);
+void fascon_plat_accel_flush_batch(uint16_t domain, uint32_t arena_id, const f20_accel_cmd_t *cmds, uint32_t len, double *out_vals);
+void fascon_plat_accel_release_range(uint16_t domain, uint32_t arena_id, uint32_t base_ch, uint32_t count);
+int fascon_plat_accel_dispatch(uint16_t domain, uint32_t arena_id, uint32_t kernel_id, uint32_t batch_size, uint64_t *out_fence);
+int fascon_plat_accel_poll(uint64_t fence);
+void fascon_plat_accel_wait(uint64_t fence);
+int fascon_plat_spe_dispatch(uint32_t arena_id, uint32_t slot_idx, void (*kernel_fn)(void *, uint64_t), void *main_mem_ptr, size_t chunk_bytes, uint64_t arg, uint64_t *out_fence);
+int fascon_plat_spe_poll(uint64_t fence);
+void fascon_plat_spe_wait(uint64_t fence);
+#endif /* FASCON_ACCEL_ABI_H */
+_Static_assert(sizeof(f20_accel_cmd_t) == 32u, "f20_accel_cmd_t is 32 bytes (the common plugin ABI)");
+#ifndef FASCON_PANIC_ACCEL
+#define FASCON_PANIC_ACCEL 0x0015u         /* 古いハンドル・セルが大きすぎる・プラグインを読めない / a stale handle, a cell too
+                                            * large, a plugin that cannot be loaded */
+#define FASCON_PANIC_PHOTONIC_SELF 0x0015u /* 光バスの 2 入力の素子で ch0 = ch1（同じ番号） / ch0 = ch1 in a two-input element
+                                            * of an optical bus (same number) */
+#define FASCON_PANIC_QUANTUM_SELF 0x0016u  /* quantum_arena のレジスタの制御 = 標的 / control = target in a quantum_arena
+                                            * register */
+#define FASCON_PANIC_SPE 0x0014u           /* SPE へ出せない・古い SpeBuf（gpu_arena の失敗と同じ番号） / cannot offload to
+                                            * an SPE, or a stale SpeBuf (the number of gpu_arena failures) */
+#endif
+/* 回路・メッシュのバッチ実行（dispatch / dispatch_mvm）の 1 つの仕事。<名前>.accel.c に FASCON_QUANTUM_CIRCUIT(番号) /
+ * FASCON_OPT_MESH(番号) で書き、fascon_accel_job_* でチャネルに触る（プラットフォーム層が持つ。スタブでは何もしない）
+ * one job of a batch run (dispatch / dispatch_mvm); written in <name>.accel.c with FASCON_QUANTUM_CIRCUIT(id) /
+ * FASCON_OPT_MESH(id), reaching channels through fascon_accel_job_* (provided by the platform layer; no-ops on stubs) */
+typedef struct FasconAccelJob {
+    uint16_t domain; /* FASCON_ACCEL_DOMAIN_* */
+    uint16_t stub;   /* 1 = スタブ（素子は何もせず、読み出しは 0） / 1 = a stub (elements do nothing, reads give 0) */
+    uint32_t arena;  /* 表の番号 / the table number */
+    uint32_t index;  /* このショット・入力の番号（0〜size-1） / this shot or input (0 to size-1) */
+    uint32_t size;   /* batch_size */
+    void *engine;    /* プラットフォーム層の内部 / platform-private */
+} FasconAccelJob;
+typedef void (*fascon_accel_kernel_fn)(FasconAccelJob *job);
+void fascon_accel_kernel_register(uint16_t domain, uint32_t kernel_id, fascon_accel_kernel_fn fn);
+fascon_accel_kernel_fn fascon_accel_kernel_lookup(uint16_t domain, uint32_t kernel_id);
+#ifndef FASCON2_ACCEL_KERNELS_MAX
+#define FASCON2_ACCEL_KERNELS_MAX 64u
+#endif
+/* 量子回路（quantum_arena の dispatch）と光メッシュ（photonic_arena の dispatch_mvm）の定義と登録（main の前に登録される）
+ * defining and registering quantum circuits (quantum_arena dispatch) and photonic meshes (photonic_arena dispatch_mvm),
+ * registered before main */
+#define FASCON_QUANTUM_CIRCUIT(id)                                                                                    \
+    static void fsc_quantum_circuit_##id(FasconAccelJob *job);                                                        \
+    __attribute__((constructor)) static void fsc_quantum_circuit_reg_##id(void) { fascon_accel_kernel_register((uint16_t)FASCON_ACCEL_DOMAIN_QUANTUM, (uint32_t)(id), fsc_quantum_circuit_##id); } \
+    static void fsc_quantum_circuit_##id(FasconAccelJob *job)
+#define FASCON_OPT_MESH(id)                                                                                           \
+    static void fsc_opt_mesh_##id(FasconAccelJob *job);                                                               \
+    __attribute__((constructor)) static void fsc_opt_mesh_reg_##id(void) { fascon_accel_kernel_register((uint16_t)FASCON_ACCEL_DOMAIN_PHOTONIC, (uint32_t)(id), fsc_opt_mesh_##id); } \
+    static void fsc_opt_mesh_##id(FasconAccelJob *job)
+/* 装置の層があるか（ドメインごと） / whether a device layer exists (per domain) */
+#if !defined(FASCON2_HOSTED_MMIO) && !defined(FASCON2_BOARD_ACCEL)
+#define F20_ACCEL_STUB 1 /* ベアメタルで、ボードが光・量子の層を持たない / bare metal, and the board has no photonic / quantum layer */
+#endif
+#if defined(FASCON2_PHOTONIC) && !defined(FASCON2_PHOTONIC_OFF) && !defined(F20_ACCEL_STUB)
+#define F20_ACCEL_LIVE 1
+#endif
+#if defined(FASCON2_QUANTUM) && !defined(FASCON2_QUANTUM_OFF) && !defined(F20_ACCEL_STUB)
+#define F20_ACCEL_LIVE 1
+#endif
+#if defined(F20_ACCEL_LIVE)
+uint32_t fascon_accel_job_index(FasconAccelJob *job);
+uint32_t fascon_accel_job_size(FasconAccelJob *job);
+void fascon_accel_job_op1(FasconAccelJob *job, uint32_t id, uint32_t ch, double p0, double p1, double p2);
+void fascon_accel_job_op2(FasconAccelJob *job, uint32_t id, uint32_t c0, uint32_t c1, double p0, double p1, double p2);
+double fascon_accel_job_read(FasconAccelJob *job, uint32_t kind, uint32_t ch, double param);
+void fascon_accel_job_mvm(FasconAccelJob *job, uint32_t modes, const double *theta, const double *phi, const double *in_re, const double *in_im, double *out_re, double *out_im, uint32_t batch);
+#else
+/* 装置の層の無いプログラムでは仕事の操作もスタブ / with no device layer the job operations are stubs too */
+static inline FASCON_MAYBE_UNUSED uint32_t fascon_accel_job_index(FasconAccelJob *job) { return job->index; }
+static inline FASCON_MAYBE_UNUSED uint32_t fascon_accel_job_size(FasconAccelJob *job) { return job->size; }
+static inline FASCON_MAYBE_UNUSED void fascon_accel_job_op1(FasconAccelJob *job, uint32_t id, uint32_t ch, double p0, double p1, double p2) {
+    (void)job;
+    (void)id;
+    (void)ch;
+    (void)p0;
+    (void)p1;
+    (void)p2;
+}
+static inline FASCON_MAYBE_UNUSED void fascon_accel_job_op2(FasconAccelJob *job, uint32_t id, uint32_t c0, uint32_t c1, double p0, double p1, double p2) {
+    (void)job;
+    (void)id;
+    (void)c0;
+    (void)c1;
+    (void)p0;
+    (void)p1;
+    (void)p2;
+}
+static inline FASCON_MAYBE_UNUSED double fascon_accel_job_read(FasconAccelJob *job, uint32_t kind, uint32_t ch, double param) {
+    (void)job;
+    (void)kind;
+    (void)ch;
+    (void)param;
+    return 0.0;
+}
+static inline FASCON_MAYBE_UNUSED void fascon_accel_job_mvm(FasconAccelJob *job, uint32_t modes, const double *theta, const double *phi, const double *in_re, const double *in_im, double *out_re, double *out_im, uint32_t batch) {
+    (void)job;
+    (void)theta;
+    (void)phi;
+    (void)in_re;
+    (void)in_im;
+    for (uint32_t k = 0u; k < modes * batch; k++) {
+        out_re[k] = 0.0;
+        out_im[k] = 0.0;
+    }
+}
+#endif
+
+/* ── spe_arena: 仮想 SPE へのチャンクの貸し出し（FASCON2_SPE） / spe_arena: lending chunks to virtual SPEs ── */
+#if defined(FASCON2_SPE)
+#if defined(FASCON2_SPE_OFF) || (!defined(FASCON2_HOSTED_MMIO) && !defined(FASCON2_BOARD_SPE))
+#define F20_SPE_STUB 1 /* --spe=off か、SPE の層の無いベアメタル: メインメモリの上でその場で逐次に走らせる / --spe=off or bare
+                        * metal without an SPE layer: run in place in main memory, one by one */
+#endif
+#ifndef FASCON2_SPE_LANES_MAX
+#define FASCON2_SPE_LANES_MAX 8u /* 表ごとのローカルストアのレーン（仮想 SPE）の上限。Cell の SPE は 8 / the most local-store
+                                  * lanes (virtual SPEs) per table; a Cell has 8 SPEs */
+#endif
+/* チャンクを仮想 SPE へ出す: dma_fn はローカルストアへの DMA を含む踏み台、direct_fn はメインメモリの上で直接走らせる関数。
+ * 引換券 0 = もう終わった / send a chunk to a virtual SPE: dma_fn is the trampoline with the DMA into a local store,
+ * direct_fn runs directly in main memory; fence 0 = already done */
+static inline FASCON_MAYBE_UNUSED uint64_t f20_spe_dispatch(uint32_t arena_id, uint32_t slot, void (*dma_fn)(void *, uint64_t), void (*direct_fn)(void *, uint64_t), void *chunk, size_t bytes, uint64_t arg) {
+#if defined(F20_SPE_STUB)
+    (void)arena_id;
+    (void)slot;
+    (void)dma_fn;
+    (void)bytes;
+    direct_fn(chunk, arg);
+    return 0u;
+#else
+    uint64_t fence = 0u;
+    if (fascon_plat_spe_dispatch(arena_id, slot, dma_fn, chunk, bytes, arg, &fence) != 0) fascon_plat_kernel_panic(FASCON_PANIC_SPE, "spe_arena: the platform cannot queue the chunk for a virtual SPE");
+    (void)direct_fn;
+    return fence;
+#endif
+}
+static inline FASCON_MAYBE_UNUSED int f20_spe_poll(uint64_t fence) {
+#if defined(F20_SPE_STUB)
+    (void)fence;
+    return 1;
+#else
+    return fence == 0u || fascon_plat_spe_poll(fence) != 0;
+#endif
+}
+static inline FASCON_MAYBE_UNUSED void f20_spe_wait(uint64_t fence) {
+#if defined(F20_SPE_STUB)
+    (void)fence;
+#else
+    if (fence != 0u) fascon_plat_spe_wait(fence);
+#endif
+}
+/* ローカルストアのレーンを 1 つ取る（無ければ lanes を返す: その仕事はメインメモリの上で走る）/ 返す。ワーカーのスレッドから
+ * 同時に呼ばれるので不可分の操作で / take one local-store lane (lanes when none is free: the job then runs in main memory)
+ * and give it back; called concurrently from worker threads, so atomic */
+static inline FASCON_MAYBE_UNUSED uint32_t f20_spe_lane_take(volatile uint32_t *busy, uint32_t lanes) {
+    const uint32_t all = lanes >= 32u ? 0xFFFFFFFFu : ((1u << lanes) - 1u);
+    uint32_t cur = __atomic_load_n(busy, __ATOMIC_RELAXED);
+    for (;;) {
+        const uint32_t freeb = ~cur & all;
+        if (freeb == 0u) return lanes;
+        const uint32_t b = (uint32_t)__builtin_ctz(freeb);
+        if (__atomic_compare_exchange_n(busy, &cur, cur | (1u << b), false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return b;
+    }
+}
+static inline FASCON_MAYBE_UNUSED void f20_spe_lane_give(volatile uint32_t *busy, uint32_t lane) {
+    (void)__atomic_fetch_and(busy, ~(1u << lane), __ATOMIC_RELEASE);
+}
+/* DMA の形の写し（メインメモリ ↔ ローカルストア） / the copy of the DMA model (main memory <-> local store) */
+static inline FASCON_MAYBE_UNUSED void f20_spe_dma(void *dst, const void *src, size_t bytes) { __builtin_memcpy(dst, src, bytes); }
+/* SPE のカーネルの最適化の印: ループのベクトル化（AVX-512 / AVX2 / NEON / SVE、Cell の SPU）と restrict（引数の chunk は
+ * ほかの何とも重ならない: F20_RESTRICT は下の共通の定義）。clang の vectorize(enable) は費用の見積りだけを外し、依存の
+ * 検査は残す。GCC の ivdep は「ループをまたぐ依存が無い」と言い切る印で、コンパイラはそれを確かめない（#[spe_kernel] の
+ * 検査は純粋さを見るが、a[i] = a[i - 1] + 1 のような依存は禁じない）ので使わない。GCC は -O2 のベクトル化（GCC 12 から）
+ * と restrict に任せる / hints for SPE kernels: loop vectorization (AVX-512 / AVX2 / NEON / SVE, the Cell SPU) and
+ * restrict (the chunk argument aliases nothing else; F20_RESTRICT is the common definition below). clang's
+ * vectorize(enable) only lifts the cost model and keeps the dependence checks. GCC's ivdep asserts that no loop-carried
+ * dependence exists and the compiler does not check it (the #[spe_kernel] check looks at purity but does not forbid
+ * dependences such as a[i] = a[i - 1] + 1), so it is not used; GCC relies on -O2 vectorization (since GCC 12) and
+ * restrict */
+#if defined(__clang__)
+#define F20_SPE_KERNEL __attribute__((hot))
+#define F20_SPE_SIMD _Pragma("clang loop vectorize(enable) interleave(enable)")
+/* ベクトル化できなかったループ（関数呼び出し・ループをまたぐ依存）は、そのまま逐次で正しく走る。そのお知らせ
+ * （-Wpass-failed）は警告ゼロを保つために黙らせる / a loop that cannot be vectorized (calls, loop-carried dependences)
+ * still runs correctly as scalar code; its notice (-Wpass-failed) is silenced to keep zero warnings */
+#if defined(__has_warning)
+#if __has_warning("-Wpass-failed")
+#pragma clang diagnostic ignored "-Wpass-failed"
+#endif
+#endif
+#elif defined(__GNUC__)
+#define F20_SPE_KERNEL __attribute__((hot))
+#define F20_SPE_SIMD
+#else
+#define F20_SPE_KERNEL
+#define F20_SPE_SIMD
+#endif
+#endif /* FASCON2_SPE */
+
+/* ── photonic_arena / quantum_arena: チャネルの表・コマンドの列・バッチ実行（FASCON2_ACCEL） / channel tables, command
+ *    queues and batch runs ── */
+#if defined(FASCON2_ACCEL)
+#ifndef FASCON2_ACCEL_QUEUE
+#define FASCON2_ACCEL_QUEUE 256u /* コマンドの列の長さ（detect_bus / measure_reg の 64 本が 1 回に入るよう 64 以上） / the
+                                  * queue length (at least 64, so the 64 reads of detect_bus / measure_reg fit in one batch) */
+#endif
+_Static_assert(FASCON2_ACCEL_QUEUE >= 64u, "FASCON2_ACCEL_QUEUE must hold the 64 reads of one detect_bus / measure_reg");
+#define FASCON_ACCEL_NONE 0xFFFFFFFFu /* チャネルに空きが無い / no free channel */
+#define FASCON_ACCEL_NO_SPE 0xFFFFu   /* bind_spe していない / not bound with bind_spe */
+/* コマンドの列（表ごとに 1 つ。送るたびに先頭へ戻る） / the command queue (one per table; restarts at each send) */
+typedef struct {
+    uint32_t len;
+    f20_accel_cmd_t cmd[FASCON2_ACCEL_QUEUE];
+    double out[FASCON2_ACCEL_QUEUE];
+} F20AccelQueue;
+/* 装置の層のフックの表（スタブの表と取り替えられる） / the table of device-layer hooks (exchangeable with the stub table) */
+typedef struct {
+    void (*init)(uint16_t domain, uint32_t arena_id, uint32_t capacity);
+    void (*flush_batch)(uint16_t domain, uint32_t arena_id, const f20_accel_cmd_t *cmds, uint32_t len, double *out_vals);
+    void (*release_range)(uint16_t domain, uint32_t arena_id, uint32_t base_ch, uint32_t count);
+    int (*dispatch)(uint16_t domain, uint32_t arena_id, uint32_t kernel_id, uint32_t batch_size, uint64_t *out_fence);
+    int (*poll)(uint64_t fence);
+    void (*wait)(uint64_t fence);
+} F20AccelHooks;
+/* 1 つの photonic_arena / quantum_arena の実行層の状態（生成 C が静的に 1 つずつ持つ） / the runtime state of one
+ * photonic_arena / quantum_arena (the generated C holds one, statically, per table) */
+typedef struct {
+    const F20AccelHooks *hooks;
+    F20AccelQueue *q;
+    uint64_t *map;        /* チャネルの使用中のビット（capacity ビット） / channel in-use bits (capacity bits) */
+    uint32_t capacity;    /* チャネルの数 / channels */
+    uint32_t id;          /* ドメインの中の表の番号 / the table number within the domain */
+    uint16_t domain;      /* FASCON_ACCEL_DOMAIN_PHOTONIC / _QUANTUM */
+    uint16_t spe;         /* bind_spe の spe_arena の番号か FASCON_ACCEL_NO_SPE / the bound spe_arena or FASCON_ACCEL_NO_SPE */
+    uint32_t local_store; /* その spe_arena のローカルストア（バイト） / its local store (bytes) */
+    uint32_t lanes;       /* その spe_arena のレーンの数 / its lanes */
+    uint32_t used;        /* 持っているチャネルの数 / channels held */
+    uint8_t ready;        /* fascon_plat_accel_init を呼んだ / fascon_plat_accel_init was called */
+    uint8_t tile;         /* 自動タイリングを使う（bind_spe） / automatic tiling is on (bind_spe) */
+} F20AccelArena;
+#if defined(FASCON2_RT_IMPLEMENTATION)
+/* スタブ: 素子は何もせず、読み出しは 0、バッチ実行は登録した回路・メッシュを呼んだコアでスタブの仕事としてその場で走らせる
+ * the stub: elements do nothing, reads give 0, and batch runs execute the registered circuit / mesh in place on the calling
+ * core as stub jobs */
+static FASCON_MAYBE_UNUSED void f20_accel_stub_init(uint16_t domain, uint32_t arena_id, uint32_t capacity) {
+    (void)domain;
+    (void)arena_id;
+    (void)capacity;
+}
+static FASCON_MAYBE_UNUSED void f20_accel_stub_flush(uint16_t domain, uint32_t arena_id, const f20_accel_cmd_t *cmds, uint32_t len, double *out_vals) {
+    (void)domain;
+    (void)arena_id;
+    (void)cmds;
+    for (uint32_t k = 0u; k < len; k++) out_vals[k] = 0.0;
+}
+static FASCON_MAYBE_UNUSED void f20_accel_stub_release(uint16_t domain, uint32_t arena_id, uint32_t base_ch, uint32_t count) {
+    (void)domain;
+    (void)arena_id;
+    (void)base_ch;
+    (void)count;
+}
+static FASCON_MAYBE_UNUSED int f20_accel_stub_dispatch(uint16_t domain, uint32_t arena_id, uint32_t kernel_id, uint32_t batch_size, uint64_t *out_fence) {
+    const fascon_accel_kernel_fn fn = fascon_accel_kernel_lookup(domain, kernel_id);
+    FasconAccelJob job = { domain, 1u, arena_id, 0u, batch_size, NULL };
+    if (fn != NULL) {
+        if (domain == FASCON_ACCEL_DOMAIN_QUANTUM) {
+            for (uint32_t k = 0u; k < batch_size; k++) {
+                job.index = k;
+                fn(&job);
+            }
+        } else {
+            fn(&job);
+        }
+    }
+    *out_fence = 0u;
+    return 0;
+}
+static FASCON_MAYBE_UNUSED int f20_accel_stub_poll(uint64_t fence) {
+    (void)fence;
+    return 1;
+}
+static FASCON_MAYBE_UNUSED void f20_accel_stub_wait(uint64_t fence) { (void)fence; }
+static const FASCON_MAYBE_UNUSED F20AccelHooks f20_accel_stub_hooks = { f20_accel_stub_init, f20_accel_stub_flush, f20_accel_stub_release, f20_accel_stub_dispatch, f20_accel_stub_poll, f20_accel_stub_wait };
+#if defined(F20_ACCEL_LIVE)
+static const FASCON_MAYBE_UNUSED F20AccelHooks f20_accel_plat_hooks = { fascon_plat_accel_init, fascon_plat_accel_flush_batch, fascon_plat_accel_release_range, fascon_plat_accel_dispatch, fascon_plat_accel_poll, fascon_plat_accel_wait };
+#endif
+/* ドメインごとのフックの表 / the hook table of each domain */
+#if defined(FASCON2_PHOTONIC_OFF) || defined(F20_ACCEL_STUB)
+#define F20_OPT_HOOKS (&f20_accel_stub_hooks)
+#else
+#define F20_OPT_HOOKS (&f20_accel_plat_hooks)
+#endif
+#if defined(FASCON2_QUANTUM_OFF) || defined(F20_ACCEL_STUB)
+#define F20_QTM_HOOKS (&f20_accel_stub_hooks)
+#else
+#define F20_QTM_HOOKS (&f20_accel_plat_hooks)
+#endif
+static inline FASCON_MAYBE_UNUSED uint32_t f20_accel_push(F20AccelArena *A, uint32_t op, uint32_t c0, uint32_t c1, double p0, double p1, double p2);
+/* bind_spe のタイルの設定をコマンドとして積む（列の順に効く） / queue the tile settings of bind_spe as a command (effective
+ * in queue order) */
+static inline FASCON_MAYBE_UNUSED void f20_accel_tile_cmd(F20AccelArena *A) {
+    (void)f20_accel_push(A, FASCON_ACCEL_OP_TILE, A->spe, 0u, (double)A->local_store, (double)A->lanes, 0.0);
+}
+/* 最初に使うとき 1 回だけ装置の層へ知らせる（bind_spe 済みならタイルの設定も） / tell the device layer once, at the first use
+ * (with the tile settings when bound) */
+static inline FASCON_MAYBE_UNUSED void f20_accel_ready(F20AccelArena *A) {
+    if (FASCON_LIKELY(A->ready)) return;
+    A->ready = 1u;
+    A->hooks->init(A->domain, A->id, A->capacity);
+    if (A->tile && A->spe != FASCON_ACCEL_NO_SPE) f20_accel_tile_cmd(A);
+}
+/* 列を装置へ送る（空なら何もしない） / send the queue to the device (nothing when empty) */
+static inline FASCON_MAYBE_UNUSED void f20_accel_flush(F20AccelArena *A) {
+    if (A->q->len != 0u) {
+        A->hooks->flush_batch(A->domain, A->id, A->q->cmd, A->q->len, A->q->out);
+        A->q->len = 0u;
+    }
+}
+/* コマンドを 1 つ積む（満杯ならまず送る）。積んだ位置を返す / queue one command (sending first when full); returns its
+ * position */
+static inline FASCON_MAYBE_UNUSED uint32_t f20_accel_push(F20AccelArena *A, uint32_t op, uint32_t c0, uint32_t c1, double p0, double p1, double p2) {
+    f20_accel_ready(A);
+    if (A->q->len >= FASCON2_ACCEL_QUEUE) f20_accel_flush(A);
+    const uint32_t k = A->q->len++;
+    f20_accel_cmd_t *c = &A->q->cmd[k];
+    c->domain = A->domain;
+    c->op = (uint16_t)op;
+    c->ch0 = (uint16_t)c0;
+    c->ch1 = (uint16_t)c1;
+    c->param0 = p0;
+    c->param1 = p1;
+    c->param2 = p2;
+    A->q->out[k] = 0.0;
+    return k;
+}
+/* 連続した count 本のチャネルを空きの表（ビット）から取る（最初に合う場所）。無ければ FASCON_ACCEL_NONE。取ったチャネルは
+ * |0> / 真空（返すときに RESET か release_range を送るので） / take count contiguous channels from the free table (bits;
+ * first fit), FASCON_ACCEL_NONE when there is no room; a taken channel is |0> / the vacuum (RESET or release_range went out
+ * when it was given back) */
+static inline FASCON_MAYBE_UNUSED uint32_t f20_accel_alloc(F20AccelArena *A, uint32_t count) {
+    if (count == 0u || count > A->capacity - A->used) return FASCON_ACCEL_NONE;
+    uint32_t run = 0u;
+    for (uint32_t i = 0u; i < A->capacity; i++) {
+        if ((A->map[i >> 6] >> (i & 63u)) & 1u) {
+            run = 0u;
+            continue;
+        }
+        if (++run == count) {
+            const uint32_t base = i + 1u - count;
+            for (uint32_t j = base; j <= i; j++) A->map[j >> 6] |= (uint64_t)1u << (j & 63u);
+            A->used += count;
+            f20_accel_ready(A);
+            return base;
+        }
+    }
+    return FASCON_ACCEL_NONE;
+}
+static inline FASCON_MAYBE_UNUSED void f20_accel_unmap(F20AccelArena *A, uint32_t base, uint32_t count) {
+    for (uint32_t j = base; j < base + count; j++) A->map[j >> 6] &= ~((uint64_t)1u << (j & 63u));
+    A->used -= count;
+}
+/* 素子・ゲート: 列に積むだけ / elements and gates: only queued */
+static inline FASCON_MAYBE_UNUSED void f20_accel_op1(F20AccelArena *A, uint32_t id, uint32_t ch, double p0, double p1, double p2) {
+    (void)f20_accel_push(A, FASCON_ACCEL_OP_ELEM1 | (id & 0xFFu), ch, 0u, p0, p1, p2);
+}
+static inline FASCON_MAYBE_UNUSED void f20_accel_op2(F20AccelArena *A, uint32_t id, uint32_t c0, uint32_t c1, double p0, double p1, double p2) {
+    (void)f20_accel_push(A, FASCON_ACCEL_OP_ELEM2 | (id & 0xFFu), c0, c1, p0, p1, p2);
+}
+/* 1 本の読み出し（MEASURE / DETECT / HOMODYNE）: 積んで列を送り、値を読む。チャネルは RESET で返す（次の送信に乗る）
+ * reading one channel (MEASURE / DETECT / HOMODYNE): queue it, send the queue, read the value; the channel goes back with a
+ * RESET (in the next batch) */
+static inline FASCON_MAYBE_UNUSED double f20_accel_read(F20AccelArena *A, uint32_t kind, uint32_t ch, double param) {
+    const uint32_t k = f20_accel_push(A, kind, ch, 0u, param, 0.0, 0.0);
+    f20_accel_flush(A);
+    const double v = A->q->out[k];
+    (void)f20_accel_push(A, FASCON_ACCEL_OP_RESET, ch, 0u, 0.0, 0.0, 0.0);
+    f20_accel_unmap(A, ch, 1u);
+    return v;
+}
+/* レジスタ・光バスの読み出し（count は 64 本まで）: count 個を 1 回の送信に入れ、チャネル i の結果をビット i に（量子は 1、光は
+ * 光子が 1 つ以上で立つ）。そのあと release_range で返す / reading a register / bus (count is at most 64): count reads go into
+ * one batch and the result of channel i lands in bit i (set for 1 on quantum, for one photon or more on photonic); then
+ * release_range gives the channels back */
+static inline FASCON_MAYBE_UNUSED uint64_t f20_accel_read_bus(F20AccelArena *A, uint32_t kind, uint32_t base, uint32_t count) {
+    f20_accel_ready(A);
+    if (A->q->len + count > FASCON2_ACCEL_QUEUE) f20_accel_flush(A);
+    const uint32_t k0 = A->q->len;
+    for (uint32_t i = 0u; i < count; i++) (void)f20_accel_push(A, kind, base + i, 0u, 0.0, 0.0, 0.0);
+    f20_accel_flush(A);
+    uint64_t bits = 0u;
+    for (uint32_t i = 0u; i < count && i < 64u; i++) bits |= (uint64_t)(A->q->out[k0 + i] > 0.5) << i;
+    A->hooks->release_range(A->domain, A->id, base, count);
+    f20_accel_unmap(A, base, count);
+    return bits;
+}
+/* 返す（測らない・検出しない）: 1 本なら RESET を積むだけ、レジスタ・光バスは列を送ってから release_range / giving back
+ * without reading: one channel only queues a RESET; a register / bus sends the queue first, then release_range */
+static inline FASCON_MAYBE_UNUSED void f20_accel_release(F20AccelArena *A, uint32_t base, uint32_t count) {
+    if (count == 1u) {
+        (void)f20_accel_push(A, FASCON_ACCEL_OP_RESET, base, 0u, 0.0, 0.0, 0.0);
+    } else {
+        f20_accel_ready(A);
+        f20_accel_flush(A);
+        A->hooks->release_range(A->domain, A->id, base, count);
+    }
+    f20_accel_unmap(A, base, count);
+}
+/* 回路・メッシュのバッチ実行: 列を送ってから出す（順序を保つ） / a batch run: sent after the queue (keeping the order) */
+static inline FASCON_MAYBE_UNUSED uint64_t f20_accel_dispatch(F20AccelArena *A, uint32_t kernel, uint32_t batch) {
+    f20_accel_ready(A);
+    f20_accel_flush(A);
+    uint64_t fence = 0u;
+    if (A->hooks->dispatch(A->domain, A->id, kernel, batch, &fence) != 0) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "photonic / quantum: the batch run cannot be queued");
+    return fence;
+}
+static inline FASCON_MAYBE_UNUSED int f20_accel_poll(F20AccelArena *A, uint64_t fence) { return fence == 0u || A->hooks->poll(fence) != 0; }
+static inline FASCON_MAYBE_UNUSED void f20_accel_wait(F20AccelArena *A, uint64_t fence) {
+    f20_accel_flush(A);
+    if (fence != 0u) A->hooks->wait(fence);
+}
+/* 関数の中の bind_spe: ここから自動タイリングを使う（タイルの設定を列の順に送る） / bind_spe inside a function: tiling is on
+ * from here (the tile settings go out in queue order) */
+static inline FASCON_MAYBE_UNUSED void f20_accel_bind(F20AccelArena *A) {
+    if (A->tile && A->ready) return;
+    A->tile = 1u;
+    if (A->ready) {
+        f20_accel_tile_cmd(A);
+    } else {
+        f20_accel_ready(A);
+    }
+}
+#endif /* FASCON2_RT_IMPLEMENTATION */
+#endif /* FASCON2_ACCEL */
+#endif /* FASCON2_SPE || FASCON2_ACCEL */
 /* ───── --target hpc: 計算ノードの形・ピン留め・NUMA の固定（FASCON2_HPC のときだけ） / --target hpc: the compute node's
  *       shape, pinning and NUMA binding (only under FASCON2_HPC)
  *

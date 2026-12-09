@@ -249,6 +249,28 @@ fn parse_opts(args: &[String]) -> Opts {
                 let v = val();
                 universal::QPU_OFF.store(matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no" | "stub"), std::sync::atomic::Ordering::Relaxed);
             }
+            // `--spe=off` / `--photonic=off` / `--quantum=off`: spe_arena・photonic_arena・quantum_arena をスタブで動かす（装置の層
+            // fascon_plat_spe_* / fascon_plat_accel_* を呼ばない。F2713 / F2723 / F2733 の警告）
+            // `--spe=off` / `--photonic=off` / `--quantum=off`: run spe_arena / photonic_arena / quantum_arena on stubs (no call to
+            // the device layer fascon_plat_spe_* / fascon_plat_accel_*; the F2713 / F2723 / F2733 warnings)
+            "--spe=off" => universal::SPE_OFF.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--spe=on" => universal::SPE_OFF.store(false, std::sync::atomic::Ordering::Relaxed),
+            "--spe" => {
+                let v = val();
+                universal::SPE_OFF.store(off_word(&v), std::sync::atomic::Ordering::Relaxed);
+            }
+            "--photonic=off" => universal::PHOTONIC_OFF.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--photonic=on" => universal::PHOTONIC_OFF.store(false, std::sync::atomic::Ordering::Relaxed),
+            "--photonic" => {
+                let v = val();
+                universal::PHOTONIC_OFF.store(off_word(&v), std::sync::atomic::Ordering::Relaxed);
+            }
+            "--quantum=off" => universal::QUANTUM_OFF.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--quantum=on" => universal::QUANTUM_OFF.store(false, std::sync::atomic::Ordering::Relaxed),
+            "--quantum" => {
+                let v = val();
+                universal::QUANTUM_OFF.store(off_word(&v), std::sync::atomic::Ordering::Relaxed);
+            }
             "--reframing" => {
                 let v = val();
                 o.reframing = Some(!matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "fascon" | "false" | "0" | "no"));
@@ -393,6 +415,17 @@ fn help(lang: Lang) {
   --qpu=off                qpu_arena をスタブで動かす（状態ベクトルのシミュレータも QPU も使わず fascon_plat_qpu_* を呼ばない。
                            ゲートは何もせず、測定はいつも 0。F2733 の警告。FASCON_QPU=off でも同じ）。fascon run の実行時:
                            FASCON_QPU_SEED = 測定の乱数の種、FASCON_QPU_LIB = 計算を任せる共有ライブラリ（.so / .dylib / .dll）
+  --spe=off                spe_arena をスタブで動かす（仮想 SPE へ出さず、呼んだコアがメインメモリの上で逐次に走らせる。
+                           fascon_plat_spe_* を呼ばない。F2713 の警告。FASCON_SPE=off でも同じ）。fascon run の実行時:
+                           FASCON_SPE_WORKERS = 仮想 SPE の数（既定: 論理 CPU の数、最大 8）、FASCON_SPE_LIB = 外部の SPE エンジン
+  --photonic=off           photonic_arena をスタブで動かす（素子は何もせず、検出は 0。fascon_plat_accel_* を呼ばない。F2723 の警告。
+                           FASCON_PHOTONIC=off でも同じ）。fascon run の実行時: FASCON_PHOTONIC_SEED = 検出の乱数の種、
+                           FASCON_PHOTONIC_CUTOFF = Fock の段の数（既定 4）、FASCON_PHOTONIC_LIB = 光のプラグイン
+  --quantum=off            quantum_arena をスタブで動かす（ゲートは何もせず、測定は 0。fascon_plat_accel_* を呼ばない。F2733 の
+                           警告。FASCON_QUANTUM=off でも同じ。qpu_arena の --qpu=off とは別）。fascon run の実行時:
+                           FASCON_QPU_SEED = 測定の乱数の種、FASCON_ACCEL_MAX_CELL_BITS = もつれたセルの上限（既定 20 ビット）、
+                           FASCON_QPU_LIB = 量子のプラグイン（共通 ABI、include/fascon_accel_abi.h）、FASCON_ACCEL_STATS=1 =
+                           セル・タイリングの数を終了時に出す
   --cpu <native|baseline>  fascon run: この PC の CPU 向けに C をコンパイルする（-march=native / -mcpu=native、既定: native）
   --target <x86_64|aarch64|portable>
                            I/O ポート（port_io）の形: x86_64 = in / out 命令、aarch64 = コンパイラが MMIO へ写す（既定: portable = 両方を #if で）
@@ -465,6 +498,19 @@ Common options:
                            gates do nothing and measurements always give 0; the F2733 warning; FASCON_QPU=off does the same).
                            At run time of fascon run: FASCON_QPU_SEED = the seed of measurements, FASCON_QPU_LIB = a shared
                            library (.so / .dylib / .dll) that takes over the work
+  --spe=off                run spe_arena on a stub (no virtual SPE: the calling core runs kernels one by one in main memory;
+                           no fascon_plat_spe_* call; the F2713 warning; FASCON_SPE=off does the same). At run time of fascon
+                           run: FASCON_SPE_WORKERS = the number of virtual SPEs (default: logical CPUs, at most 8),
+                           FASCON_SPE_LIB = an external SPE engine
+  --photonic=off           run photonic_arena on a stub (elements do nothing, detections give 0; no fascon_plat_accel_* call;
+                           the F2723 warning; FASCON_PHOTONIC=off does the same). At run time of fascon run:
+                           FASCON_PHOTONIC_SEED = the seed of detections, FASCON_PHOTONIC_CUTOFF = Fock levels (default 4),
+                           FASCON_PHOTONIC_LIB = a photonic plugin
+  --quantum=off            run quantum_arena on a stub (gates do nothing, measurements give 0; no fascon_plat_accel_* call; the
+                           F2733 warning; FASCON_QUANTUM=off does the same; separate from --qpu=off of qpu_arena). At run time
+                           of fascon run: FASCON_QPU_SEED = the seed of measurements, FASCON_ACCEL_MAX_CELL_BITS = the limit of
+                           an entangled cell (default 20 bits), FASCON_QPU_LIB = a quantum plugin (the common ABI,
+                           include/fascon_accel_abi.h), FASCON_ACCEL_STATS=1 = print cell and tiling counts at exit
   --cpu <native|baseline>  fascon run: compile the C for this PC's CPU (-march=native / -mcpu=native, default: native)
   --target <x86_64|aarch64|portable>
                            the form of I/O ports (port_io): x86_64 = in / out instructions, aarch64 = remapped to MMIO by the
@@ -889,6 +935,11 @@ fn quiet_broken_pipe() {
     }));
 }
 
+/// 「止める」を表す値か（off / false / 0 / no / stub） / whether a value means "turn off" (off / false / 0 / no / stub)
+fn off_word(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no" | "stub")
+}
+
 fn main() {
     // FASCON_GC=off（VS Code の設定・CI から）は --gc=off と同じ / FASCON_GC=off (from VS Code settings or CI) equals --gc=off
     if std::env::var("FASCON_GC").map_or(false, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no")) {
@@ -902,6 +953,13 @@ fn main() {
     // FASCON_QPU=off は --qpu=off と同じ / FASCON_QPU=off equals --qpu=off
     if std::env::var("FASCON_QPU").map_or(false, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no" | "stub")) {
         universal::QPU_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // FASCON_SPE=off / FASCON_PHOTONIC=off / FASCON_QUANTUM=off は --spe=off / --photonic=off / --quantum=off と同じ
+    // FASCON_SPE=off / FASCON_PHOTONIC=off / FASCON_QUANTUM=off equal --spe=off / --photonic=off / --quantum=off
+    for (var, flag) in [("FASCON_SPE", &universal::SPE_OFF), ("FASCON_PHOTONIC", &universal::PHOTONIC_OFF), ("FASCON_QUANTUM", &universal::QUANTUM_OFF)] {
+        if std::env::var(var).map_or(false, |v| off_word(&v)) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     if std::env::var("FASCON_FAST_MATH").map_or(false, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")) {
         universal::FAST_MATH.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1203,6 +1261,15 @@ fn main() {
                 let circ = std::path::Path::new(&path).with_extension("qpu.c");
                 if circ.is_file() && cm.c.as_deref().map_or(false, |c| c.contains("#define FASCON2_QPU 1")) {
                     extra.push(circ);
+                }
+                // 光・量子の回路とメッシュ: ソースの隣の `<名前>.accel.c`（FASCON_QUANTUM_CIRCUIT(番号) / FASCON_OPT_MESH(番号)
+                // で登録）を一緒にビルドする（--photonic=off / --quantum=off でも: スタブの上で走る）
+                // photonic / quantum circuits and meshes: `<name>.accel.c` next to the source (registered with
+                // FASCON_QUANTUM_CIRCUIT(id) / FASCON_OPT_MESH(id)) is built along (with --photonic=off / --quantum=off too:
+                // they run on the stub)
+                let accel = std::path::Path::new(&path).with_extension("accel.c");
+                if accel.is_file() && cm.c.as_deref().map_or(false, |c| c.contains("#define FASCON2_ACCEL 1")) {
+                    extra.push(accel);
                 }
                 // 32 ビットの CPU（--target i686 / armv7）: その CPU の C コンパイラ（cc -m32 / ARM のクロス）で作り、必要なら
                 // qemu-arm の上で動かす / a 32-bit CPU (--target i686 / armv7): built with that CPU's C compiler (cc -m32 /

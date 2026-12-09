@@ -628,7 +628,7 @@ impl<'a, 'p> Cg<'a, 'p> {
 
     /// qpu_arena を使うか / whether the program has a qpu_arena
     fn uses_qpu(&self) -> bool {
-        self.s.t.arenas.iter().any(|a| a.qpu)
+        self.s.t.arenas.iter().any(|a| a.qpu && !a.accel())
     }
 
     fn uses_float(&self) -> bool {
@@ -653,11 +653,11 @@ impl<'a, 'p> Cg<'a, 'p> {
             Ty::Id(a) => format!("Id_{}", self.s.t.arenas[*a].name),
             Ty::Dma(a) => format!("Dma_{}", self.s.t.arenas[*a].name),
             Ty::Float(f) => f.name().to_string(),
-            Ty::GpuBuf(a) => format!("GpuBuf_{}", self.s.t.arenas[*a].name),
-            Ty::GpuFence(a) => format!("GpuFence_{}", self.s.t.arenas[*a].name),
-            Ty::Qubit(a) => format!("Qubit_{}", self.s.t.arenas[*a].name),
-            Ty::QReg(a, n) => format!("QReg{}_{}", n, self.s.t.arenas[*a].name),
-            Ty::QpuFence(a) => format!("QpuFence_{}", self.s.t.arenas[*a].name),
+            Ty::GpuBuf(a) => format!("{}_{}", if self.s.t.arenas[*a].spe { "SpeBuf" } else { "GpuBuf" }, self.s.t.arenas[*a].name),
+            Ty::GpuFence(a) => format!("{}_{}", if self.s.t.arenas[*a].spe { "SpeFence" } else { "GpuFence" }, self.s.t.arenas[*a].name),
+            Ty::Qubit(a) => format!("{}_{}", if self.s.t.arenas[*a].photonic { "OptMode" } else { "Qubit" }, self.s.t.arenas[*a].name),
+            Ty::QReg(a, n) => format!("{}{}_{}", if self.s.t.arenas[*a].photonic { "OptBus" } else { "QReg" }, n, self.s.t.arenas[*a].name),
+            Ty::QpuFence(a) => format!("{}_{}", if self.s.t.arenas[*a].photonic { "OptFence" } else { "QpuFence" }, self.s.t.arenas[*a].name),
             Ty::Array(e, n) => format!("arr{}_{}", n, self.mangle(e)),
             Ty::Ref(_, i) => format!("Ref_{}", self.mangle(i)),
             Ty::Fn(ps, r) => format!("Fn{}_{}_{}", ps.len(), ps.iter().map(|p| self.mangle(p)).collect::<Vec<_>>().join("_"), self.mangle(r)),
@@ -813,7 +813,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             if self.s.process_arenas.contains(&ai) {
                 a = self.gen_process_cols(ai, a);
             }
-            if self.smp_on() && !self.s.t.arenas[ai].shared && !self.s.t.arenas[ai].dma && !self.s.t.arenas[ai].gpu && !self.s.t.arenas[ai].qpu {
+            if self.smp_on() && !self.s.t.arenas[ai].shared && !self.s.t.arenas[ai].dma && !self.s.t.arenas[ai].gpu && !self.s.t.arenas[ai].qpu && !self.s.t.arenas[ai].spe {
                 // マルチコア: ふつうのアリーナはコアごとに 1 つの実体（TLS）。アクセスのコードは 1 コアのときと同じで、ロックも
                 // アトミック命令も入らない
                 // multi-core: a plain arena has one instance per core (TLS); the access code is the single-core code, with no
@@ -939,7 +939,7 @@ impl<'a, 'p> Cg<'a, 'p> {
         // handles are move-only. Gates and measurements are put into the command queue of the runtime (F20QpuQueue) and sent to
         // the device together with fascon_plat_qpu_flush_batch at measure, measure_reg, reclaim_wait and when the queue is
         // full. Batch circuit runs leave a ticket [number 32 | index 32] in a job table (number % JOBS)
-        let qpus: Vec<usize> = (0..self.s.t.arenas.len()).filter(|&a| self.s.t.arenas[a].qpu).collect();
+        let qpus: Vec<usize> = (0..self.s.t.arenas.len()).filter(|&a| self.s.t.arenas[a].qpu && !self.s.t.arenas[a].accel()).collect();
         for (qi, &ai) in qpus.iter().enumerate() {
             let n = self.s.t.arenas[ai].name.clone();
             let id = self.id_name(ai);
@@ -1004,6 +1004,11 @@ impl<'a, 'p> Cg<'a, 'p> {
                 c1 = c1
             );
         }
+        // Cell・光・量子の拡張（2026-12）: spe_arena / photonic_arena / quantum_arena の実行層（静的な表・列・ローカルストア）
+        // the Cell, photonic and quantum extensions (December 2026): the runtime of spe_arena / photonic_arena /
+        // quantum_arena (static tables, queues and local stores)
+        let (accel_part, accel_tail) = self.gen_accel_arenas();
+        arenas.push_str(&accel_part);
         // --target hpc: コアの入口で 1 回、このコアを物理コアへピン留めし、コアごとのメモリ（コアごとのアリーナ・コアの
         // 文脈・既定の own ヒープ）をこのコアの NUMA ノードへ固定する（fascon_plat_* だけを呼ぶ）
         // --target hpc: once at each core's entry, pin the core to a physical core and bind its per-core memory (per-core
@@ -1012,7 +1017,7 @@ impl<'a, 'p> Cg<'a, 'p> {
             let smp = self.smp_on();
             let mut binds = String::new();
             for a in &self.s.t.arenas {
-                let percore = !a.shared && !a.dma && !a.gpu && !a.qpu;
+                let percore = !a.shared && !a.dma && !a.gpu && !a.qpu && !a.spe;
                 // 1 コアのプログラムではどの表もコア 0 のもの / in a one-core program every table belongs to core 0
                 if percore || !smp {
                     // #[numa_node(n)] の表は main が固定する / tables with #[numa_node(n)] are bound by main
@@ -1157,6 +1162,28 @@ impl<'a, 'p> Cg<'a, 'p> {
                 let _ = writeln!(out, "#define FASCON2_QPU_OFF 1 /* {} */", self.c("--qpu=off: QPU にもシミュレータにも出さないスタブ（fascon_plat_qpu_* を呼ばない。ゲートは何もせず、測定は 0）", "--qpu=off: a stub that goes neither to a QPU nor to the simulator (no fascon_plat_qpu_* calls; gates do nothing, measurements give 0)"));
             }
         }
+        // Cell・光・量子の拡張（2026-12） / the Cell, photonic and quantum extensions (December 2026)
+        if self.s.t.arenas.iter().any(|a| a.spe) {
+            let _ = writeln!(out, "#define FASCON2_SPE 1 /* {} */", self.c("spe_arena を使う: チャンクを DMA の形でローカルストアへ写し、仮想 SPE で走らせる（fascon_plat_spe_* だけを通す）", "uses spe_arena: chunks are copied into local stores in the DMA model and run on virtual SPEs (through fascon_plat_spe_* only)"));
+            if crate::universal::SPE_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = writeln!(out, "#define FASCON2_SPE_OFF 1 /* {} */", self.c("--spe=off: SPE へ出さず、メインメモリの上で呼んだコアが逐次に走らせる", "--spe=off: nothing goes to an SPE; the calling core runs the kernels one by one in main memory"));
+            }
+        }
+        if self.s.t.arenas.iter().any(|a| a.accel()) {
+            let _ = writeln!(out, "#define FASCON2_ACCEL 1 /* {} */", self.c("photonic_arena / quantum_arena を使う: 共通プラグイン ABI（fascon_plat_accel_*）だけを通す", "uses photonic_arena / quantum_arena: through the common plugin ABI (fascon_plat_accel_*) only"));
+            if self.s.t.arenas.iter().any(|a| a.photonic) {
+                let _ = writeln!(out, "#define FASCON2_PHOTONIC 1");
+                if crate::universal::PHOTONIC_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = writeln!(out, "#define FASCON2_PHOTONIC_OFF 1 /* {} */", self.c("--photonic=off: 光のスタブ（素子は何もせず、検出は 0）", "--photonic=off: the photonic stub (elements do nothing, detections give 0)"));
+                }
+            }
+            if self.s.t.arenas.iter().any(|a| a.quantum) {
+                let _ = writeln!(out, "#define FASCON2_QUANTUM 1");
+                if crate::universal::QUANTUM_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = writeln!(out, "#define FASCON2_QUANTUM_OFF 1 /* {} */", self.c("--quantum=off: 量子のスタブ（ゲートは何もせず、測定は 0）", "--quantum=off: the quantum stub (gates do nothing, measurements give 0)"));
+                }
+            }
+        }
         if self.uses_float() {
             let _ = writeln!(out, "#define FASCON2_FLOAT 1 /* {} */", self.c("f32 / f64 を使う: IEEE-754 の演算をそのまま（FMA への縮約なし）、整数への変換は飽和、出力は往復できる最短の 10 進", "uses f32 / f64: IEEE-754 arithmetic as written (no contraction into FMA), saturating conversion to integers, output as the shortest decimal that reads back"));
         }
@@ -1259,6 +1286,10 @@ impl<'a, 'p> Cg<'a, 'p> {
             out.push_str(&protos);
             out.push('\n');
         }
+        if !accel_tail.is_empty() {
+            let _ = writeln!(out, "/* ───── {} ───── */", self.c("仮想 SPE の DMA の踏み台（spe_arena の dispatch）", "DMA trampolines of the virtual SPEs (spe_arena dispatch)"));
+            out.push_str(&accel_tail);
+        }
         out.push_str(&self.glue_out);
         out.push_str(&gc_block);
         out.push_str(&bodies);
@@ -1295,7 +1326,7 @@ impl<'a, 'p> Cg<'a, 'p> {
         );
         let mut arows = Vec::new();
         for a in &self.s.t.arenas {
-            if self.smp_on() && !a.shared && !a.gpu && !a.qpu {
+            if self.smp_on() && !a.shared && !a.gpu && !a.qpu && !a.spe {
                 continue; // コアごとの実体は番地が 1 つではない / a per-core instance has no single address
             }
             arows.push(format!(
@@ -1407,13 +1438,22 @@ impl<'a, 'p> Cg<'a, 'p> {
         }
         let ret = self.cty(&f.ret);
         let mut ps = Vec::new();
-        for p in &f.params {
+        // #[spe_kernel]: チャンクのポインタは restrict（ローカルストアの 1 つのバッファだけを指す） / #[spe_kernel]: the chunk
+        // pointer is restrict (it points to one local-store buffer only)
+        let kernel = self.s.spe_kernels.contains(&fi);
+        for (k, p) in f.params.iter().enumerate() {
             let n = sanitize(&p.name);
-            ps.push(self.cdecl(&p.ty, &n));
+            match &p.ty {
+                Ty::Ref(true, inner) if kernel && k == 0 => {
+                    let it = self.cty(inner);
+                    ps.push(format!("{} *F20_RESTRICT {}", it, n));
+                }
+                _ => ps.push(self.cdecl(&p.ty, &n)),
+            }
         }
         let params = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
         // generic-os: コールバックの候補（値として使われた関数）の入口に BTI c / BTI c at the entry of callback candidates
-        let bti = if self.o.profile == crate::target::Profile::GenericOs && self.s.fn_value_sites.iter().any(|(g, _, _)| *g == fi) { "F20_BTI_C " } else { "" };
+        let bti = if self.o.profile == crate::target::Profile::GenericOs && self.s.fn_value_sites.iter().any(|(g, _, _)| *g == fi) { "F20_BTI_C " } else if kernel { "F20_SPE_KERNEL " } else { "" };
         if ret.ends_with('*') {
             format!("{}{}{}({})", bti, ret, name, params)
         } else {

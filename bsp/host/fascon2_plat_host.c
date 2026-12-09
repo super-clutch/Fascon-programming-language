@@ -1196,6 +1196,1954 @@ void fascon_plat_qpu_wait(uint64_t fence) {
 }
 #endif
 
+/* ───── Cell 理論（spe_arena）・光（photonic_arena）・量子（quantum_arena）の PC の実装（2026-12） / the PC implementation of
+ *       the Cell-theory (spe_arena), photonic (photonic_arena) and quantum (quantum_arena) extensions ─────
+ * 共通プラグイン ABI（include/fascon_accel_abi.h）の組み込みの実装。依存なし（C ライブラリの数学関数も使わない）。
+ * the built-in implementation of the common plugin ABI (include/fascon_accel_abi.h); no dependencies (not even the math
+ * functions of the C library).
+ *
+ * 1. 仮想 SPE の溜まり: ワーカースレッド（FASCON_SPE_WORKERS、既定は論理 CPU の数で 1〜8 本）が FIFO から仕事を取る。
+ *    spe_arena の dispatch は生成 C の DMA の踏み台（ローカルストアへの get → カーネル → put）をそのまま走らせる。引換券は
+ *    1 から増える番号で、終えた番号を release で書き、poll は acquire で読む。自動タイリングの仕事（下の 4）は各ワーカーが
+ *    自分の静的なローカルストア 2 面（128 バイト境界の .bss、HOST_ACC_LS_MAX = 256 KiB ずつ）へ写して走らせる。表の
+ *    裏の面へ次のチャンクを get してから表の面を計算して put する（ダブルバッファリング。PC の写しは同期だが、順序は Cell
+ *    の SPE と同じ）
+ *    the virtual-SPE pool: worker threads (FASCON_SPE_WORKERS, by default the number of logical CPUs, 1 to 8) take work
+ *    from a FIFO. An spe_arena dispatch runs the DMA trampoline of the generated C as it is (get into a local store ->
+ *    kernel -> put). A fence is a number counting from 1; finished numbers are stored with release and poll loads them
+ *    with acquire. Automatic-tiling work (4 below) is copied into each worker's own two static local stores (.bss on a
+ *    128-byte boundary, HOST_ACC_LS_MAX = 256 KiB each): the next chunk is fetched into the back buffer before the front
+ *    buffer is computed and put back (double buffering; the PC copies synchronously, in the same order as a Cell SPE)
+ * 2. 量子（quantum_arena）: 動的なセル分割（Connected-Component Partitioning）の状態ベクトル。2^N を最初から持たず、量子ビット
+ *    ごとに複素振幅 2 個の独立なセルで始め、2 量子ビットのゲートが別々のセルにまたがるときだけテンソル積で結ぶ。測定と
+ *    リセットは射影で崩したうえで、その量子ビットをセルから外す。1 つのセルの上限は FASCON_ACCEL_MAX_CELL_BITS（既定 20
+ *    ビット = 振幅 2^20 個、16 MiB）。乱数は FASCON_QPU_SEED で固定できる
+ *    quantum (quantum_arena): a state vector with dynamic cell partitioning (connected-component partitioning). Instead of
+ *    holding 2^N amplitudes from the start, every qubit starts as an independent cell of two complex amplitudes; cells are
+ *    joined by a tensor product only when a two-qubit gate spans two of them. Measurement and reset collapse by
+ *    projection and then take the qubit out of its cell. One cell holds at most FASCON_ACCEL_MAX_CELL_BITS (20 bits =
+ *    2^20 amplitudes, 16 MiB by default). FASCON_QPU_SEED fixes the randomness
+ * 3. 光（photonic_arena）: 光モードごとのセル。真空とコヒーレント状態は複素振幅 α だけで持ち、線形光学（位相・変位・
+ *    ビームスプリッタ・MZI）はその場で α を写す（何本のモードでも積の状態のまま）。単一光子などの非古典の光がビーム
+ *    スプリッタで混ざるときだけ、光子数の基底（モードごとに FASCON_PHOTONIC_CUTOFF 段、既定 4 = 0〜3 個）の Fock セルへ結ぶ。
+ *    検出（光子数・ホモダイン）と遮断は射影で崩してからモードを外す。乱数は FASCON_PHOTONIC_SEED で固定
+ *    photonic (photonic_arena): one cell per optical mode. The vacuum and coherent states are held as their complex
+ *    amplitude α, and linear optics (phase, displacement, beam splitter, MZI) maps α in place (any number of modes stays a
+ *    product state). Only when non-classical light such as single photons meets a beam splitter are modes joined into a
+ *    Fock cell in the photon-number basis (FASCON_PHOTONIC_CUTOFF levels per mode, 4 = 0 to 3 photons by default).
+ *    Detection (photon number, homodyne) and quench collapse by projection, then take the mode out. FASCON_PHOTONIC_SEED
+ *    fixes the randomness
+ * 4. bind_spe の自動タイリング（TILE のコマンドを受けた表）: 量子はローカルストア / 16 バイト個の振幅（下位
+ *    log2(LS / 16) ビット）のチャンクに収まる連続したゲートを融合し（Gate Fusion）、上位ビットのチャンクを並列に流す。光は
+ *    dispatch_mvm の Clements メッシュ（fascon_accel_job_mvm）を、空間モードの区画（両側に光錐の分を重ねる）× メッシュの深さ
+ *    のタイル × 波長（WDM）のチャンクに分けて並列に流す。FASCON_ACCEL_STATS=1 で終了時に数を出す
+ *    automatic tiling of bind_spe (a table that received the TILE command): quantum gates that stay inside a chunk of
+ *    local store / 16 bytes amplitudes (the low log2(LS / 16) bits) are fused (gate fusion) and the chunks of the high
+ *    bits run in parallel. On the photonic side the Clements meshes of dispatch_mvm (fascon_accel_job_mvm) run split into
+ *    spatial mode blocks (overlapped by the light cone on both sides) x mesh-depth tiles x wavelength (WDM) chunks, in
+ *    parallel. FASCON_ACCEL_STATS=1 prints the counts at exit
+ * 5. プラグイン: FASCON_PHOTONIC_LIB / FASCON_QPU_LIB（fascon_plat_accel_init / flush_batch / release_range）と FASCON_SPE_LIB
+ *    （fascon_plat_spe_dispatch / poll / wait）の共有ライブラリを実行時に読み込む。fascon_accel_plugin_abi_version() が 1
+ *    でないもの・関数が足りないものは理由を出して止まる（黙って組み込みに戻ると量子ビットの数などが変わるので）。回路・
+ *    メッシュのバッチ実行は組み込みのエンジンで走る
+ *    plugins: shared libraries named by FASCON_PHOTONIC_LIB / FASCON_QPU_LIB (fascon_plat_accel_init / flush_batch /
+ *    release_range) and FASCON_SPE_LIB (fascon_plat_spe_dispatch / poll / wait) are loaded at run time. A library whose
+ *    fascon_accel_plugin_abi_version() is not 1, or that lacks functions, stops the run with the reason (falling back to
+ *    the built-in engine silently would change the number of qubits and more). Batch runs of circuits and meshes stay on
+ *    the built-in engines */
+#if (defined(FASCON2_SPE) && !defined(F20_SPE_STUB)) || defined(F20_ACCEL_LIVE)
+#include <time.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <pthread.h>
+#include <unistd.h>
+#endif
+#ifndef HOST_ACC_LS_MAX
+#define HOST_ACC_LS_MAX 262144u /* ワーカーごとのローカルストア 1 面（バイト。Cell の SPE と同じ 256 KiB） / one local store per worker (bytes) */
+#endif
+#define HOST_ACC_WORKERS_MAX 8u
+#define HOST_ACC_TASKS 256u
+#define HOST_ACC_SPE_RING 256u
+
+/* ── 錠・条件変数 / locks, condition variables ── */
+#if defined(_WIN32)
+static SRWLOCK host_acc_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE host_acc_work = CONDITION_VARIABLE_INIT, host_acc_done = CONDITION_VARIABLE_INIT;
+#define HOST_ACC_LOCK() AcquireSRWLockExclusive(&host_acc_lock)
+#define HOST_ACC_UNLOCK() ReleaseSRWLockExclusive(&host_acc_lock)
+#define HOST_ACC_WAIT(cv) SleepConditionVariableSRW(&(cv), &host_acc_lock, INFINITE, 0)
+#define HOST_ACC_BROADCAST(cv) WakeAllConditionVariable(&(cv))
+#else
+static pthread_mutex_t host_acc_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t host_acc_work = PTHREAD_COND_INITIALIZER, host_acc_done = PTHREAD_COND_INITIALIZER;
+#define HOST_ACC_LOCK() pthread_mutex_lock(&host_acc_lock)
+#define HOST_ACC_UNLOCK() pthread_mutex_unlock(&host_acc_lock)
+#define HOST_ACC_WAIT(cv) pthread_cond_wait(&(cv), &host_acc_lock)
+#define HOST_ACC_BROADCAST(cv) pthread_cond_broadcast(&(cv))
+#endif
+
+/* 共有ライブラリの関数を 1 つ引く（無ければ NULL） / look up one function of a shared library (NULL when missing) */
+#if defined(_WIN32)
+typedef HMODULE host_acc_lib;
+static host_acc_lib host_acc_open(const char *path) { return LoadLibraryA(path); }
+static FASCON_MAYBE_UNUSED void (*host_acc_sym(host_acc_lib h, const char *name))(void) { return (void (*)(void))GetProcAddress(h, name); }
+static const char *host_acc_dlerror(void) { return "LoadLibraryA failed"; }
+#else
+typedef void *host_acc_lib;
+static host_acc_lib host_acc_open(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
+static FASCON_MAYBE_UNUSED void (*host_acc_sym(host_acc_lib h, const char *name))(void) {
+    void *p = dlsym(h, name);
+    void (*f)(void) = NULL;
+    memcpy(&f, &p, sizeof f < sizeof p ? sizeof f : sizeof p);
+    return f;
+}
+static const char *host_acc_dlerror(void) {
+    const char *why = dlerror();
+    return why != NULL ? why : "unknown error";
+}
+#endif
+uint32_t fascon_accel_plugin_abi_version(void) { return FASCON_ACCEL_ABI_VERSION; }
+static int host_acc_stats(void) {
+    const char *e = getenv("FASCON_ACCEL_STATS");
+    return e != NULL && *e != '\0' && *e != '0';
+}
+
+/* ── 仮想 SPE の溜まり / the virtual-SPE pool ──
+ * 仕事は 2 種類: kind 0 = spe_arena の dispatch（1 つのチャンク）、kind 1 = 並列 for の担当（group の項目を next から
+ * 取れるだけ取り、get / run / put をダブルバッファで回す）。呼んだ側は項目を走らせない（ローカルストアはワーカーだけが
+ * 持つ）
+ * two kinds of task: kind 0 = an spe_arena dispatch (one chunk), kind 1 = a share of a parallel for (takes items of the
+ * group from next while there are any, cycling get / run / put with double buffering). Callers never run items (only
+ * workers own local stores) */
+typedef struct host_acc_group host_acc_group;
+typedef struct {
+    uint32_t kind;
+    void (*fn)(void *, uint64_t);
+    void *ptr;
+    uint64_t arg;
+    uint64_t seq;          /* SPE の dispatch の番号 / the number of an SPE dispatch */
+    host_acc_group *group; /* 並列 for / a parallel for */
+} host_acc_task;
+struct host_acc_group {
+    void (*get)(void *ctx, unsigned char *ls, uint64_t i); /* メインメモリ → ローカルストア / main memory -> local store */
+    void (*run)(void *ctx, unsigned char *ls, uint64_t i); /* ローカルストアの上で計算 / compute on the local store */
+    void (*put)(void *ctx, unsigned char *ls, uint64_t i); /* ローカルストア → メインメモリ / local store -> main memory */
+    void *ctx;
+    uint64_t n;
+    uint64_t next;   /* 次の項目（不可分に増やす） / the next item (atomically incremented) */
+    uint32_t active; /* 終わっていない担当（錠の中で減らす） / shares not finished (decremented under the lock) */
+};
+static host_acc_task host_acc_q[HOST_ACC_TASKS];
+static uint32_t host_acc_head, host_acc_tail; /* [head, tail) が積んだ仕事 / [head, tail) are queued tasks */
+static uint32_t host_acc_nworkers;
+static int host_acc_started;
+static uint64_t host_acc_spe_issued;                   /* SPE の dispatch の数 = 最後の引換券 / SPE dispatches = the last fence */
+static uint64_t host_acc_spe_done[HOST_ACC_SPE_RING];  /* 番号 % RING の場所に、終えた仕事の番号 / finished job numbers at number % RING */
+static uint64_t host_acc_spe_pending;                  /* まだ終わらない SPE の仕事 / SPE jobs not finished yet */
+static uint64_t host_acc_groups, host_acc_items;       /* 並列 for と項目の数（FASCON_ACCEL_STATS） / parallel fors and items */
+static __thread uint32_t host_acc_worker_id;
+static __thread int host_acc_busy; /* このスレッドが仕事を走らせている（終了時の待ちを飛ばす） / this thread is running work (exit skips the wait) */
+/* ワーカーごとのローカルストア 2 面。128 バイト境界の静的な配列（.bss。触ったページだけが実メモリになる） / two local
+ * stores per worker; static 128-byte-aligned arrays (.bss; only touched pages become real memory) */
+static __attribute__((aligned(128))) unsigned char host_acc_ls[HOST_ACC_WORKERS_MAX][2][HOST_ACC_LS_MAX];
+
+static void host_acc_run_group(host_acc_group *g) {
+    unsigned char *front = host_acc_ls[host_acc_worker_id][0], *back = host_acc_ls[host_acc_worker_id][1];
+    uint64_t i = __atomic_fetch_add(&g->next, 1u, __ATOMIC_RELAXED);
+    if (i < g->n) g->get(g->ctx, front, i);
+    while (i < g->n) {
+        /* 次のチャンクを裏の面へ取ってから、表の面を計算して書き戻す / fetch the next chunk into the back buffer, then compute
+         * the front buffer and write it back */
+        const uint64_t j = __atomic_fetch_add(&g->next, 1u, __ATOMIC_RELAXED);
+        if (j < g->n) g->get(g->ctx, back, j);
+        g->run(g->ctx, front, i);
+        g->put(g->ctx, front, i);
+        unsigned char *t = front;
+        front = back;
+        back = t;
+        i = j;
+    }
+}
+static void host_acc_run_task(host_acc_task *t) {
+    host_acc_busy = 1;
+    if (t->kind == 0u) {
+        t->fn(t->ptr, t->arg);
+        host_acc_busy = 0;
+        HOST_ACC_LOCK();
+        __atomic_store_n(&host_acc_spe_done[t->seq % HOST_ACC_SPE_RING], t->seq, __ATOMIC_RELEASE);
+        host_acc_spe_pending--;
+        HOST_ACC_BROADCAST(host_acc_done);
+        HOST_ACC_UNLOCK();
+    } else {
+        host_acc_run_group(t->group);
+        host_acc_busy = 0;
+        HOST_ACC_LOCK();
+        t->group->active--;
+        HOST_ACC_BROADCAST(host_acc_done);
+        HOST_ACC_UNLOCK();
+    }
+}
+#if defined(_WIN32)
+static DWORD WINAPI host_acc_thread(LPVOID p)
+#else
+static void *host_acc_thread(void *p)
+#endif
+{
+    host_acc_worker_id = (uint32_t)(uintptr_t)p;
+    for (;;) {
+        HOST_ACC_LOCK();
+        while (host_acc_head == host_acc_tail) HOST_ACC_WAIT(host_acc_work);
+        host_acc_task t = host_acc_q[host_acc_head % HOST_ACC_TASKS];
+        host_acc_head++;
+        HOST_ACC_BROADCAST(host_acc_done); /* 列に空きができた / room in the queue */
+        HOST_ACC_UNLOCK();
+        host_acc_run_task(&t);
+    }
+#if defined(_WIN32)
+    return 0;
+#else
+    return NULL;
+#endif
+}
+static uint32_t host_acc_cpus(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (uint32_t)si.dwNumberOfProcessors;
+#else
+    const long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (uint32_t)n : 1u;
+#endif
+}
+/* 終了時: 積んだ SPE の仕事を終えてから（仕事の中からの終了・パニックなら待たない） / at exit: finish the queued SPE jobs first
+ * (no wait when the exit or panic comes from inside a job) */
+static void host_acc_drain(void) {
+    if (host_acc_busy) return;
+    HOST_ACC_LOCK();
+    while (host_acc_spe_pending != 0u) HOST_ACC_WAIT(host_acc_done);
+    HOST_ACC_UNLOCK();
+}
+static void host_acc_pool_report(void) {
+    if (!host_acc_stats()) return;
+    HOST_ACC_LOCK();
+    fprintf(stderr, "[host] virtual SPEs: %u worker(s) with 2 x %u B local stores each; %llu spe dispatch(es), %llu tiled run(s) of %llu chunk(s)\n", (unsigned)host_acc_nworkers, (unsigned)HOST_ACC_LS_MAX, (unsigned long long)host_acc_spe_issued, (unsigned long long)host_acc_groups, (unsigned long long)host_acc_items);
+    HOST_ACC_UNLOCK();
+}
+static void host_acc_pool_start(void) {
+    if (__atomic_load_n(&host_acc_started, __ATOMIC_ACQUIRE)) return;
+    HOST_ACC_LOCK();
+    if (!host_acc_started) {
+        uint32_t n = host_acc_cpus();
+        const char *e = getenv("FASCON_SPE_WORKERS");
+        if (e != NULL && *e != '\0') n = (uint32_t)strtoul(e, NULL, 10);
+        if (n < 1u) n = 1u;
+        if (n > HOST_ACC_WORKERS_MAX) n = HOST_ACC_WORKERS_MAX;
+        host_acc_nworkers = n;
+        for (uint32_t w = 0u; w < n; w++) {
+#if defined(_WIN32)
+            HANDLE th = CreateThread(NULL, 0, host_acc_thread, (LPVOID)(uintptr_t)w, 0, NULL);
+            if (th == NULL) fascon_plat_kernel_panic(FASCON_PANIC_SPE, "spe: cannot create a virtual-SPE worker thread");
+            CloseHandle(th);
+#else
+            pthread_t th;
+            if (pthread_create(&th, NULL, host_acc_thread, (void *)(uintptr_t)w) != 0) fascon_plat_kernel_panic(FASCON_PANIC_SPE, "spe: cannot create a virtual-SPE worker thread");
+            pthread_detach(th);
+#endif
+        }
+        atexit(host_acc_pool_report); /* 後に登録した drain が先に走る / drain, registered later, runs first */
+        atexit(host_acc_drain);
+        __atomic_store_n(&host_acc_started, 1, __ATOMIC_RELEASE);
+    }
+    HOST_ACC_UNLOCK();
+}
+/* 錠を持って呼ぶ: 仕事を積む（満杯なら空くまで待つ） / call with the lock held: queue a task (wait for room when full) */
+static void host_acc_put(const host_acc_task *t) {
+    while (host_acc_tail - host_acc_head >= HOST_ACC_TASKS) HOST_ACC_WAIT(host_acc_done);
+    host_acc_q[host_acc_tail % HOST_ACC_TASKS] = *t;
+    host_acc_tail++;
+    HOST_ACC_BROADCAST(host_acc_work);
+}
+/* 並列 for: 項目 0..n-1 を get / run / put で。ワーカーの数だけ担当を積み、全部終わるまで待つ / a parallel for: items 0..n-1
+ * through get / run / put; queues one share per worker and waits until all are done */
+static FASCON_MAYBE_UNUSED void host_acc_parallel(uint64_t n, void (*get)(void *, unsigned char *, uint64_t), void (*run)(void *, unsigned char *, uint64_t), void (*put)(void *, unsigned char *, uint64_t), void *ctx) {
+    if (n == 0u) return;
+    host_acc_pool_start();
+    host_acc_group g = { get, run, put, ctx, n, 0u, 0u };
+    const uint32_t shares = n < (uint64_t)host_acc_nworkers ? (uint32_t)n : host_acc_nworkers;
+    HOST_ACC_LOCK();
+    g.active = shares;
+    host_acc_groups++;
+    host_acc_items += n;
+    for (uint32_t k = 0u; k < shares; k++) {
+        host_acc_task t = { 1u, NULL, NULL, 0u, 0u, &g };
+        host_acc_put(&t);
+    }
+    while (g.active != 0u) HOST_ACC_WAIT(host_acc_done);
+    HOST_ACC_UNLOCK();
+}
+
+/* ───────────── 仮想 SPE（spe_arena の dispatch） / virtual SPEs (spe_arena dispatch) ───────────── */
+#if defined(FASCON2_SPE) && !defined(F20_SPE_STUB)
+typedef int (*host_spe_dispatch_fn)(uint32_t, uint32_t, void (*)(void *, uint64_t), void *, size_t, uint64_t, uint64_t *);
+typedef int (*host_spe_poll_fn)(uint64_t);
+typedef void (*host_spe_wait_fn)(uint64_t);
+static struct {
+    int checked, on;
+    host_spe_dispatch_fn dispatch;
+    host_spe_poll_fn poll;
+    host_spe_wait_fn wait;
+} host_spe_be;
+/* FASCON_SPE_LIB: 外部の SPE エンジン（FPGA・スーパーコンピュータの分散エンジンなど）を読み込む（最初の dispatch で 1 回）
+ * FASCON_SPE_LIB: load an external SPE engine (an FPGA, a distributed supercomputer engine, ...) once, at the first dispatch */
+static void host_spe_load(void) {
+    if (__atomic_load_n(&host_spe_be.checked, __ATOMIC_ACQUIRE)) return;
+    HOST_ACC_LOCK();
+    if (!host_spe_be.checked) {
+        const char *path = getenv("FASCON_SPE_LIB");
+        if (path != NULL && *path != '\0') {
+            host_acc_lib h = host_acc_open(path);
+            if (h == NULL) {
+                fprintf(stderr, "[host] spe: cannot load FASCON_SPE_LIB=%s: %s\n", path, host_acc_dlerror());
+                fascon_plat_kernel_panic(FASCON_PANIC_SPE, "spe: the library of FASCON_SPE_LIB could not be loaded");
+            }
+            uint32_t (*ver)(void) = (uint32_t (*)(void))host_acc_sym(h, "fascon_accel_plugin_abi_version");
+            host_spe_be.dispatch = (host_spe_dispatch_fn)host_acc_sym(h, "fascon_plat_spe_dispatch");
+            host_spe_be.poll = (host_spe_poll_fn)host_acc_sym(h, "fascon_plat_spe_poll");
+            host_spe_be.wait = (host_spe_wait_fn)host_acc_sym(h, "fascon_plat_spe_wait");
+            if (ver == NULL || ver() != FASCON_ACCEL_ABI_VERSION || host_spe_be.dispatch == NULL || host_spe_be.poll == NULL || host_spe_be.wait == NULL) {
+                fprintf(stderr, "[host] spe: FASCON_SPE_LIB=%s must export fascon_accel_plugin_abi_version (returning %u), fascon_plat_spe_dispatch, fascon_plat_spe_poll and fascon_plat_spe_wait\n", path, (unsigned)FASCON_ACCEL_ABI_VERSION);
+                fascon_plat_kernel_panic(FASCON_PANIC_SPE, "spe: the library of FASCON_SPE_LIB lacks functions or has another ABI version");
+            }
+            host_spe_be.on = 1;
+            fprintf(stderr, "[host] spe: FASCON_SPE_LIB=%s (spe_arena chunks go to this library)\n", path);
+        }
+        __atomic_store_n(&host_spe_be.checked, 1, __ATOMIC_RELEASE);
+    }
+    HOST_ACC_UNLOCK();
+}
+int fascon_plat_spe_dispatch(uint32_t arena_id, uint32_t slot_idx, void (*kernel_fn)(void *, uint64_t), void *main_mem_ptr, size_t chunk_bytes, uint64_t arg, uint64_t *out_fence) {
+    host_spe_load();
+    if (host_spe_be.on) return host_spe_be.dispatch(arena_id, slot_idx, kernel_fn, main_mem_ptr, chunk_bytes, arg, out_fence);
+    (void)arena_id;
+    (void)slot_idx;
+    (void)chunk_bytes;
+    host_acc_pool_start();
+    HOST_ACC_LOCK();
+    /* 番号の輪の場所の前の持ち主（番号 - RING）が終わるまで待つ（poll が取り違えないように） / wait until the previous owner
+     * of the ring entry (number - RING) has finished, so poll never mistakes one for the other */
+    while (host_acc_spe_issued >= HOST_ACC_SPE_RING && __atomic_load_n(&host_acc_spe_done[(host_acc_spe_issued + 1u) % HOST_ACC_SPE_RING], __ATOMIC_ACQUIRE) + HOST_ACC_SPE_RING < host_acc_spe_issued + 1u) HOST_ACC_WAIT(host_acc_done);
+    const uint64_t seq = ++host_acc_spe_issued;
+    host_acc_spe_pending++;
+    host_acc_task t = { 0u, kernel_fn, main_mem_ptr, arg, seq, NULL };
+    host_acc_put(&t);
+    HOST_ACC_UNLOCK();
+    *out_fence = seq;
+    return 0;
+}
+int fascon_plat_spe_poll(uint64_t fence) {
+    if (host_spe_be.on) return host_spe_be.poll(fence);
+    return __atomic_load_n(&host_acc_spe_done[fence % HOST_ACC_SPE_RING], __ATOMIC_ACQUIRE) >= fence;
+}
+void fascon_plat_spe_wait(uint64_t fence) {
+    if (host_spe_be.on) {
+        host_spe_be.wait(fence);
+        return;
+    }
+    if (fascon_plat_spe_poll(fence)) return;
+    HOST_ACC_LOCK();
+    while (__atomic_load_n(&host_acc_spe_done[fence % HOST_ACC_SPE_RING], __ATOMIC_ACQUIRE) < fence) HOST_ACC_WAIT(host_acc_done);
+    HOST_ACC_UNLOCK();
+}
+#endif /* FASCON2_SPE */
+
+/* ───────────── 光・量子のエンジン（photonic_arena / quantum_arena） / the photonic and quantum engines ───────────── */
+#if defined(F20_ACCEL_LIVE)
+#define HOST_ACC_ARENAS 32u
+#define HOST_ACC_NONE 0xFFFFFFFFu
+#define HOST_ACC_JOBBUF 64u
+
+/* ── 乱数と数学（C ライブラリを使わない: OS・CPU が違っても同じビット） / randomness and math (no C library: the same bits
+ *    on every OS and CPU) ── */
+static uint64_t host_acc_next(uint64_t *s) {
+    uint64_t z = (*s += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+static double host_acc_uniform(uint64_t *s) { return (double)(host_acc_next(s) >> 11) * (1.0 / 9007199254740992.0); }
+static double host_acc_sqrt(double x) {
+    if (!(x > 0.0)) return 0.0;
+    double y = x, scale = 1.0;
+    while (y > 4.0) {
+        y *= 0.25;
+        scale *= 2.0;
+    }
+    while (y < 0.25) {
+        y *= 4.0;
+        scale *= 0.5;
+    }
+    double g = 0.5 * (y + 1.0);
+    for (int k = 0; k < 8; k++) g = 0.5 * (g + y / g);
+    return g * scale;
+}
+static void host_acc_sincos(double x, double *s, double *c) {
+    const double two_pi = 6.283185307179586476925, half_pi = 1.570796326794896619231;
+    if (!(x == x) || x > 1e15 || x < -1e15) {
+        *s = 0.0;
+        *c = 1.0;
+        return;
+    }
+    double k = x / two_pi;
+    k = (double)(int64_t)(k + (k >= 0.0 ? 0.5 : -0.5));
+    const double y = x - k * two_pi;
+    const double q = y / half_pi;
+    const int64_t n = (int64_t)(q + (q >= 0.0 ? 0.5 : -0.5));
+    const double t = y - (double)n * half_pi, t2 = t * t;
+    double ss = t, cc = 1.0, term = t;
+    for (int i = 1; i <= 11; i++) {
+        term *= -t2 / (double)((2 * i) * (2 * i + 1));
+        ss += term;
+    }
+    term = 1.0;
+    for (int i = 1; i <= 11; i++) {
+        term *= -t2 / (double)((2 * i - 1) * (2 * i));
+        cc += term;
+    }
+    switch ((int)(((n % 4) + 4) % 4)) {
+    case 0: *s = ss; *c = cc; break;
+    case 1: *s = cc; *c = -ss; break;
+    case 2: *s = -ss; *c = -cc; break;
+    default: *s = -cc; *c = ss; break;
+    }
+}
+/* e^x（ln 2 で縮めてからテイラー級数） / e^x (reduced by ln 2, then a Taylor series) */
+static double host_acc_exp(double x) {
+    if (x < -745.0) return 0.0;
+    if (x > 709.0) x = 709.0;
+    const double ln2 = 0.6931471805599453094172;
+    const double kf = (double)(int64_t)(x / ln2 + (x >= 0.0 ? 0.5 : -0.5));
+    const double r = x - kf * ln2;
+    double sum = 1.0, term = 1.0;
+    for (int n = 1; n < 22; n++) {
+        term *= r / (double)n;
+        sum += term;
+    }
+    for (int64_t k = (int64_t)kf; k > 0; k--) sum *= 2.0;
+    for (int64_t k = (int64_t)kf; k < 0; k++) sum *= 0.5;
+    return sum;
+}
+/* ln x（x = m · 2^e、ln m = 2 artanh((m - 1) / (m + 1))） / ln x */
+static double host_acc_log(double x) {
+    if (!(x > 0.0)) return -745.0;
+    const double ln2 = 0.6931471805599453094172;
+    int e = 0;
+    while (x > 1.4142135623730951) {
+        x *= 0.5;
+        e++;
+    }
+    while (x < 0.7071067811865476) {
+        x *= 2.0;
+        e--;
+    }
+    const double t = (x - 1.0) / (x + 1.0), t2 = t * t;
+    double sum = 0.0, p = t;
+    for (int n = 0; n < 30; n++) {
+        sum += p / (double)(2 * n + 1);
+        p *= t2;
+    }
+    return 2.0 * sum + (double)e * ln2;
+}
+/* 標準正規分布の 1 つ（ボックス＝ミュラー） / one standard normal sample (Box-Muller) */
+static double host_acc_gauss(uint64_t *rng) {
+    const double u1 = host_acc_uniform(rng), u2 = host_acc_uniform(rng);
+    double s, c;
+    host_acc_sincos(6.283185307179586 * u2, &s, &c);
+    return host_acc_sqrt(-2.0 * host_acc_log(u1 > 0.0 ? u1 : 1e-300)) * c;
+}
+static uint64_t host_acc_seed_of(const char *env) {
+    const char *e = getenv(env);
+    if (e != NULL && *e != '\0') return (uint64_t)strtoull(e, NULL, 0);
+    uint64_t s = 0u;
+#if !defined(_WIN32)
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f != NULL) {
+        if (fread(&s, sizeof s, 1, f) != 1) s = 0u;
+        fclose(f);
+    }
+#else
+    LARGE_INTEGER pc;
+    QueryPerformanceCounter(&pc);
+    s = (uint64_t)pc.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 32);
+#endif
+    return s ^ (uint64_t)time(NULL) * 0x9E3779B97F4A7C15ull ^ (uint64_t)clock();
+}
+static uint32_t host_acc_env_u32(const char *name, uint32_t def, uint32_t lo, uint32_t hi) {
+    const char *e = getenv(name);
+    uint32_t v = (e != NULL && *e != '\0') ? (uint32_t)strtoul(e, NULL, 10) : def;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
+/* 1 つのセルの上限（ビット）と光の段の数（環境変数は最初に 1 回だけ読む） / the cell limit (bits) and the photonic levels
+ * (environment variables are read once) */
+static uint32_t host_acc_max_cell_bits(void) {
+    static uint32_t v;
+    uint32_t x = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (x == 0u) {
+        x = host_acc_env_u32("FASCON_ACCEL_MAX_CELL_BITS", 20u, 2u, 28u);
+        __atomic_store_n(&v, x, __ATOMIC_RELAXED);
+    }
+    return x;
+}
+static uint32_t host_opt_cut(void) {
+    static uint32_t v;
+    uint32_t x = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (x == 0u) {
+        x = host_acc_env_u32("FASCON_PHOTONIC_CUTOFF", 4u, 2u, 16u);
+        __atomic_store_n(&v, x, __ATOMIC_RELAXED);
+    }
+    return x;
+}
+
+/* ── 表の状態 / table state ── */
+typedef struct {
+    uint32_t nq;      /* 量子ビットの数 / qubits */
+    uint32_t live;
+    double *re, *im;  /* 2^nq 個 / 2^nq each */
+    uint32_t *qubit;  /* ビット b の量子ビット（チャネル） / the qubit (channel) of bit b */
+} host_qcell;
+typedef struct {
+    uint8_t kind;    /* 0 = 真空、1 = コヒーレント（α）、2 = Fock のセルの一員 / 0 = vacuum, 1 = coherent (α), 2 = member of a Fock cell */
+    double are, aim; /* α */
+} host_omode;
+typedef struct {
+    uint32_t nm;     /* モードの数 / modes */
+    uint32_t live;
+    double *re, *im; /* D^nm 個（位置 k のモードの桁 = (i / D^k) % D） / D^nm each (the digit of the mode at position k) */
+    uint32_t *mode;  /* 位置 k のモード / the mode at position k */
+} host_ocell;
+typedef struct {
+    int used;
+    uint16_t domain;
+    uint32_t capacity;
+    uint32_t *cell_of; /* チャネル → セル（HOST_ACC_NONE = セル無し: |0> / 真空・コヒーレント） / channel -> cell (NONE = no cell) */
+    uint32_t *pos_of;  /* チャネル → セルの中のビット・桁の位置 / channel -> its bit / digit position in the cell */
+    host_omode *mode;  /* 光のモード / photonic modes */
+    host_qcell *qc;    /* 量子のセル / quantum cells */
+    host_ocell *oc;    /* 光の Fock セル / photonic Fock cells */
+    uint32_t ncells, cap_cells;
+    uint64_t rng;
+    /* bind_spe */
+    int tile;
+    uint32_t tile_ls, tile_lanes;
+    /* 数（FASCON_ACCEL_STATS） / counts */
+    uint64_t flushes, cmds, fused, runs, chunks, merges, splits, maxcell, mvms;
+    uint32_t mvm_b, mvm_t, mvm_w, mvm_modes;
+} host_acc_arena;
+static host_acc_arena host_acc_tab[2][HOST_ACC_ARENAS]; /* [domain - 1][arena_id] */
+
+/* ── プラグイン（FASCON_PHOTONIC_LIB / FASCON_QPU_LIB） / plugins ── */
+typedef void (*host_acc_init_fn)(uint16_t, uint32_t, uint32_t);
+typedef void (*host_acc_flush_fn)(uint16_t, uint32_t, const f20_accel_cmd_t *, uint32_t, double *);
+typedef void (*host_acc_release_fn)(uint16_t, uint32_t, uint32_t, uint32_t);
+static struct {
+    int checked, on;
+    host_acc_init_fn init;
+    host_acc_flush_fn flush_batch;
+    host_acc_release_fn release_range;
+} host_acc_be[2];
+static void host_acc_load(uint16_t domain) {
+    const uint32_t d = domain - 1u;
+    if (__atomic_load_n(&host_acc_be[d].checked, __ATOMIC_ACQUIRE)) return;
+    HOST_ACC_LOCK();
+    if (!host_acc_be[d].checked) {
+        const char *var = domain == FASCON_ACCEL_DOMAIN_PHOTONIC ? "FASCON_PHOTONIC_LIB" : "FASCON_QPU_LIB";
+        const char *path = getenv(var);
+        if (path != NULL && *path != '\0') {
+            host_acc_lib h = host_acc_open(path);
+            if (h == NULL) {
+                fprintf(stderr, "[host] accel: cannot load %s=%s: %s\n", var, path, host_acc_dlerror());
+                fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: the plugin library could not be loaded");
+            }
+            uint32_t (*ver)(void) = (uint32_t (*)(void))host_acc_sym(h, "fascon_accel_plugin_abi_version");
+            host_acc_be[d].init = (host_acc_init_fn)host_acc_sym(h, "fascon_plat_accel_init");
+            host_acc_be[d].flush_batch = (host_acc_flush_fn)host_acc_sym(h, "fascon_plat_accel_flush_batch");
+            host_acc_be[d].release_range = (host_acc_release_fn)host_acc_sym(h, "fascon_plat_accel_release_range");
+            if (ver == NULL || ver() != FASCON_ACCEL_ABI_VERSION || host_acc_be[d].init == NULL || host_acc_be[d].flush_batch == NULL || host_acc_be[d].release_range == NULL) {
+                fprintf(stderr, "[host] accel: %s=%s must export fascon_accel_plugin_abi_version (returning %u), fascon_plat_accel_init, fascon_plat_accel_flush_batch and fascon_plat_accel_release_range\n", var, path, (unsigned)FASCON_ACCEL_ABI_VERSION);
+                fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: the plugin library lacks functions or has another ABI version");
+            }
+            host_acc_be[d].on = 1;
+            fprintf(stderr, "[host] accel: %s=%s (%s channels, elements and reads go to this library)\n", var, path, domain == FASCON_ACCEL_DOMAIN_PHOTONIC ? "photonic" : "quantum");
+        }
+        __atomic_store_n(&host_acc_be[d].checked, 1, __ATOMIC_RELEASE);
+    }
+    HOST_ACC_UNLOCK();
+}
+
+static void *host_acc_calloc(size_t n, size_t sz) {
+    void *p = calloc(n == 0u ? 1u : n, sz);
+    if (p == NULL) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: out of memory for a cell");
+    return p;
+}
+static void host_acc_arena_open(host_acc_arena *A, uint16_t domain, uint32_t capacity, uint64_t seed) {
+    memset(A, 0, sizeof *A);
+    A->used = 1;
+    A->domain = domain;
+    A->capacity = capacity;
+    A->cell_of = (uint32_t *)host_acc_calloc(capacity, sizeof(uint32_t));
+    A->pos_of = (uint32_t *)host_acc_calloc(capacity, sizeof(uint32_t));
+    for (uint32_t c = 0u; c < capacity; c++) A->cell_of[c] = HOST_ACC_NONE;
+    A->cap_cells = capacity;
+    if (domain == FASCON_ACCEL_DOMAIN_QUANTUM) {
+        A->qc = (host_qcell *)host_acc_calloc(capacity, sizeof(host_qcell));
+    } else {
+        A->oc = (host_ocell *)host_acc_calloc(capacity, sizeof(host_ocell));
+        A->mode = (host_omode *)host_acc_calloc(capacity, sizeof(host_omode));
+    }
+    A->rng = seed;
+}
+static host_acc_arena *host_acc_get(uint16_t domain, uint32_t arena_id) {
+    if ((domain != FASCON_ACCEL_DOMAIN_PHOTONIC && domain != FASCON_ACCEL_DOMAIN_QUANTUM) || arena_id >= HOST_ACC_ARENAS) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: an unknown domain or table number (the built-in engine holds 32 tables per domain)");
+    host_acc_arena *A = &host_acc_tab[domain - 1u][arena_id];
+    if (!A->used) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: a table used before fascon_plat_accel_init");
+    return A;
+}
+static uint32_t host_acc_new_cell(host_acc_arena *A) {
+    for (uint32_t c = 0u; c < A->ncells; c++) {
+        if (A->domain == FASCON_ACCEL_DOMAIN_QUANTUM ? !A->qc[c].live : !A->oc[c].live) return c;
+    }
+    if (A->ncells == A->cap_cells) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: too many cells");
+    return A->ncells++;
+}
+static void host_acc_report_all(void);
+
+void fascon_plat_accel_init(uint16_t domain, uint32_t arena_id, uint32_t capacity) {
+    if (domain != FASCON_ACCEL_DOMAIN_PHOTONIC && domain != FASCON_ACCEL_DOMAIN_QUANTUM) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: an unknown domain");
+    host_acc_load(domain);
+    if (host_acc_be[domain - 1u].on) {
+        host_acc_be[domain - 1u].init(domain, arena_id, capacity);
+        return;
+    }
+    if (arena_id >= HOST_ACC_ARENAS) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: an unknown table number (the built-in engine holds 32 tables per domain)");
+    host_acc_arena *A = &host_acc_tab[domain - 1u][arena_id];
+    if (A->used) return;
+    const uint64_t seed = host_acc_seed_of(domain == FASCON_ACCEL_DOMAIN_PHOTONIC ? "FASCON_PHOTONIC_SEED" : "FASCON_QPU_SEED");
+    host_acc_arena_open(A, domain, capacity, seed + 0x632BE59BD9B4E019ull * (uint64_t)(arena_id + 1u));
+    static int reported;
+    HOST_ACC_LOCK();
+    if (!reported && host_acc_stats()) {
+        reported = 1;
+        atexit(host_acc_report_all);
+    }
+    HOST_ACC_UNLOCK();
+}
+
+/* ═══════ 量子のセル分割エンジン / the quantum cell-partitioning engine ═══════ */
+/* 1 量子ビットのゲートの 2x2（行優先の複素数: m[0..3] = 実部、m[4..7] = 虚部） / the 2x2 of a one-qubit gate (row-major
+ * complex: m[0..3] real parts, m[4..7] imaginary parts) */
+static int host_q_matrix(uint32_t id, double p0, double p1, double p2, double m[8]) {
+    const double r2 = 0.70710678118654752440;
+    double s, c;
+    for (int k = 0; k < 8; k++) m[k] = 0.0;
+    switch (id) {
+    case FASCON_QUANTUM_H: m[0] = r2; m[1] = r2; m[2] = r2; m[3] = -r2; return 1;
+    case FASCON_QUANTUM_X: m[1] = 1.0; m[2] = 1.0; return 1;
+    case FASCON_QUANTUM_Y: m[5] = -1.0; m[6] = 1.0; return 1;
+    case FASCON_QUANTUM_Z: m[0] = 1.0; m[3] = -1.0; return 1;
+    case FASCON_QUANTUM_S: m[0] = 1.0; m[7] = 1.0; return 1;
+    case FASCON_QUANTUM_SDG: m[0] = 1.0; m[7] = -1.0; return 1;
+    case FASCON_QUANTUM_T: m[0] = 1.0; m[3] = r2; m[7] = r2; return 1;
+    case FASCON_QUANTUM_TDG: m[0] = 1.0; m[3] = r2; m[7] = -r2; return 1;
+    case FASCON_QUANTUM_RX: host_acc_sincos(p0 * 0.5, &s, &c); m[0] = c; m[3] = c; m[5] = -s; m[6] = -s; return 1;
+    case FASCON_QUANTUM_RY: host_acc_sincos(p0 * 0.5, &s, &c); m[0] = c; m[1] = -s; m[2] = s; m[3] = c; return 1;
+    case FASCON_QUANTUM_RZ: host_acc_sincos(p0 * 0.5, &s, &c); m[0] = c; m[4] = -s; m[3] = c; m[7] = s; return 1;
+    case FASCON_QUANTUM_P: host_acc_sincos(p0, &s, &c); m[0] = 1.0; m[3] = c; m[7] = s; return 1;
+    case FASCON_QUANTUM_U3: {
+        /* U3(θ, φ, λ) = [[cos θ/2, -e^(iλ) sin θ/2], [e^(iφ) sin θ/2, e^(i(φ+λ)) cos θ/2]] */
+        double st, ct, sp, cp, sl, cl, spl, cpl;
+        host_acc_sincos(p0 * 0.5, &st, &ct);
+        host_acc_sincos(p1, &sp, &cp);
+        host_acc_sincos(p2, &sl, &cl);
+        host_acc_sincos(p1 + p2, &spl, &cpl);
+        m[0] = ct;
+        m[1] = -cl * st;
+        m[5] = -sl * st;
+        m[2] = cp * st;
+        m[6] = sp * st;
+        m[3] = cpl * ct;
+        m[7] = spl * ct;
+        return 1;
+    }
+    default: return 0;
+    }
+}
+/* 2 量子ビットのゲート: 制御つきの 2x2（CX = X、CY = Y、CZ = Z、CP = P(θ)、CRZ = RZ(θ)）。SWAP は別 / two-qubit gates: a
+ * controlled 2x2 (CX = X, CY = Y, CZ = Z, CP = P(θ), CRZ = RZ(θ)); SWAP is separate */
+static int host_q_ctrl(uint32_t id, double p0, double m[8]) {
+    switch (id) {
+    case FASCON_QUANTUM_CX: return host_q_matrix(FASCON_QUANTUM_X, 0.0, 0.0, 0.0, m);
+    case FASCON_QUANTUM_CY: return host_q_matrix(FASCON_QUANTUM_Y, 0.0, 0.0, 0.0, m);
+    case FASCON_QUANTUM_CZ: return host_q_matrix(FASCON_QUANTUM_Z, 0.0, 0.0, 0.0, m);
+    case FASCON_QUANTUM_CP: return host_q_matrix(FASCON_QUANTUM_P, p0, 0.0, 0.0, m);
+    case FASCON_QUANTUM_CRZ: return host_q_matrix(FASCON_QUANTUM_RZ, p0, 0.0, 0.0, m);
+    default: return 0;
+    }
+}
+/* 量子ビット q のセル（無ければ |0> の 1 量子ビットのセルを作る） / the cell of qubit q (a one-qubit cell in |0> is made when
+ * there is none) */
+static uint32_t host_q_cell(host_acc_arena *A, uint32_t q) {
+    if (q >= A->capacity) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "quantum: a channel outside the table");
+    if (A->cell_of[q] != HOST_ACC_NONE) return A->cell_of[q];
+    const uint32_t c = host_acc_new_cell(A);
+    host_qcell *C = &A->qc[c];
+    C->nq = 1u;
+    C->live = 1u;
+    C->re = (double *)host_acc_calloc(2u, sizeof(double));
+    C->im = (double *)host_acc_calloc(2u, sizeof(double));
+    C->qubit = (uint32_t *)host_acc_calloc(1u, sizeof(uint32_t));
+    C->re[0] = 1.0;
+    C->qubit[0] = q;
+    A->cell_of[q] = c;
+    A->pos_of[q] = 0u;
+    if (A->maxcell < 1u) A->maxcell = 1u;
+    return c;
+}
+static void host_q_free_cell(host_acc_arena *A, uint32_t c) {
+    host_qcell *C = &A->qc[c];
+    free(C->re);
+    free(C->im);
+    free(C->qubit);
+    memset(C, 0, sizeof *C);
+}
+/* 2 つのセルをテンソル積で 1 つに（b の量子ビットは上位のビットへ） / join two cells by a tensor product (b's qubits go to the
+ * high bits) */
+static uint32_t host_q_merge(host_acc_arena *A, uint32_t a, uint32_t b) {
+    host_qcell *X = &A->qc[a], *Y = &A->qc[b];
+    const uint32_t nq = X->nq + Y->nq;
+    if (nq > host_acc_max_cell_bits()) {
+        fprintf(stderr, "[host] quantum: joining two cells would hold %u entangled qubits (FASCON_ACCEL_MAX_CELL_BITS = %u)\n", (unsigned)nq, (unsigned)host_acc_max_cell_bits());
+        fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "quantum: one entangled cell would exceed FASCON_ACCEL_MAX_CELL_BITS");
+    }
+    const size_t nx = (size_t)1u << X->nq, ny = (size_t)1u << Y->nq;
+    double *re = (double *)host_acc_calloc(nx * ny, sizeof(double)), *im = (double *)host_acc_calloc(nx * ny, sizeof(double));
+    for (size_t j = 0u; j < ny; j++) {
+        for (size_t i = 0u; i < nx; i++) {
+            re[i | (j << X->nq)] = X->re[i] * Y->re[j] - X->im[i] * Y->im[j];
+            im[i | (j << X->nq)] = X->re[i] * Y->im[j] + X->im[i] * Y->re[j];
+        }
+    }
+    uint32_t *qs = (uint32_t *)host_acc_calloc(nq, sizeof(uint32_t));
+    for (uint32_t k = 0u; k < X->nq; k++) qs[k] = X->qubit[k];
+    for (uint32_t k = 0u; k < Y->nq; k++) {
+        qs[X->nq + k] = Y->qubit[k];
+        A->cell_of[Y->qubit[k]] = a;
+        A->pos_of[Y->qubit[k]] = X->nq + k;
+    }
+    free(X->re);
+    free(X->im);
+    free(X->qubit);
+    X->re = re;
+    X->im = im;
+    X->qubit = qs;
+    X->nq = nq;
+    host_q_free_cell(A, b);
+    A->merges++;
+    if (nq > A->maxcell) A->maxcell = nq;
+    return a;
+}
+/* 振幅の配列（長さ len）のビット b に 2x2 を掛ける / apply a 2x2 to bit b of an amplitude array (length len) */
+static void host_q_apply1(double *re, double *im, uint64_t len, uint32_t b, const double m[8]) {
+    const uint64_t s = (uint64_t)1u << b;
+    for (uint64_t i = 0u; i < len; i++) {
+        if (i & s) continue;
+        const uint64_t j = i | s;
+        const double ar = re[i], ai = im[i], br = re[j], bi = im[j];
+        re[i] = m[0] * ar - m[4] * ai + m[1] * br - m[5] * bi;
+        im[i] = m[0] * ai + m[4] * ar + m[1] * bi + m[5] * br;
+        re[j] = m[2] * ar - m[6] * ai + m[3] * br - m[7] * bi;
+        im[j] = m[2] * ai + m[6] * ar + m[3] * bi + m[7] * br;
+    }
+}
+/* 制御ビット c が 1 の振幅だけ、ビット t に 2x2 / a 2x2 on bit t, only for amplitudes whose control bit c is 1 */
+static void host_q_apply_ctrl(double *re, double *im, uint64_t len, uint32_t c, uint32_t t, const double m[8]) {
+    const uint64_t sc = (uint64_t)1u << c, st = (uint64_t)1u << t;
+    for (uint64_t i = 0u; i < len; i++) {
+        if (!(i & sc) || (i & st)) continue;
+        const uint64_t j = i | st;
+        const double ar = re[i], ai = im[i], br = re[j], bi = im[j];
+        re[i] = m[0] * ar - m[4] * ai + m[1] * br - m[5] * bi;
+        im[i] = m[0] * ai + m[4] * ar + m[1] * bi + m[5] * br;
+        re[j] = m[2] * ar - m[6] * ai + m[3] * br - m[7] * bi;
+        im[j] = m[2] * ai + m[6] * ar + m[3] * bi + m[7] * br;
+    }
+}
+static void host_q_apply_swap(double *re, double *im, uint64_t len, uint32_t a, uint32_t b) {
+    const uint64_t sa = (uint64_t)1u << a, sb = (uint64_t)1u << b;
+    for (uint64_t i = 0u; i < len; i++) {
+        if ((i & sa) && !(i & sb)) {
+            const uint64_t j = (i & ~sa) | sb;
+            double t = re[i];
+            re[i] = re[j];
+            re[j] = t;
+            t = im[i];
+            im[i] = im[j];
+            im[j] = t;
+        }
+    }
+}
+/* 1 つのゲート（セルの中のビットで）。融合したタイルの中でも、まるごとのセルでも同じ / one gate (on bits of a cell); the same
+ * for fused tiles and whole cells */
+typedef struct {
+    uint32_t op; /* FASCON_ACCEL_OP_ELEM1 / ELEM2 */
+    uint32_t b0, b1;
+    double m[8];
+    int swap;
+} host_q_gate;
+static void host_q_run(const host_q_gate *g, double *re, double *im, uint64_t len) {
+    if (g->op == FASCON_ACCEL_OP_ELEM1) {
+        host_q_apply1(re, im, len, g->b0, g->m);
+    } else if (g->swap) {
+        host_q_apply_swap(re, im, len, g->b0, g->b1);
+    } else {
+        host_q_apply_ctrl(re, im, len, g->b0, g->b1, g->m);
+    }
+}
+/* タイルのビット数: ローカルストア（バイト）/ 16 バイト（実部と虚部）の 2 の対数。PC のローカルストア 1 面（256 KiB）で抑える
+ * the tile bits: log2 of local store (bytes) / 16 bytes (real and imaginary parts), capped by one PC local store (256 KiB) */
+static uint32_t host_q_tile_bits(const host_acc_arena *A) {
+    uint64_t ls = A->tile_ls;
+    if (ls > HOST_ACC_LS_MAX) ls = HOST_ACC_LS_MAX;
+    uint32_t b = 0u;
+    while (((uint64_t)16u << (b + 1u)) <= ls) b++;
+    return b;
+}
+/* 融合したゲートの列をチャンクごとに: チャンク k（振幅 2^tb 個）をローカルストアへ写し（get）、列をまとめて掛け、書き戻す
+ * （put） / a fused run per chunk: copy chunk k (2^tb amplitudes) into a local store (get), apply the whole run, write it
+ * back (put) */
+typedef struct {
+    host_qcell *C;
+    const host_q_gate *g;
+    uint32_t n;
+    uint32_t tb;
+} host_q_tilejob;
+static void host_q_tile_get(void *ctx, unsigned char *ls, uint64_t k) {
+    const host_q_tilejob *J = (const host_q_tilejob *)ctx;
+    const uint64_t len = (uint64_t)1u << J->tb;
+    double *re = (double *)(void *)ls, *im = re + len;
+    memcpy(re, J->C->re + k * len, (size_t)len * sizeof(double));
+    memcpy(im, J->C->im + k * len, (size_t)len * sizeof(double));
+}
+static void host_q_tile_run(void *ctx, unsigned char *ls, uint64_t k) {
+    const host_q_tilejob *J = (const host_q_tilejob *)ctx;
+    const uint64_t len = (uint64_t)1u << J->tb;
+    double *re = (double *)(void *)ls, *im = re + len;
+    (void)k;
+    for (uint32_t i = 0u; i < J->n; i++) host_q_run(&J->g[i], re, im, len);
+}
+static void host_q_tile_put(void *ctx, unsigned char *ls, uint64_t k) {
+    const host_q_tilejob *J = (const host_q_tilejob *)ctx;
+    const uint64_t len = (uint64_t)1u << J->tb;
+    const double *re = (const double *)(const void *)ls, *im = re + len;
+    memcpy(J->C->re + k * len, re, (size_t)len * sizeof(double));
+    memcpy(J->C->im + k * len, im, (size_t)len * sizeof(double));
+}
+/* セル c にたまった融合の列を流す / flush the fused run pending on cell c */
+static void host_q_fuse_flush(host_acc_arena *A, uint32_t c, host_q_gate *g, uint32_t *n) {
+    if (*n == 0u) return;
+    host_qcell *C = &A->qc[c];
+    host_q_tilejob J = { C, g, *n, host_q_tile_bits(A) };
+    const uint64_t chunks = (uint64_t)1u << (C->nq - J.tb);
+    host_acc_parallel(chunks, host_q_tile_get, host_q_tile_run, host_q_tile_put, &J);
+    A->fused += *n;
+    A->runs++;
+    A->chunks += chunks;
+    *n = 0u;
+}
+/* 測定: 確率 |振幅|^2 で 0 / 1 を選び、射影して正規化し直し、量子ビットをセルから外す（結果どおりの 1 量子ビットのセルへ）。
+ * 射影のあとその量子ビットは基底状態なので、セルは積に分かれる / measurement: pick 0 / 1 with probability |amplitude|^2,
+ * project, renormalize, and take the qubit out of its cell (into a one-qubit cell holding the result); after the
+ * projection the qubit is in a basis state, so the cell factors into a product */
+static uint32_t host_q_measure(host_acc_arena *A, uint32_t q) {
+    const uint32_t c = host_q_cell(A, q);
+    host_qcell *C = &A->qc[c];
+    const uint32_t b = A->pos_of[q];
+    const uint64_t len = (uint64_t)1u << C->nq, s = (uint64_t)1u << b;
+    double p1 = 0.0, tot = 0.0;
+    for (uint64_t i = 0u; i < len; i++) {
+        const double w = C->re[i] * C->re[i] + C->im[i] * C->im[i];
+        tot += w;
+        if (i & s) p1 += w;
+    }
+    const uint32_t m = host_acc_uniform(&A->rng) * tot < p1 ? 1u : 0u;
+    if (C->nq == 1u) {
+        C->re[0] = m ? 0.0 : 1.0;
+        C->im[0] = 0.0;
+        C->re[1] = m ? 1.0 : 0.0;
+        C->im[1] = 0.0;
+        return m;
+    }
+    const double norm = m ? p1 : tot - p1;
+    const double k = norm > 0.0 ? 1.0 / host_acc_sqrt(norm) : 0.0;
+    /* 残りの量子ビット（ビット b を除いて詰める） / the other qubits (packed without bit b) */
+    const uint64_t half = len >> 1;
+    double *re = (double *)host_acc_calloc((size_t)half, sizeof(double)), *im = (double *)host_acc_calloc((size_t)half, sizeof(double));
+    for (uint64_t r = 0u; r < half; r++) {
+        const uint64_t lo = r & (s - 1u), hi = (r & ~(s - 1u)) << 1;
+        const uint64_t i = hi | (m ? s : 0u) | lo;
+        re[r] = C->re[i] * k;
+        im[r] = C->im[i] * k;
+    }
+    free(C->re);
+    free(C->im);
+    C->re = re;
+    C->im = im;
+    for (uint32_t j = b; j + 1u < C->nq; j++) {
+        C->qubit[j] = C->qubit[j + 1u];
+        A->pos_of[C->qubit[j]] = j;
+    }
+    C->nq--;
+    A->cell_of[q] = HOST_ACC_NONE;
+    A->splits++;
+    const uint32_t nc = host_q_cell(A, q);
+    A->qc[nc].re[0] = m ? 0.0 : 1.0;
+    A->qc[nc].re[1] = m ? 1.0 : 0.0;
+    return m;
+}
+/* リセット（返却）: 測ってからセルを捨てる。チャネルは |0>（セル無し）へ / reset (giving back): measure, then drop the cell;
+ * the channel returns to |0> (no cell) */
+static void host_q_reset(host_acc_arena *A, uint32_t q) {
+    if (q >= A->capacity || A->cell_of[q] == HOST_ACC_NONE) return;
+    (void)host_q_measure(A, q);
+    host_q_free_cell(A, A->cell_of[q]);
+    A->cell_of[q] = HOST_ACC_NONE;
+}
+static void host_q_flush(host_acc_arena *A, const f20_accel_cmd_t *cmds, uint32_t len, double *out) {
+    host_q_gate run[64];
+    uint32_t nrun = 0u, run_cell = HOST_ACC_NONE;
+    for (uint32_t k = 0u; k < len; k++) {
+        const f20_accel_cmd_t *x = &cmds[k];
+        const uint32_t kind = FASCON_ACCEL_OP_KIND(x->op), id = FASCON_ACCEL_OP_ID(x->op);
+        out[k] = 0.0;
+        if (kind == FASCON_ACCEL_OP_ELEM1 || kind == FASCON_ACCEL_OP_ELEM2) {
+            uint32_t c = host_q_cell(A, x->ch0);
+            if (kind == FASCON_ACCEL_OP_ELEM2) {
+                if (x->ch0 == x->ch1) fascon_plat_kernel_panic(FASCON_PANIC_QUANTUM_SELF, "quantum: a two-qubit gate on a single qubit");
+                const uint32_t c2 = host_q_cell(A, x->ch1);
+                if (c2 != c) {
+                    if (run_cell == c || run_cell == c2) {
+                        host_q_fuse_flush(A, run_cell, run, &nrun);
+                        run_cell = HOST_ACC_NONE;
+                    }
+                    c = host_q_merge(A, c < c2 ? c : c2, c < c2 ? c2 : c);
+                }
+            }
+            host_q_gate g;
+            memset(&g, 0, sizeof g);
+            g.op = kind;
+            g.b0 = A->pos_of[x->ch0];
+            if (kind == FASCON_ACCEL_OP_ELEM1) {
+                if (!host_q_matrix(id, x->param0, x->param1, x->param2, g.m)) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "quantum: an unknown one-qubit gate (gate1 numbers of the built-in engine are 1 to 13)");
+            } else {
+                g.b1 = A->pos_of[x->ch1];
+                if (id == FASCON_QUANTUM_SWAP) {
+                    g.swap = 1;
+                } else if (!host_q_ctrl(id, x->param0, g.m)) {
+                    fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "quantum: an unknown two-qubit gate (gate2 numbers of the built-in engine are 32 to 37)");
+                }
+            }
+            host_qcell *C = &A->qc[c];
+            /* bind_spe: タイル（下位 tb ビット）に収まるゲートはためて融合する / bind_spe: gates inside a tile (the low tb bits)
+             * are gathered and fused */
+            if (A->tile) {
+                const uint32_t tb = host_q_tile_bits(A);
+                const int local = C->nq > tb && g.b0 < tb && (kind == FASCON_ACCEL_OP_ELEM1 || g.b1 < tb);
+                if (local) {
+                    if (run_cell != c || nrun == 64u) {
+                        if (run_cell != HOST_ACC_NONE) host_q_fuse_flush(A, run_cell, run, &nrun);
+                        run_cell = c;
+                    }
+                    run[nrun++] = g;
+                    continue;
+                }
+                if (run_cell == c) {
+                    host_q_fuse_flush(A, run_cell, run, &nrun);
+                    run_cell = HOST_ACC_NONE;
+                }
+            }
+            host_q_run(&g, C->re, C->im, (uint64_t)1u << C->nq);
+            continue;
+        }
+        /* 読み出し・返却・設定の前に、ためた列を流す / flush the pending run before reads, releases and settings */
+        if (run_cell != HOST_ACC_NONE) {
+            host_q_fuse_flush(A, run_cell, run, &nrun);
+            run_cell = HOST_ACC_NONE;
+        }
+        switch (kind) {
+        case FASCON_ACCEL_OP_MEASURE: out[k] = (double)host_q_measure(A, x->ch0); break;
+        case FASCON_ACCEL_OP_RESET: host_q_reset(A, x->ch0); break;
+        case FASCON_ACCEL_OP_TILE:
+            A->tile = 1;
+            A->tile_ls = (uint32_t)x->param0;
+            A->tile_lanes = (uint32_t)x->param1;
+            break;
+        default: fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "quantum: an unknown command in the batch");
+        }
+    }
+    if (run_cell != HOST_ACC_NONE) host_q_fuse_flush(A, run_cell, run, &nrun);
+}
+
+/* ═══════ 光: コヒーレントのモードと Fock のセル / photonic: coherent modes and Fock cells ═══════ */
+static uint64_t host_o_pow(uint32_t d, uint32_t n) {
+    uint64_t v = 1u;
+    while (n-- > 0u) v *= d;
+    return v;
+}
+static double host_o_sqrt_fact(uint32_t n) {
+    double v = 1.0;
+    for (uint32_t k = 2u; k <= n; k++) v *= (double)k;
+    return host_acc_sqrt(v);
+}
+static void host_o_free_cell(host_acc_arena *A, uint32_t c) {
+    host_ocell *C = &A->oc[c];
+    free(C->re);
+    free(C->im);
+    free(C->mode);
+    memset(C, 0, sizeof *C);
+}
+/* モードを 1 モードの Fock セルにする（真空・コヒーレントは光子数の振幅を D 段で打ち切って正規化し直す） / turn a mode into a
+ * one-mode Fock cell (the vacuum or a coherent state, its photon-number amplitudes truncated at D levels and renormalized) */
+static uint32_t host_o_fock(host_acc_arena *A, uint32_t m) {
+    if (A->mode[m].kind == 2u) return A->cell_of[m];
+    const uint32_t D = host_opt_cut();
+    const uint32_t c = host_acc_new_cell(A);
+    host_ocell *C = &A->oc[c];
+    C->nm = 1u;
+    C->live = 1u;
+    C->re = (double *)host_acc_calloc(D, sizeof(double));
+    C->im = (double *)host_acc_calloc(D, sizeof(double));
+    C->mode = (uint32_t *)host_acc_calloc(1u, sizeof(uint32_t));
+    C->mode[0] = m;
+    if (A->mode[m].kind == 1u) {
+        /* |α> ∝ Σ α^n / sqrt(n!) |n> */
+        const double ar = A->mode[m].are, ai = A->mode[m].aim;
+        double pr = 1.0, pi = 0.0, tot = 0.0;
+        for (uint32_t n = 0u; n < D; n++) {
+            const double f = 1.0 / host_o_sqrt_fact(n);
+            C->re[n] = pr * f;
+            C->im[n] = pi * f;
+            tot += C->re[n] * C->re[n] + C->im[n] * C->im[n];
+            const double nr = pr * ar - pi * ai, ni = pr * ai + pi * ar;
+            pr = nr;
+            pi = ni;
+        }
+        const double k = 1.0 / host_acc_sqrt(tot);
+        for (uint32_t n = 0u; n < D; n++) {
+            C->re[n] *= k;
+            C->im[n] *= k;
+        }
+    } else {
+        C->re[0] = 1.0;
+    }
+    A->mode[m].kind = 2u;
+    A->cell_of[m] = c;
+    A->pos_of[m] = 0u;
+    if (A->maxcell < 1u) A->maxcell = 1u;
+    return c;
+}
+static uint32_t host_o_merge(host_acc_arena *A, uint32_t a, uint32_t b) {
+    host_ocell *X = &A->oc[a], *Y = &A->oc[b];
+    const uint32_t D = host_opt_cut();
+    const uint32_t nm = X->nm + Y->nm;
+    uint32_t bits = 0u;
+    while (((uint64_t)1u << bits) < host_o_pow(D, nm)) bits++;
+    if (bits > host_acc_max_cell_bits()) {
+        fprintf(stderr, "[host] photonic: joining two cells would hold %u modes x %u levels = 2^%u amplitudes (FASCON_ACCEL_MAX_CELL_BITS = %u)\n", (unsigned)nm, (unsigned)D, (unsigned)bits, (unsigned)host_acc_max_cell_bits());
+        fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "photonic: one Fock cell would exceed FASCON_ACCEL_MAX_CELL_BITS");
+    }
+    const uint64_t nx = host_o_pow(D, X->nm), ny = host_o_pow(D, Y->nm);
+    double *re = (double *)host_acc_calloc((size_t)(nx * ny), sizeof(double)), *im = (double *)host_acc_calloc((size_t)(nx * ny), sizeof(double));
+    for (uint64_t j = 0u; j < ny; j++) {
+        for (uint64_t i = 0u; i < nx; i++) {
+            re[i + j * nx] = X->re[i] * Y->re[j] - X->im[i] * Y->im[j];
+            im[i + j * nx] = X->re[i] * Y->im[j] + X->im[i] * Y->re[j];
+        }
+    }
+    uint32_t *ms = (uint32_t *)host_acc_calloc(nm, sizeof(uint32_t));
+    for (uint32_t k = 0u; k < X->nm; k++) ms[k] = X->mode[k];
+    for (uint32_t k = 0u; k < Y->nm; k++) {
+        ms[X->nm + k] = Y->mode[k];
+        A->cell_of[Y->mode[k]] = a;
+        A->pos_of[Y->mode[k]] = X->nm + k;
+    }
+    free(X->re);
+    free(X->im);
+    free(X->mode);
+    X->re = re;
+    X->im = im;
+    X->mode = ms;
+    X->nm = nm;
+    host_o_free_cell(A, b);
+    A->merges++;
+    if (nm > A->maxcell) A->maxcell = nm;
+    return a;
+}
+/* ビームスプリッタ BS(θ, φ): a† → c a† + r b†、b† → -r* a† + c b†（c = cos θ、r = e^(iφ) sin θ）。Fock の基底の要素は二項展開で
+ * the beam splitter BS(θ, φ): a† -> c a† + r b†, b† -> -r* a† + c b† (c = cos θ, r = e^(iφ) sin θ); its Fock-basis
+ * elements come from the binomial expansion */
+static void host_o_bs_coeff(uint32_t na, uint32_t nb, double th, double ph, double *cr, double *ci) {
+    double s, c, sp, cp;
+    host_acc_sincos(th, &s, &c);
+    host_acc_sincos(ph, &sp, &cp);
+    const uint32_t N = na + nb;
+    for (uint32_t ma = 0u; ma <= N; ma++) {
+        cr[ma] = 0.0;
+        ci[ma] = 0.0;
+    }
+    const double rr = cp * s, ri = sp * s, qr = -cp * s, qi = sp * s; /* r、-r* / r, -r* */
+    double binom_a = 1.0;
+    for (uint32_t j = 0u; j <= na; j++) {
+        if (j > 0u) binom_a = binom_a * (double)(na - j + 1u) / (double)j;
+        double binom_b = 1.0;
+        for (uint32_t k = 0u; k <= nb; k++) {
+            if (k > 0u) binom_b = binom_b * (double)(nb - k + 1u) / (double)k;
+            /* C(na, j) C(nb, k) c^(j + nb - k) r^(na - j) (-r*)^k */
+            double tr = binom_a * binom_b, ti = 0.0;
+            for (uint32_t x = 0u; x < j + nb - k; x++) tr *= c;
+            for (uint32_t x = 0u; x < na - j; x++) {
+                const double nr = tr * rr - ti * ri, ni = tr * ri + ti * rr;
+                tr = nr;
+                ti = ni;
+            }
+            for (uint32_t x = 0u; x < k; x++) {
+                const double nr = tr * qr - ti * qi, ni = tr * qi + ti * qr;
+                tr = nr;
+                ti = ni;
+            }
+            const uint32_t ma = j + k, mb = N - ma;
+            const double f = host_o_sqrt_fact(ma) * host_o_sqrt_fact(mb) / (host_o_sqrt_fact(na) * host_o_sqrt_fact(nb));
+            cr[ma] += tr * f;
+            ci[ma] += ti * f;
+        }
+    }
+}
+static void host_o_bs_fock(host_acc_arena *A, uint32_t c, uint32_t pa, uint32_t pb, double th, double ph) {
+    host_ocell *C = &A->oc[c];
+    const uint32_t D = host_opt_cut();
+    const uint64_t len = host_o_pow(D, C->nm), wa = host_o_pow(D, pa), wb = host_o_pow(D, pb);
+    double *re = (double *)host_acc_calloc((size_t)len, sizeof(double)), *im = (double *)host_acc_calloc((size_t)len, sizeof(double));
+    double cr[34], ci[34];
+    for (uint64_t i = 0u; i < len; i++) {
+        if (C->re[i] == 0.0 && C->im[i] == 0.0) continue;
+        const uint32_t na = (uint32_t)((i / wa) % D), nb = (uint32_t)((i / wb) % D);
+        const uint64_t base = i - (uint64_t)na * wa - (uint64_t)nb * wb;
+        host_o_bs_coeff(na, nb, th, ph, cr, ci);
+        const uint32_t N = na + nb;
+        for (uint32_t ma = 0u; ma <= N; ma++) {
+            const uint32_t mb = N - ma;
+            if (ma >= D || mb >= D) continue; /* 打ち切りの外（D 段より多い光子） / beyond the cut-off */
+            const uint64_t o = base + (uint64_t)ma * wa + (uint64_t)mb * wb;
+            re[o] += cr[ma] * C->re[i] - ci[ma] * C->im[i];
+            im[o] += cr[ma] * C->im[i] + ci[ma] * C->re[i];
+        }
+    }
+    free(C->re);
+    free(C->im);
+    C->re = re;
+    C->im = im;
+}
+static void host_o_phase(host_acc_arena *A, uint32_t m, double ph) {
+    if (A->mode[m].kind == 1u) {
+        double s, c;
+        host_acc_sincos(ph, &s, &c);
+        const double ar = A->mode[m].are, ai = A->mode[m].aim;
+        A->mode[m].are = ar * c - ai * s;
+        A->mode[m].aim = ar * s + ai * c;
+    } else if (A->mode[m].kind == 2u) {
+        host_ocell *C = &A->oc[A->cell_of[m]];
+        const uint32_t D = host_opt_cut();
+        const uint64_t len = host_o_pow(D, C->nm), w = host_o_pow(D, A->pos_of[m]);
+        for (uint64_t i = 0u; i < len; i++) {
+            const uint32_t n = (uint32_t)((i / w) % D);
+            if (n == 0u) continue;
+            double s, c;
+            host_acc_sincos(ph * (double)n, &s, &c);
+            const double r = C->re[i], im = C->im[i];
+            C->re[i] = r * c - im * s;
+            C->im[i] = r * s + im * c;
+        }
+    }
+}
+/* 変位 D(β)（β = r e^(iφ)）: 真空・コヒーレントは α += β。Fock のモードには打ち切った生成子 β a† - β* a の指数関数（2^k で
+ * 縮めた級数を k 回 2 乗） / the displacement D(β) (β = r e^(iφ)): α += β for the vacuum and coherent states; a Fock mode gets
+ * the exponential of the truncated generator β a† - β* a (a series scaled by 2^k, squared k times) */
+static void host_o_displace(host_acc_arena *A, uint32_t m, double r, double ph) {
+    double s, c;
+    host_acc_sincos(ph, &s, &c);
+    const double br = r * c, bi = r * s;
+    if (A->mode[m].kind != 2u) {
+        A->mode[m].kind = 1u;
+        A->mode[m].are += br;
+        A->mode[m].aim += bi;
+        return;
+    }
+    const uint32_t D = host_opt_cut();
+    double Gr[256], Gi[256], Ur[256], Ui[256], Tr[256], Ti[256], Pr[256], Pi[256];
+    for (uint32_t k = 0u; k < D * D; k++) Gr[k] = Gi[k] = 0.0;
+    for (uint32_t n = 0u; n + 1u < D; n++) {
+        const double f = host_acc_sqrt((double)(n + 1u));
+        Gr[(n + 1u) * D + n] = br * f; /* β a† */
+        Gi[(n + 1u) * D + n] = bi * f;
+        Gr[n * D + (n + 1u)] = -br * f; /* -β* a */
+        Gi[n * D + (n + 1u)] = bi * f;
+    }
+    int sq = 0;
+    double mag = r < 0.0 ? -r : r;
+    while (mag > 0.25 && sq < 40) {
+        mag *= 0.5;
+        sq++;
+    }
+    double k0 = 1.0;
+    for (int q = 0; q < sq; q++) k0 *= 0.5;
+    for (uint32_t k = 0u; k < D * D; k++) {
+        Gr[k] *= k0;
+        Gi[k] *= k0;
+        Ur[k] = (k % (D + 1u) == 0u) ? 1.0 : 0.0;
+        Ui[k] = 0.0;
+        Pr[k] = Ur[k];
+        Pi[k] = 0.0;
+    }
+    for (uint32_t t = 1u; t < 16u; t++) {
+        for (uint32_t i = 0u; i < D; i++) {
+            for (uint32_t j = 0u; j < D; j++) {
+                double ar = 0.0, ai = 0.0;
+                for (uint32_t x = 0u; x < D; x++) {
+                    ar += Pr[i * D + x] * Gr[x * D + j] - Pi[i * D + x] * Gi[x * D + j];
+                    ai += Pr[i * D + x] * Gi[x * D + j] + Pi[i * D + x] * Gr[x * D + j];
+                }
+                Tr[i * D + j] = ar / (double)t;
+                Ti[i * D + j] = ai / (double)t;
+            }
+        }
+        for (uint32_t k = 0u; k < D * D; k++) {
+            Pr[k] = Tr[k];
+            Pi[k] = Ti[k];
+            Ur[k] += Pr[k];
+            Ui[k] += Pi[k];
+        }
+    }
+    for (int q = 0; q < sq; q++) {
+        for (uint32_t i = 0u; i < D; i++) {
+            for (uint32_t j = 0u; j < D; j++) {
+                double ar = 0.0, ai = 0.0;
+                for (uint32_t x = 0u; x < D; x++) {
+                    ar += Ur[i * D + x] * Ur[x * D + j] - Ui[i * D + x] * Ui[x * D + j];
+                    ai += Ur[i * D + x] * Ui[x * D + j] + Ui[i * D + x] * Ur[x * D + j];
+                }
+                Tr[i * D + j] = ar;
+                Ti[i * D + j] = ai;
+            }
+        }
+        for (uint32_t k = 0u; k < D * D; k++) {
+            Ur[k] = Tr[k];
+            Ui[k] = Ti[k];
+        }
+    }
+    host_ocell *C = &A->oc[A->cell_of[m]];
+    const uint64_t len = host_o_pow(D, C->nm), w = host_o_pow(D, A->pos_of[m]);
+    double vr[16], vi[16];
+    for (uint64_t i = 0u; i < len; i++) {
+        if ((i / w) % D != 0u) continue;
+        for (uint32_t n = 0u; n < D; n++) {
+            vr[n] = C->re[i + n * w];
+            vi[n] = C->im[i + n * w];
+        }
+        for (uint32_t n = 0u; n < D; n++) {
+            double ar = 0.0, ai = 0.0;
+            for (uint32_t x = 0u; x < D; x++) {
+                ar += Ur[n * D + x] * vr[x] - Ui[n * D + x] * vi[x];
+                ai += Ur[n * D + x] * vi[x] + Ui[n * D + x] * vr[x];
+            }
+            C->re[i + n * w] = ar;
+            C->im[i + n * w] = ai;
+        }
+    }
+}
+/* Fock のセルからモードを外す（桁 n の振幅だけを残して詰め、k を掛ける）。モードは真空へ / take a mode out of a Fock cell
+ * (keep the amplitudes with digit n, packed, scaled by k); the mode returns to the vacuum */
+static void host_o_remove(host_acc_arena *A, uint32_t m, uint32_t n, double k) {
+    const uint32_t c = A->cell_of[m];
+    host_ocell *C = &A->oc[c];
+    const uint32_t D = host_opt_cut(), p = A->pos_of[m];
+    if (C->nm == 1u) {
+        host_o_free_cell(A, c);
+    } else {
+        const uint64_t len = host_o_pow(D, C->nm), w = host_o_pow(D, p), nl = len / D;
+        double *re = (double *)host_acc_calloc((size_t)nl, sizeof(double)), *im = (double *)host_acc_calloc((size_t)nl, sizeof(double));
+        for (uint64_t r = 0u; r < nl; r++) {
+            const uint64_t lo = r % w, hi = r / w;
+            const uint64_t i = lo + (uint64_t)n * w + hi * w * D;
+            re[r] = C->re[i] * k;
+            im[r] = C->im[i] * k;
+        }
+        free(C->re);
+        free(C->im);
+        C->re = re;
+        C->im = im;
+        for (uint32_t j = p; j + 1u < C->nm; j++) {
+            C->mode[j] = C->mode[j + 1u];
+            A->pos_of[C->mode[j]] = j;
+        }
+        C->nm--;
+        A->splits++;
+    }
+    A->cell_of[m] = HOST_ACC_NONE;
+    A->mode[m].kind = 0u;
+    A->mode[m].are = A->mode[m].aim = 0.0;
+}
+/* 光子数の検出: コヒーレントはポアソン分布、Fock は射影 / photon counting: Poisson for coherent states, projection for Fock */
+static uint32_t host_o_detect(host_acc_arena *A, uint32_t m) {
+    if (A->mode[m].kind == 0u) return 0u;
+    if (A->mode[m].kind == 1u) {
+        const double mean = A->mode[m].are * A->mode[m].are + A->mode[m].aim * A->mode[m].aim;
+        A->mode[m].kind = 0u;
+        A->mode[m].are = A->mode[m].aim = 0.0;
+        if (mean > 64.0) {
+            /* 正規近似 / the normal approximation */
+            const double v = mean + host_acc_sqrt(mean) * host_acc_gauss(&A->rng);
+            return v > 0.0 ? (uint32_t)(v + 0.5) : 0u;
+        }
+        double p = host_acc_exp(-mean), cdf = p;
+        const double u = host_acc_uniform(&A->rng);
+        uint32_t n = 0u;
+        while (u > cdf && n < 1000u) {
+            n++;
+            p *= mean / (double)n;
+            cdf += p;
+        }
+        return n;
+    }
+    const uint32_t D = host_opt_cut();
+    host_ocell *C = &A->oc[A->cell_of[m]];
+    const uint64_t len = host_o_pow(D, C->nm), w = host_o_pow(D, A->pos_of[m]);
+    double pn[16], tot = 0.0;
+    for (uint32_t n = 0u; n < D; n++) pn[n] = 0.0;
+    for (uint64_t i = 0u; i < len; i++) {
+        const double x = C->re[i] * C->re[i] + C->im[i] * C->im[i];
+        pn[(i / w) % D] += x;
+        tot += x;
+    }
+    double u = host_acc_uniform(&A->rng) * tot;
+    uint32_t n = 0u;
+    while (n + 1u < D && u >= pn[n]) {
+        u -= pn[n];
+        n++;
+    }
+    host_o_remove(A, m, n, pn[n] > 0.0 ? 1.0 / host_acc_sqrt(pn[n]) : 0.0);
+    return n;
+}
+/* 調和振動子の固有関数 ψ_0..ψ_(D-1)（x で） / the harmonic-oscillator eigenfunctions ψ_0..ψ_(D-1) at x */
+static void host_o_psi(double x, uint32_t D, double *psi) {
+    psi[0] = 0.7511255444649425 * host_acc_exp(-0.5 * x * x); /* π^(-1/4) e^(-x²/2) */
+    if (D > 1u) psi[1] = 1.4142135623730951 * x * psi[0];
+    for (uint32_t n = 1u; n + 1u < D; n++) psi[n + 1u] = host_acc_sqrt(2.0 / (double)(n + 1u)) * x * psi[n] - host_acc_sqrt((double)n / (double)(n + 1u)) * psi[n - 1u];
+}
+/* ホモダイン: 角度 θ の直交位相 x_θ = (a e^(-iθ) + a† e^(iθ)) / √2（真空の分散 1/2）。コヒーレントは正規分布、Fock は格子の
+ * 累積分布から引いて残りを射影する / homodyne: the quadrature x_θ (vacuum variance 1/2); Gaussian for coherent states, for
+ * Fock a sample from the cumulative distribution on a grid, then the rest is projected */
+static double host_o_homodyne(host_acc_arena *A, uint32_t m, double th) {
+    if (A->mode[m].kind != 2u) {
+        double s, c;
+        host_acc_sincos(th, &s, &c);
+        const double mean = 1.4142135623730951 * (A->mode[m].are * c + A->mode[m].aim * s);
+        A->mode[m].kind = 0u;
+        A->mode[m].are = A->mode[m].aim = 0.0;
+        return mean + 0.7071067811865476 * host_acc_gauss(&A->rng);
+    }
+    const uint32_t D = host_opt_cut();
+    host_ocell *C = &A->oc[A->cell_of[m]];
+    const uint64_t len = host_o_pow(D, C->nm), w = host_o_pow(D, A->pos_of[m]);
+    double rr[256], ri[256]; /* 縮約した密度行列 ρ_ab / the reduced density matrix */
+    for (uint32_t k = 0u; k < D * D; k++) rr[k] = ri[k] = 0.0;
+    for (uint64_t i = 0u; i < len; i++) {
+        if ((i / w) % D != 0u) continue;
+        for (uint32_t a = 0u; a < D; a++) {
+            for (uint32_t b = 0u; b < D; b++) {
+                const uint64_t ia = i + a * w, ib = i + b * w;
+                rr[a * D + b] += C->re[ia] * C->re[ib] + C->im[ia] * C->im[ib];
+                ri[a * D + b] += C->im[ia] * C->re[ib] - C->re[ia] * C->im[ib];
+            }
+        }
+    }
+    enum { G = 1601 };
+    const double lim = 6.0 + host_acc_sqrt(2.0 * (double)D);
+    double cdf[G], psi[16], prev = 0.0, tot = 0.0;
+    for (int g = 0; g < G; g++) {
+        const double x = -lim + 2.0 * lim * (double)g / (double)(G - 1);
+        host_o_psi(x, D, psi);
+        double p = 0.0;
+        for (uint32_t a = 0u; a < D; a++) {
+            for (uint32_t b = 0u; b < D; b++) {
+                double s, c;
+                host_acc_sincos(-th * ((double)a - (double)b), &s, &c);
+                p += (rr[a * D + b] * c - ri[a * D + b] * s) * psi[a] * psi[b];
+            }
+        }
+        if (p < 0.0) p = 0.0;
+        if (g > 0) tot += 0.5 * (p + prev);
+        cdf[g] = tot;
+        prev = p;
+    }
+    const double u = host_acc_uniform(&A->rng) * tot;
+    int g = 1;
+    while (g < G - 1 && cdf[g] < u) g++;
+    const double x0 = -lim + 2.0 * lim * (double)(g - 1) / (double)(G - 1), x1 = -lim + 2.0 * lim * (double)g / (double)(G - 1);
+    const double t = cdf[g] > cdf[g - 1] ? (u - cdf[g - 1]) / (cdf[g] - cdf[g - 1]) : 0.5;
+    const double x = x0 + (x1 - x0) * t;
+    if (C->nm == 1u) {
+        host_o_remove(A, m, 0u, 1.0);
+        return x;
+    }
+    /* 残りのモードの状態 ∝ Σ_n e^(-iθn) ψ_n(x) c_(n, 残り) / the rest ∝ Σ_n e^(-iθn) ψ_n(x) c_(n, rest) */
+    host_o_psi(x, D, psi);
+    double norm = 0.0;
+    for (uint64_t i = 0u; i < len; i++) {
+        if ((i / w) % D != 0u) continue;
+        double ar = 0.0, ai = 0.0;
+        for (uint32_t n = 0u; n < D; n++) {
+            double s, c;
+            host_acc_sincos(-th * (double)n, &s, &c);
+            const double kr = c * psi[n], ki = s * psi[n];
+            ar += kr * C->re[i + n * w] - ki * C->im[i + n * w];
+            ai += kr * C->im[i + n * w] + ki * C->re[i + n * w];
+        }
+        C->re[i] = ar;
+        C->im[i] = ai;
+        norm += ar * ar + ai * ai;
+    }
+    host_o_remove(A, m, 0u, norm > 0.0 ? 1.0 / host_acc_sqrt(norm) : 0.0);
+    return x;
+}
+/* 遮断（返却）: Fock のセルの一員なら光子数で崩してから外す。モードは真空へ / quench (giving back): a member of a Fock cell is
+ * collapsed by photon counting and taken out; the mode returns to the vacuum */
+static void host_o_quench(host_acc_arena *A, uint32_t m) {
+    if (A->mode[m].kind == 2u) (void)host_o_detect(A, m);
+    A->mode[m].kind = 0u;
+    A->mode[m].are = A->mode[m].aim = 0.0;
+    A->cell_of[m] = HOST_ACC_NONE;
+}
+static void host_o_bs(host_acc_arena *A, uint32_t a, uint32_t b, double th, double ph) {
+    if (a == b) fascon_plat_kernel_panic(FASCON_PANIC_PHOTONIC_SELF, "photonic: a two-mode element on a single mode");
+    const uint8_t ka = A->mode[a].kind, kb = A->mode[b].kind;
+    if (ka == 0u && kb == 0u) return; /* 真空 × 真空 = 真空 / vacuum x vacuum = vacuum */
+    if (ka != 2u && kb != 2u) {
+        /* コヒーレントどうし: α を写すだけ（積の状態のまま）。α_a' = c α_a - r* α_b、α_b' = r α_a + c α_b / coherent states:
+         * only α maps (still a product state) */
+        double s, c, sp, cp;
+        host_acc_sincos(th, &s, &c);
+        host_acc_sincos(ph, &sp, &cp);
+        const double xr = A->mode[a].are, xi = A->mode[a].aim, yr = A->mode[b].are, yi = A->mode[b].aim;
+        A->mode[a].are = c * xr - s * (cp * yr + sp * yi);
+        A->mode[a].aim = c * xi - s * (cp * yi - sp * yr);
+        A->mode[b].are = s * (cp * xr - sp * xi) + c * yr;
+        A->mode[b].aim = s * (cp * xi + sp * xr) + c * yi;
+        A->mode[a].kind = 1u;
+        A->mode[b].kind = 1u;
+        return;
+    }
+    uint32_t ca = host_o_fock(A, a);
+    const uint32_t cb = host_o_fock(A, b);
+    if (ca != cb) ca = host_o_merge(A, ca < cb ? ca : cb, ca < cb ? cb : ca);
+    host_o_bs_fock(A, ca, A->pos_of[a], A->pos_of[b], th, ph);
+}
+/* マッハツェンダー干渉計（Clements のセル）: PS(φ) → BS(π/4) → PS(θ) → BS(π/4) / the Mach-Zehnder interferometer (the
+ * Clements cell) */
+static void host_o_mzi(host_acc_arena *A, uint32_t a, uint32_t b, double th, double ph) {
+    host_o_phase(A, a, ph);
+    host_o_bs(A, a, b, 0.7853981633974483, 0.0);
+    host_o_phase(A, a, th);
+    host_o_bs(A, a, b, 0.7853981633974483, 0.0);
+}
+static void host_o_flush(host_acc_arena *A, const f20_accel_cmd_t *cmds, uint32_t len, double *out) {
+    for (uint32_t k = 0u; k < len; k++) {
+        const f20_accel_cmd_t *x = &cmds[k];
+        const uint32_t kind = FASCON_ACCEL_OP_KIND(x->op), id = FASCON_ACCEL_OP_ID(x->op);
+        out[k] = 0.0;
+        if (kind != FASCON_ACCEL_OP_TILE && (x->ch0 >= A->capacity || (kind == FASCON_ACCEL_OP_ELEM2 && x->ch1 >= A->capacity))) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "photonic: a channel outside the table");
+        switch (kind) {
+        case FASCON_ACCEL_OP_ELEM1:
+            switch (id) {
+            case FASCON_OPT_PHASE_SHIFT: host_o_phase(A, x->ch0, x->param0); break;
+            case FASCON_OPT_DISPLACE: host_o_displace(A, x->ch0, x->param0, x->param1); break;
+            case FASCON_OPT_SINGLE_PHOTON: {
+                host_o_quench(A, x->ch0);
+                const uint32_t c = host_o_fock(A, x->ch0);
+                A->oc[c].re[0] = 0.0;
+                A->oc[c].re[1] = 1.0;
+                break;
+            }
+            default: fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "photonic: an unknown one-mode element (elem1 numbers of the built-in engine are 1 to 3)");
+            }
+            break;
+        case FASCON_ACCEL_OP_ELEM2:
+            switch (id) {
+            case FASCON_OPT_BEAM_SPLITTER: host_o_bs(A, x->ch0, x->ch1, x->param0, x->param1); break;
+            case FASCON_OPT_MZI:
+                if (x->ch0 == x->ch1) fascon_plat_kernel_panic(FASCON_PANIC_PHOTONIC_SELF, "photonic: a two-mode element on a single mode");
+                host_o_mzi(A, x->ch0, x->ch1, x->param0, x->param1);
+                break;
+            default: fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "photonic: an unknown two-mode element (elem2 numbers of the built-in engine are 1 and 2)");
+            }
+            break;
+        case FASCON_ACCEL_OP_DETECT: out[k] = (double)host_o_detect(A, x->ch0); break;
+        case FASCON_ACCEL_OP_HOMODYNE: out[k] = host_o_homodyne(A, x->ch0, x->param0); break;
+        case FASCON_ACCEL_OP_RESET: host_o_quench(A, x->ch0); break;
+        case FASCON_ACCEL_OP_TILE:
+            A->tile = 1;
+            A->tile_ls = (uint32_t)x->param0;
+            A->tile_lanes = (uint32_t)x->param1;
+            break;
+        default: fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "photonic: an unknown command in the batch");
+        }
+    }
+}
+
+void fascon_plat_accel_flush_batch(uint16_t domain, uint32_t arena_id, const f20_accel_cmd_t *cmds, uint32_t len, double *out_vals) {
+    if ((domain == FASCON_ACCEL_DOMAIN_PHOTONIC || domain == FASCON_ACCEL_DOMAIN_QUANTUM) && host_acc_be[domain - 1u].on) {
+        host_acc_be[domain - 1u].flush_batch(domain, arena_id, cmds, len, out_vals);
+        return;
+    }
+    host_acc_arena *A = host_acc_get(domain, arena_id);
+    A->flushes++;
+    A->cmds += len;
+    if (domain == FASCON_ACCEL_DOMAIN_QUANTUM) {
+        host_q_flush(A, cmds, len, out_vals);
+    } else {
+        host_o_flush(A, cmds, len, out_vals);
+    }
+}
+void fascon_plat_accel_release_range(uint16_t domain, uint32_t arena_id, uint32_t base_ch, uint32_t count) {
+    if ((domain == FASCON_ACCEL_DOMAIN_PHOTONIC || domain == FASCON_ACCEL_DOMAIN_QUANTUM) && host_acc_be[domain - 1u].on) {
+        host_acc_be[domain - 1u].release_range(domain, arena_id, base_ch, count);
+        return;
+    }
+    host_acc_arena *A = host_acc_get(domain, arena_id);
+    for (uint32_t c = base_ch; c < base_ch + count && c < A->capacity; c++) {
+        if (domain == FASCON_ACCEL_DOMAIN_QUANTUM) {
+            host_q_reset(A, c);
+        } else {
+            host_o_quench(A, c);
+        }
+    }
+}
+
+/* ═══════ バッチ実行（回路・メッシュ）: 1 本の仕事のスレッドが FIFO から順に。仕事の中のチャネルは仕事のスレッドだけが触る
+ *         自前の表（64 本。回路はショットごとに |0..0> から）/ batch runs (circuits, meshes): one job thread takes them from a
+ *         FIFO in order; channels inside a job live in tables of the job thread's own (64 channels; circuits start every
+ *         shot from |0..0>) ═══════ */
+typedef struct {
+    uint16_t domain;
+    uint32_t arena, kernel, batch;
+    int tile;
+    uint32_t tile_ls, tile_lanes;
+} host_acc_job;
+#define HOST_ACC_JOBQ 256u
+static host_acc_job host_acc_jq[HOST_ACC_JOBQ];
+static uint64_t host_acc_j_issued, host_acc_j_done;
+static int host_acc_j_started;
+#if defined(_WIN32)
+static CONDITION_VARIABLE host_acc_j_cv = CONDITION_VARIABLE_INIT;
+#else
+static pthread_cond_t host_acc_j_cv = PTHREAD_COND_INITIALIZER;
+#endif
+typedef struct {
+    host_acc_arena A;
+    f20_accel_cmd_t buf[HOST_ACC_JOBBUF]; /* 仕事の中のコマンドの列（読み出しで送る） / the command queue inside a job (sent at reads) */
+    double out[HOST_ACC_JOBBUF];
+    uint32_t len;
+} host_acc_jobctx;
+static host_acc_jobctx host_acc_jobs[2]; /* [domain - 1] */
+static void host_acc_job_send(host_acc_jobctx *J) {
+    if (J->len == 0u) return;
+    if (J->A.domain == FASCON_ACCEL_DOMAIN_QUANTUM) {
+        host_q_flush(&J->A, J->buf, J->len, J->out);
+    } else {
+        host_o_flush(&J->A, J->buf, J->len, J->out);
+    }
+    J->A.flushes++;
+    J->A.cmds += J->len;
+    J->len = 0u;
+}
+/* 仕事の表を |0..0> / 真空へ戻す / put the job table back to |0..0> / the vacuum */
+static void host_acc_job_clear(host_acc_jobctx *J) {
+    host_acc_arena *A = &J->A;
+    J->len = 0u;
+    for (uint32_t c = 0u; c < A->capacity; c++) {
+        if (A->domain == FASCON_ACCEL_DOMAIN_QUANTUM) {
+            if (A->cell_of[c] != HOST_ACC_NONE) {
+                const uint32_t cell = A->cell_of[c];
+                for (uint32_t k = 0u; k < A->qc[cell].nq; k++) A->cell_of[A->qc[cell].qubit[k]] = HOST_ACC_NONE;
+                host_q_free_cell(A, cell);
+            }
+        } else {
+            if (A->mode[c].kind == 2u && A->cell_of[c] != HOST_ACC_NONE) {
+                const uint32_t cell = A->cell_of[c];
+                for (uint32_t k = 0u; k < A->oc[cell].nm; k++) {
+                    A->mode[A->oc[cell].mode[k]].kind = 0u;
+                    A->cell_of[A->oc[cell].mode[k]] = HOST_ACC_NONE;
+                }
+                host_o_free_cell(A, cell);
+            }
+            A->mode[c].kind = 0u;
+            A->mode[c].are = A->mode[c].aim = 0.0;
+            A->cell_of[c] = HOST_ACC_NONE;
+        }
+    }
+    A->ncells = 0u;
+}
+static void host_acc_run_job(const host_acc_job *j) {
+    const fascon_accel_kernel_fn fn = fascon_accel_kernel_lookup(j->domain, j->kernel);
+    if (fn == NULL) {
+        fprintf(stderr, "[host] accel: no %s registered with id %u (FASCON_%s(%u) in <name>.accel.c)\n", j->domain == FASCON_ACCEL_DOMAIN_QUANTUM ? "circuit" : "mesh", (unsigned)j->kernel, j->domain == FASCON_ACCEL_DOMAIN_QUANTUM ? "QUANTUM_CIRCUIT" : "OPT_MESH", (unsigned)j->kernel);
+        return;
+    }
+    host_acc_jobctx *J = &host_acc_jobs[j->domain - 1u];
+    if (!J->A.used) host_acc_arena_open(&J->A, j->domain, 64u, host_acc_seed_of(j->domain == FASCON_ACCEL_DOMAIN_PHOTONIC ? "FASCON_PHOTONIC_SEED" : "FASCON_QPU_SEED") ^ 0xA5A5A5A55A5A5A5Aull);
+    J->A.tile = j->tile;
+    J->A.tile_ls = j->tile_ls;
+    J->A.tile_lanes = j->tile_lanes;
+    FasconAccelJob job = { j->domain, 0u, j->arena, 0u, j->batch, J };
+    if (j->domain == FASCON_ACCEL_DOMAIN_QUANTUM) {
+        for (uint32_t k = 0u; k < j->batch; k++) {
+            host_acc_job_clear(J);
+            job.index = k;
+            fn(&job);
+            host_acc_job_send(J);
+        }
+    } else {
+        host_acc_job_clear(J);
+        fn(&job);
+        host_acc_job_send(J);
+    }
+}
+#if defined(_WIN32)
+static DWORD WINAPI host_acc_job_thread(LPVOID p)
+#else
+static void *host_acc_job_thread(void *p)
+#endif
+{
+    (void)p;
+    for (;;) {
+        HOST_ACC_LOCK();
+        while (host_acc_j_done == host_acc_j_issued) HOST_ACC_WAIT(host_acc_j_cv);
+        const host_acc_job j = host_acc_jq[host_acc_j_done % HOST_ACC_JOBQ];
+        HOST_ACC_UNLOCK();
+        host_acc_busy = 1;
+        host_acc_run_job(&j);
+        host_acc_busy = 0;
+        HOST_ACC_LOCK();
+        __atomic_store_n(&host_acc_j_done, host_acc_j_done + 1u, __ATOMIC_RELEASE);
+        HOST_ACC_BROADCAST(host_acc_done);
+        HOST_ACC_UNLOCK();
+    }
+#if defined(_WIN32)
+    return 0;
+#else
+    return NULL;
+#endif
+}
+/* 終了時: 積んだ回路・メッシュを終えてから（仕事の中からの終了・パニックなら待たない） / at exit: finish the queued circuits
+ * and meshes first (no wait when the exit or panic comes from inside a job) */
+static void host_acc_job_drain(void) {
+    if (host_acc_busy) return;
+    HOST_ACC_LOCK();
+    while (host_acc_j_done != host_acc_j_issued) HOST_ACC_WAIT(host_acc_done);
+    HOST_ACC_UNLOCK();
+}
+int fascon_plat_accel_dispatch(uint16_t domain, uint32_t arena_id, uint32_t kernel_id, uint32_t batch_size, uint64_t *out_fence) {
+    if (domain != FASCON_ACCEL_DOMAIN_PHOTONIC && domain != FASCON_ACCEL_DOMAIN_QUANTUM) return -1;
+    if (fascon_accel_kernel_lookup(domain, kernel_id) == NULL) {
+        fprintf(stderr, "[host] accel: no %s registered with id %u (FASCON_%s(%u) in <name>.accel.c)\n", domain == FASCON_ACCEL_DOMAIN_QUANTUM ? "circuit" : "mesh", (unsigned)kernel_id, domain == FASCON_ACCEL_DOMAIN_QUANTUM ? "QUANTUM_CIRCUIT" : "OPT_MESH", (unsigned)kernel_id);
+        return -1;
+    }
+    /* タイルの設定は出した時点の表のもの（同じスレッドが持つ表なので錠は要らない） / the tile settings are the table's at the
+     * moment of dispatch (the table belongs to this thread, so no lock is needed) */
+    host_acc_job j = { domain, arena_id, kernel_id, batch_size, 0, 0u, 0u };
+    if (arena_id < HOST_ACC_ARENAS && host_acc_tab[domain - 1u][arena_id].used) {
+        const host_acc_arena *src = &host_acc_tab[domain - 1u][arena_id];
+        j.tile = src->tile;
+        j.tile_ls = src->tile_ls;
+        j.tile_lanes = src->tile_lanes;
+    }
+    HOST_ACC_LOCK();
+    if (!host_acc_j_started) {
+#if defined(_WIN32)
+        HANDLE th = CreateThread(NULL, 0, host_acc_job_thread, NULL, 0, NULL);
+        if (th == NULL) {
+            HOST_ACC_UNLOCK();
+            return -1;
+        }
+        CloseHandle(th);
+#else
+        pthread_t th;
+        if (pthread_create(&th, NULL, host_acc_job_thread, NULL) != 0) {
+            HOST_ACC_UNLOCK();
+            return -1;
+        }
+        pthread_detach(th);
+#endif
+        host_acc_j_started = 1;
+        atexit(host_acc_job_drain);
+    }
+    while (host_acc_j_issued - host_acc_j_done >= HOST_ACC_JOBQ) HOST_ACC_WAIT(host_acc_done);
+    host_acc_jq[host_acc_j_issued % HOST_ACC_JOBQ] = j;
+    const uint64_t seq = ++host_acc_j_issued;
+    HOST_ACC_BROADCAST(host_acc_j_cv);
+    HOST_ACC_UNLOCK();
+    *out_fence = seq;
+    return 0;
+}
+int fascon_plat_accel_poll(uint64_t fence) { return __atomic_load_n(&host_acc_j_done, __ATOMIC_ACQUIRE) >= fence; }
+void fascon_plat_accel_wait(uint64_t fence) {
+    if (fascon_plat_accel_poll(fence)) return;
+    HOST_ACC_LOCK();
+    while (__atomic_load_n(&host_acc_j_done, __ATOMIC_ACQUIRE) < fence) HOST_ACC_WAIT(host_acc_done);
+    HOST_ACC_UNLOCK();
+}
+
+/* ── 仕事の操作（回路・メッシュの中から） / job operations (from inside circuits and meshes) ── */
+uint32_t fascon_accel_job_index(FasconAccelJob *job) { return job->index; }
+uint32_t fascon_accel_job_size(FasconAccelJob *job) { return job->size; }
+static host_acc_jobctx *host_acc_job_ctx(FasconAccelJob *job) {
+    if (job == NULL || job->engine == NULL) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: a job operation outside a running job");
+    return (host_acc_jobctx *)job->engine;
+}
+/* 素子・ゲートは仕事の列に積み、読み出しで送る / elements and gates are queued in the job, sent at reads */
+static double host_acc_job_cmd(FasconAccelJob *job, uint32_t op, uint32_t c0, uint32_t c1, double p0, double p1, double p2, int read) {
+    if (job->stub) return 0.0;
+    host_acc_jobctx *J = host_acc_job_ctx(job);
+    if (c0 >= J->A.capacity || c1 >= J->A.capacity) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: a job used a channel outside 0..63");
+    if (J->len == HOST_ACC_JOBBUF) host_acc_job_send(J);
+    const uint32_t k = J->len++;
+    const f20_accel_cmd_t c = { job->domain, (uint16_t)op, (uint16_t)c0, (uint16_t)c1, p0, p1, p2 };
+    J->buf[k] = c;
+    if (!read) return 0.0;
+    host_acc_job_send(J);
+    return J->out[k];
+}
+void fascon_accel_job_op1(FasconAccelJob *job, uint32_t id, uint32_t ch, double p0, double p1, double p2) { (void)host_acc_job_cmd(job, FASCON_ACCEL_OP_ELEM1 | (id & 0xFFu), ch, 0u, p0, p1, p2, 0); }
+void fascon_accel_job_op2(FasconAccelJob *job, uint32_t id, uint32_t c0, uint32_t c1, double p0, double p1, double p2) {
+    if (!job->stub && c0 == c1) fascon_plat_kernel_panic(job->domain == FASCON_ACCEL_DOMAIN_QUANTUM ? FASCON_PANIC_QUANTUM_SELF : FASCON_PANIC_PHOTONIC_SELF, "accel: a two-channel element or gate on a single channel inside a job");
+    (void)host_acc_job_cmd(job, FASCON_ACCEL_OP_ELEM2 | (id & 0xFFu), c0, c1, p0, p1, p2, 0);
+}
+double fascon_accel_job_read(FasconAccelJob *job, uint32_t kind, uint32_t ch, double param) {
+    if (kind == FASCON_ACCEL_OP_RESET) return host_acc_job_cmd(job, kind, ch, 0u, 0.0, 0.0, 0.0, 0);
+    if (kind != FASCON_ACCEL_OP_MEASURE && kind != FASCON_ACCEL_OP_DETECT && kind != FASCON_ACCEL_OP_HOMODYNE) fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: fascon_accel_job_read takes FASCON_ACCEL_OP_MEASURE, _DETECT, _HOMODYNE or _RESET");
+    return host_acc_job_cmd(job, kind, ch, 0u, param, 0.0, 0.0, 1);
+}
+
+/* ── 光 NPU: Clements メッシュの行列ベクトル積（WDM のバッチ） / the optical NPU: Clements-mesh matrix-vector products (a WDM
+ *    batch) ──
+ * modes 本・深さ modes 列のメッシュ。列 d は組 (i, i + 1)（i ≡ d (mod 2)）に MZI(θ, φ) を掛ける。θ / φ は列ごとに modes / 2 個
+ * （添字 d * (modes / 2) + i / 2）。入力・出力は [batch][modes] の複素数（光の場）。bind_spe のときは、深さ T 列のタイルごとに
+ * 場を 2 面（読む面・書く面）で持ち、空間モードの区画 B 本（両側に光錐の T 本を重ねる）× 波長 W 本のチャンクをワーカーの
+ * ローカルストアへ写して（get）T 列をまとめて流し、内側の B 本だけを書く面へ戻す（put）。重ねた分は 2 回計算するが、どの
+ * 区画もほかの区画を待たない
+ * a mesh of `modes` modes and depth `modes` columns; column d applies MZI(θ, φ) to pairs (i, i + 1) with i ≡ d (mod 2);
+ * θ / φ hold modes / 2 values per column (index d * (modes / 2) + i / 2). Inputs and outputs are [batch][modes] complex
+ * numbers (optical fields). With bind_spe the fields are held in two planes (read, write) per depth tile of T columns;
+ * spatial blocks of B modes (overlapped by a light cone of T modes on both sides) x chunks of W wavelengths are copied into
+ * a worker's local store (get), run through T columns in one go, and only the inner B modes go back to the write plane
+ * (put); the overlap is computed twice, but no block waits for another */
+typedef struct {
+    uint32_t modes, batch, B, T, W, d0, d1, nblocks;
+    const double *theta, *phi;
+    const double *src_re, *src_im; /* 読む面 / the read plane */
+    double *dst_re, *dst_im;       /* 書く面 / the write plane */
+} host_mvm;
+static void host_mzi_apply(double *xr, double *xi, double *yr, double *yi, double th, double ph) {
+    /* host_o_mzi と同じ MZI（光の場の上で） / the same MZI as host_o_mzi (on optical fields) */
+    const double h = 0.70710678118654752440;
+    double s, c;
+    host_acc_sincos(ph, &s, &c);
+    double ar = *xr * c - *xi * s, ai = *xr * s + *xi * c, br = *yr, bi = *yi;
+    const double nar = h * (ar - br), nai = h * (ai - bi), nbr = h * (ar + br), nbi = h * (ai + bi);
+    host_acc_sincos(th, &s, &c);
+    ar = nar * c - nai * s;
+    ai = nar * s + nai * c;
+    br = nbr;
+    bi = nbi;
+    *xr = h * (ar - br);
+    *xi = h * (ai - bi);
+    *yr = h * (ar + br);
+    *yi = h * (ai + bi);
+}
+/* 窓（モード lo..hi、[nb][stride]）の上で列 d0..d1-1 を流す。窓に収まる組だけを掛ける / run columns d0..d1-1 on a window
+ * (modes lo..hi, [nb][stride]); only pairs inside the window are applied */
+static void host_mvm_columns(const host_mvm *M, double *re, double *im, uint32_t lo, uint32_t hi, uint32_t nb, uint32_t stride, uint32_t d0, uint32_t d1) {
+    const uint32_t per = M->modes / 2u;
+    for (uint32_t d = d0; d < d1; d++) {
+        for (uint32_t i = (d & 1u); i + 1u < M->modes; i += 2u) {
+            if (i < lo || i + 1u >= hi) continue;
+            const uint32_t k = d * per + i / 2u;
+            for (uint32_t v = 0u; v < nb; v++) {
+                double *x = re + (size_t)v * stride, *y = im + (size_t)v * stride;
+                host_mzi_apply(&x[i - lo], &y[i - lo], &x[i + 1u - lo], &y[i + 1u - lo], M->theta[k], M->phi[k]);
+            }
+        }
+    }
+}
+static void host_mvm_window(const host_mvm *M, uint64_t item, uint32_t *v0, uint32_t *nb, uint32_t *lo_in, uint32_t *hi_in, uint32_t *lo, uint32_t *hi) {
+    const uint32_t blk = (uint32_t)(item % M->nblocks), chunk = (uint32_t)(item / M->nblocks);
+    *v0 = chunk * M->W;
+    *nb = (*v0 + M->W <= M->batch) ? M->W : M->batch - *v0;
+    *lo_in = blk * M->B;
+    *hi_in = (*lo_in + M->B < M->modes) ? *lo_in + M->B : M->modes;
+    *lo = *lo_in > M->T ? *lo_in - M->T : 0u;
+    *hi = (*hi_in + M->T < M->modes) ? *hi_in + M->T : M->modes;
+}
+static void host_mvm_get(void *ctx, unsigned char *ls, uint64_t item) {
+    const host_mvm *M = (const host_mvm *)ctx;
+    uint32_t v0, nb, lo_in, hi_in, lo, hi;
+    host_mvm_window(M, item, &v0, &nb, &lo_in, &hi_in, &lo, &hi);
+    const uint32_t w = hi - lo;
+    double *re = (double *)(void *)ls, *im = re + (size_t)nb * w;
+    for (uint32_t v = 0u; v < nb; v++) {
+        memcpy(re + (size_t)v * w, M->src_re + (size_t)(v0 + v) * M->modes + lo, (size_t)w * sizeof(double));
+        memcpy(im + (size_t)v * w, M->src_im + (size_t)(v0 + v) * M->modes + lo, (size_t)w * sizeof(double));
+    }
+}
+static void host_mvm_run(void *ctx, unsigned char *ls, uint64_t item) {
+    const host_mvm *M = (const host_mvm *)ctx;
+    uint32_t v0, nb, lo_in, hi_in, lo, hi;
+    host_mvm_window(M, item, &v0, &nb, &lo_in, &hi_in, &lo, &hi);
+    const uint32_t w = hi - lo;
+    double *re = (double *)(void *)ls, *im = re + (size_t)nb * w;
+    host_mvm_columns(M, re, im, lo, hi, nb, w, M->d0, M->d1);
+}
+static void host_mvm_put(void *ctx, unsigned char *ls, uint64_t item) {
+    const host_mvm *M = (const host_mvm *)ctx;
+    uint32_t v0, nb, lo_in, hi_in, lo, hi;
+    host_mvm_window(M, item, &v0, &nb, &lo_in, &hi_in, &lo, &hi);
+    const uint32_t w = hi - lo;
+    const double *re = (const double *)(const void *)ls, *im = re + (size_t)nb * w;
+    for (uint32_t v = 0u; v < nb; v++) {
+        memcpy(M->dst_re + (size_t)(v0 + v) * M->modes + lo_in, re + (size_t)v * w + (lo_in - lo), (size_t)(hi_in - lo_in) * sizeof(double));
+        memcpy(M->dst_im + (size_t)(v0 + v) * M->modes + lo_in, im + (size_t)v * w + (lo_in - lo), (size_t)(hi_in - lo_in) * sizeof(double));
+    }
+}
+void fascon_accel_job_mvm(FasconAccelJob *job, uint32_t modes, const double *theta, const double *phi, const double *in_re, const double *in_im, double *out_re, double *out_im, uint32_t batch) {
+    const size_t total = (size_t)modes * batch;
+    for (size_t k = 0u; k < total; k++) {
+        out_re[k] = job->stub ? 0.0 : in_re[k];
+        out_im[k] = job->stub ? 0.0 : in_im[k];
+    }
+    if (job->stub || modes < 2u || batch == 0u) return;
+    host_acc_jobctx *J = host_acc_job_ctx(job);
+    host_acc_arena *A = &J->A;
+    host_mvm M;
+    memset(&M, 0, sizeof M);
+    M.modes = modes;
+    M.batch = batch;
+    M.theta = theta;
+    M.phi = phi;
+    A->mvms++;
+    if (!A->tile || A->tile_ls == 0u) {
+        host_mvm_columns(&M, out_re, out_im, 0u, modes, batch, modes, 0u, modes);
+        return;
+    }
+    /* タイルの形: (B + 2T) モード × W 波長 × 16 バイトがローカルストア 1 面（PC は 256 KiB まで）に入り、項目の数がワーカーの
+     * 数より少なくならないように / the tile shape: (B + 2T) modes x W wavelengths x 16 bytes fit in one local store (256 KiB at
+     * most on the PC), with at least as many items as workers where possible */
+    const uint64_t amps = (A->tile_ls > HOST_ACC_LS_MAX ? HOST_ACC_LS_MAX : A->tile_ls) / 16u;
+    host_acc_pool_start();
+    const uint32_t workers = host_acc_nworkers;
+    uint32_t T = modes < 8u ? modes : 8u, B = modes;
+    while (B > 2u * T && (uint64_t)(B + 2u * T) > amps) B = (B + 1u) / 2u;
+    while ((uint64_t)(B + 2u * T) > amps && T > 1u) T /= 2u;
+    if ((uint64_t)(B + 2u * T) > amps) B = (uint32_t)(amps > 2u * T ? amps - 2u * T : 1u);
+    uint32_t W = (uint32_t)(amps / (B + 2u * T));
+    if (W < 1u) W = 1u;
+    if (W > batch) W = batch;
+    if (W > (batch + workers - 1u) / workers) W = (batch + workers - 1u) / workers;
+    uint32_t nchunks = (batch + W - 1u) / W;
+    if (nchunks < workers && B >= 4u * T) {
+        /* 波長だけでは足りない: 空間でも分ける（区画は光錐の 2 倍より細くしない） / wavelengths alone are not enough: split
+         * spatially too (blocks no thinner than twice the light cone) */
+        const uint32_t want = (workers + nchunks - 1u) / nchunks;
+        uint32_t nb = (modes + want - 1u) / want;
+        if (nb < 2u * T) nb = 2u * T;
+        if (nb < B) B = nb;
+    }
+    M.B = B;
+    M.T = T;
+    M.W = W;
+    M.nblocks = (modes + B - 1u) / B;
+    nchunks = (batch + W - 1u) / W;
+    double *tmp_re = (double *)host_acc_calloc(total, sizeof(double)), *tmp_im = (double *)host_acc_calloc(total, sizeof(double));
+    double *a_re = out_re, *a_im = out_im, *b_re = tmp_re, *b_im = tmp_im;
+    uint32_t tiles = 0u;
+    for (uint32_t d0 = 0u; d0 < modes; d0 += T) {
+        M.d0 = d0;
+        M.d1 = d0 + T < modes ? d0 + T : modes;
+        M.src_re = a_re;
+        M.src_im = a_im;
+        M.dst_re = b_re;
+        M.dst_im = b_im;
+        host_acc_parallel((uint64_t)M.nblocks * nchunks, host_mvm_get, host_mvm_run, host_mvm_put, &M);
+        double *t = a_re;
+        a_re = b_re;
+        b_re = t;
+        t = a_im;
+        a_im = b_im;
+        b_im = t;
+        tiles++;
+        A->runs++;
+        A->chunks += (uint64_t)M.nblocks * nchunks;
+    }
+    if (a_re != out_re) {
+        memcpy(out_re, a_re, total * sizeof(double));
+        memcpy(out_im, a_im, total * sizeof(double));
+    }
+    free(tmp_re);
+    free(tmp_im);
+    A->mvm_b = B;
+    A->mvm_t = T;
+    A->mvm_w = W;
+    A->mvm_modes = modes;
+    if (host_acc_stats()) fprintf(stderr, "[host] photonic mvm (bind_spe): %u modes x %u wavelengths -> %u depth tile(s) of %u column(s), each %u spatial block(s) of %u modes (+%u light cone per side) x %u WDM chunk(s) of %u wavelength(s), local store %u B\n", (unsigned)modes, (unsigned)batch, (unsigned)tiles, (unsigned)T, (unsigned)M.nblocks, (unsigned)B, (unsigned)T, (unsigned)nchunks, (unsigned)W, (unsigned)(A->tile_ls > HOST_ACC_LS_MAX ? HOST_ACC_LS_MAX : A->tile_ls));
+}
+
+/* ── FASCON_ACCEL_STATS=1: 終了時の数 / the counts at exit ── */
+static void host_acc_report(const host_acc_arena *A, const char *what) {
+    if (!A->used) return;
+    if (A->domain == FASCON_ACCEL_DOMAIN_QUANTUM) {
+        fprintf(stderr, "[host] quantum %s: %llu flush(es), %llu command(s); cells: %llu merge(s), %llu split(s), largest %llu qubit(s); tiling %s", what, (unsigned long long)A->flushes, (unsigned long long)A->cmds, (unsigned long long)A->merges, (unsigned long long)A->splits, (unsigned long long)A->maxcell, A->tile ? "on" : "off");
+        if (A->tile) fprintf(stderr, " (chunks of 2^%u amplitudes = the low %u qubits of a cell, local store %u B): %llu fused gate(s) in %llu run(s) over %llu chunk(s)", (unsigned)host_q_tile_bits(A), (unsigned)host_q_tile_bits(A), (unsigned)A->tile_ls, (unsigned long long)A->fused, (unsigned long long)A->runs, (unsigned long long)A->chunks);
+        fprintf(stderr, "\n");
+    } else {
+        fprintf(stderr, "[host] photonic %s: %llu flush(es), %llu command(s); Fock cells: %llu merge(s), %llu split(s), largest %llu mode(s); tiling %s", what, (unsigned long long)A->flushes, (unsigned long long)A->cmds, (unsigned long long)A->merges, (unsigned long long)A->splits, (unsigned long long)A->maxcell, A->tile ? "on" : "off");
+        if (A->mvms != 0u) fprintf(stderr, "; %llu mvm(s), last tiled as %u-mode blocks x %u-column depth tiles x %u-wavelength chunks (%llu chunk run(s))", (unsigned long long)A->mvms, (unsigned)A->mvm_b, (unsigned)A->mvm_t, (unsigned)A->mvm_w, (unsigned long long)A->chunks);
+        fprintf(stderr, "\n");
+    }
+}
+static void host_acc_report_all(void) {
+    char what[48];
+    for (uint32_t d = 0u; d < 2u; d++) {
+        for (uint32_t i = 0u; i < HOST_ACC_ARENAS; i++) {
+            snprintf(what, sizeof what, "table %u", (unsigned)i);
+            host_acc_report(&host_acc_tab[d][i], what);
+        }
+    }
+    HOST_ACC_LOCK();
+    for (uint32_t d = 0u; d < 2u; d++) host_acc_report(&host_acc_jobs[d].A, "batch runs");
+    HOST_ACC_UNLOCK();
+}
+#endif /* F20_ACCEL_LIVE */
+#endif /* (FASCON2_SPE && !F20_SPE_STUB) || F20_ACCEL_LIVE */
+
 /* ───── I/O ポート（port_io）の真似 / emulated I/O ports (port_io) ─────
  *   - COM1（0x3f8〜0x3ff）は 16550 を真似る: 送信（THR）は標準出力へ、LSR は「送信可」（0x60）。DLAB = 1 の間の 0x3f8 は除数
  *   - 受信（RBR）は既定で MMIO の真似と同じ「受信あり・値 0」。環境変数 FASCON_HOST_STDIN=1 なら標準入力から読む

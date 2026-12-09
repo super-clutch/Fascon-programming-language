@@ -843,7 +843,7 @@ impl<'a, 'p> Fa<'a, 'p> {
             }
             // QPU へ渡す値（ゲートの角度・回路の番号・ショット数）: 装置へ出る / values handed to a QPU (gate angles, circuit
             // numbers, shot counts) leave for a device
-            Some(MethodKind::QpuGate(..)) | Some(MethodKind::QpuGateAt(..)) | Some(MethodKind::QpuDispatch(_)) => {
+            Some(MethodKind::QpuGate(..)) | Some(MethodKind::QpuGateAt(..)) | Some(MethodKind::QpuDispatch(_)) | Some(MethodKind::AccelElem(..)) | Some(MethodKind::OptHomodyne(_)) | Some(MethodKind::SpeDispatch(..)) => {
                 if self.concrete(all) {
                     self.f3307(e.span, "QPU（量子ゲートの角度・回路の実行）への受け渡し", "handing it to a QPU (a gate angle or a circuit run)");
                 }

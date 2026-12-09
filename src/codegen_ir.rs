@@ -1494,6 +1494,11 @@ impl<'a, 'p> Cg<'a, 'p> {
                         // 回数が決まっているので本体にコミット点は置かず、出口で 1 回 / fixed trip count: one commit at the exit
                         self.scopes.push(Vec::new());
                         let v = self.declare_local(*bind);
+                        // #[spe_kernel] の中のループ: ベクトル化の合図（clang。GCC は関数の属性で） / a loop inside a
+                        // #[spe_kernel]: a vectorization hint (clang; GCC gets it from the function attribute)
+                        if self.s.spe_kernels.contains(&self.cur_fn) {
+                            self.emit("F20_SPE_SIMD");
+                        }
                         self.emit(format!("for ({} {} = {}; {} < {}; {}++) {{", ct, v, l, v, h, v));
                         self.loops.push(LoopInfo::new(self.scopes.len(), None));
                         self.gc_loop_poll();
@@ -3300,6 +3305,77 @@ impl<'a, 'p> Cg<'a, 'p> {
                 let f = self.val(&args[0]);
                 format!("arena_{}_reclaim({}, {})", n, f, if matches!(k, MethodKind::GpuReclaimWait(_)) { 1 } else { 0 })
             }
+            // quantum_arena（2026-12）: ゲートは共通プラグイン ABI の op1 / op2（汎用の gate1 / gate2 と同じ C）
+            // quantum_arena (December 2026): gates go through op1 / op2 of the common plugin ABI (the same C as the generic
+            // gate1 / gate2)
+            MethodKind::QpuGate(a, op) if self.s.t.arenas[a].accel() => {
+                let (nq, angle) = crate::sema::qpu_gate(op).map_or((1u8, false), |g| (g.1, g.2));
+                let aop = crate::sema::AccelOp { modes: nq, at: false, width: 0, id: Some(op), generic: false, nparams: u8::from(angle) };
+                self.accel_op_c(e, a, aop, args)
+            }
+            MethodKind::QpuGateAt(a, op, count) if self.s.t.arenas[a].accel() => {
+                let (nq, angle) = crate::sema::qpu_gate(op).map_or((1u8, false), |g| (g.1, g.2));
+                let aop = crate::sema::AccelOp { modes: nq, at: true, width: count, id: Some(op), generic: false, nparams: u8::from(angle) };
+                self.accel_op_c(e, a, aop, args)
+            }
+            MethodKind::AccelElem(a, op) => self.accel_op_c(e, a, op, args),
+            // photonic_arena の検出: 光モード（光バス）は値で消える / photonic detection: the mode (bus) is consumed by value
+            MethodKind::OptDetect(a) | MethodKind::OptHomodyne(a) | MethodKind::OptDetectBus(a, _) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let m = self.val(&args[0]);
+                let m = self.hoist_any(&self.ty(&args[0]).clone(), &m);
+                match k {
+                    MethodKind::OptHomodyne(_) => {
+                        let th = match args.get(1) {
+                            Some(x) => self.val(x),
+                            None => "0.0".to_string(),
+                        };
+                        let site = self.site(e.span);
+                        self.commit(&site);
+                        format!("arena_{}_homodyne({}, (double)({}))", n, m, th)
+                    }
+                    MethodKind::OptDetectBus(_, count) => {
+                        let site = self.site(e.span);
+                        self.commit(&site);
+                        format!("arena_{}_detect_bus({}, {}u)", n, m, count)
+                    }
+                    _ => {
+                        let site = self.site(e.span);
+                        self.commit(&site);
+                        format!("arena_{}_detect({})", n, m)
+                    }
+                }
+            }
+            MethodKind::AccelBindSpe(a, _) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let site = self.site(e.span);
+                self.commit(&site);
+                format!("arena_{}_bind_spe()", n)
+            }
+            // spe_arena: カーネルを仮想 SPE へ出す（DMA の踏み台と直接の関数の 2 つを渡す） / send a kernel to a virtual SPE (the
+            // DMA trampoline and the direct function are both passed)
+            MethodKind::SpeDispatch(a, fi) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let kname = if fi == usize::MAX { "?".to_string() } else { self.s.t.fns[fi].name.clone() };
+                let at = self.ty(&args[1]).clone();
+                let av = self.val(&args[1]);
+                let av = match at {
+                    Ty::Float(FloatTy::F64) => format!("f20_f64_to_bits({})", av),
+                    Ty::Float(FloatTy::F32) => format!("(uint64_t)f20_f32_to_bits({})", av),
+                    _ => format!("(uint64_t)({})", av),
+                };
+                let av = self.hoist_any(&Ty::Int(IntTy::U64), &av);
+                let h = self.val(&args[2]);
+                let site = self.site(e.span);
+                self.commit(&site);
+                format!("arena_{n}_sdispatch(fsc_spe_dma_{n}_{k}, fsc_spe_direct_{n}_{k}, {av}, {h})", n = n, k = kname, av = av, h = h)
+            }
+            MethodKind::SpeReclaim(a) | MethodKind::SpeReclaimWait(a) => {
+                let n = self.s.t.arenas[a].name.clone();
+                let f = self.val(&args[0]);
+                format!("arena_{}_sreclaim({}, {})", n, f, if matches!(k, MethodKind::SpeReclaimWait(_)) { 1 } else { 0 })
+            }
+            MethodKind::SpeLocalStore(a) => format!("((uintptr_t)ARENA_{}_LS)", self.s.t.arenas[a].name),
             // qpu_arena: 装置に触る前に、それまでの検査の結果（ラッチ）を確かめる / qpu_arena: check the latched results
             // before touching the device
             MethodKind::QpuAlloc(a) => {

@@ -51,6 +51,9 @@ pub struct HpcIo {
     pub allowed: bool,
     /// どのルートから届くか（roots の添字） / the root it is reached from (an index into roots)
     pub root: usize,
+    /// photonic_arena / quantum_arena / spe_arena の操作（F3910。2026-12） / an operation of a photonic_arena / quantum_arena /
+    /// spe_arena (F3910; December 2026)
+    pub accel: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +69,10 @@ pub struct HpcInfo {
     pub numa_arenas: Vec<(usize, u32)>,
     pub no_smt: bool,
 }
+
+/// io の説明の頭に付ける印（F3910 の対象。報告の前に外す） / the marker put at the start of an io description (the subject of
+/// F3910; removed before reporting)
+const ACCEL_MARK: &str = "\u{1}";
 
 fn has_allow_hpc_io(fd: &FnDef) -> bool {
     fd.attrs.iter().any(|a| a.name == "allow" && (a.ident_arg.as_deref() == Some("hpc_io") || a.kv.iter().any(|(k, v, _)| k == "hpc_io" || matches!(v, AttrVal::Ident(x) if x == "hpc_io"))))
@@ -115,6 +122,13 @@ fn sites(s: &Sema, body: &Block) -> (Vec<(Span, String, String)>, Vec<(Span, Str
                 MethodKind::GpuDispatch(a) | MethodKind::GpuReclaim(a) | MethodKind::GpuReclaimWait(a) => {
                     let n = &s.t.arenas[*a].name;
                     io.push((e.span, format!("gpu_arena `{}` の gpu_dispatch / reclaim", n), format!("gpu_dispatch / reclaim on the gpu_arena `{}`", n)));
+                }
+                // photonic_arena / quantum_arena / spe_arena（F3910）: 下の印の付いた行で数える / counted below with a marker (F3910)
+                k2 if s.accel_op_arena(k2).is_some() => {
+                    let a = s.accel_op_arena(k2).unwrap_or(0);
+                    let n = &s.t.arenas[a].name;
+                    let kw = s.t.arenas[a].kind_kw();
+                    io.push((e.span, format!("{}{} `{}` の操作（光・量子・SPE のコマンドの列と装置との往復）", ACCEL_MARK, kw, n), format!("{}an operation on the {} `{}` (the photonic / quantum / SPE command queue and device round trips)", ACCEL_MARK, kw, n)));
                 }
                 MethodKind::QpuAlloc(a) | MethodKind::QpuGate(a, _) | MethodKind::QpuMeasure(a) | MethodKind::QpuReset(a) | MethodKind::QpuDispatch(a) | MethodKind::QpuReclaim(a) | MethodKind::QpuReclaimWait(a) | MethodKind::QpuAllocReg(a, _) | MethodKind::QpuGateAt(a, _, _) | MethodKind::QpuMeasureReg(a, _) | MethodKind::QpuResetReg(a, _) => {
                     let n = &s.t.arenas[*a].name;
@@ -220,7 +234,9 @@ pub fn analyze(s: &mut Sema) {
                         x.root = ri;
                     }
                 } else {
-                    io.push(HpcIo { func: f, span: sp, what_ja: ja, what_en: en, allowed, root: ri });
+                    let accel = ja.starts_with(ACCEL_MARK);
+                    let (ja, en) = (ja.trim_start_matches(ACCEL_MARK).to_string(), en.trim_start_matches(ACCEL_MARK).to_string());
+                    io.push(HpcIo { func: f, span: sp, what_ja: ja, what_en: en, allowed, root: ri, accel });
                 }
             }
             for (sp, ja, en) in allocs {
@@ -251,6 +267,24 @@ pub fn analyze(s: &mut Sema) {
         let rname = s.t.fns[r.func].name.clone();
         let core_ja = r.core.map_or("（実行時に決まるコア）".to_string(), |c| format!("コア {}", c));
         let core_en = r.core.map_or("(a core chosen at run time)".to_string(), |c| format!("core {}", c));
+        // photonic_arena / quantum_arena / spe_arena の操作（F3910。2026-12） / operations of a photonic_arena / quantum_arena /
+        // spe_arena (F3910; December 2026)
+        if x.accel {
+            diags.push(
+                Diag::warning(
+                    "F3910",
+                    x.span,
+                    format!("計算コアのルートから光・量子・SPE の操作が届きます: {} を、{} のルート `{}` から届く `{}` が使います", x.what_ja, core_ja, rname, s.t.fns[x.func].name),
+                    format!("a photonic / quantum / SPE operation is reached from a compute-core root: {} is used by `{}`, reached from the {} root `{}`", x.what_en, s.t.fns[x.func].name, core_en, rname),
+                )
+                .note(r.span, "計算コアのルートはここ", "the compute-core root is here")
+                .hint(
+                    "@opt / @qpu / @spe の操作はコマンドの列の送信と装置との往復（数マイクロ秒〜数ミリ秒）を伴い、計算コアのジッタになります。管理コア（コア 0）にまとめるか、わざとなら関数かルートに `#[allow(hpc_io)]` を付けます",
+                    "operations on @opt / @qpu / @spe send command queues and make device round trips (microseconds to milliseconds), which become jitter on a compute core; gather them on the management core (core 0), or put `#[allow(hpc_io)]` on the function or the root if it is intended",
+                ),
+            );
+            continue;
+        }
         diags.push(
             Diag::warning(
                 "F3901",

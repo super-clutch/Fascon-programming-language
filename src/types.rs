@@ -279,7 +279,52 @@ pub struct ArenaInfo {
     /// `qpu_arena`: 量子ビットの表（ハンドルは移動専用の `Qubit<@q>` と `QReg<@q, N>`、要素は装置の量子ビット番号と本数の u64）
     /// a table of qubits (handles are move-only `Qubit<@q>` and `QReg<@q, N>`; the element is a u64 of the device qubit
     /// number and the count)
+    /// quantum_arena と photonic_arena もこの印を持つ（移動・借用・保存の禁止・有効範囲の出口の後始末の規則を共有する）
+    /// quantum_arena and photonic_arena carry this flag too (they share the rules for moves, borrows, the storage ban and
+    /// the clean-up at scope exits)
     pub qpu: bool,
+    /// `spe_arena`（2026-12）: Cell の SPE へ DMA で貸し出すチャンクの表（ハンドルは移動専用の `SpeBuf<@s>`、`Ty::GpuBuf` を使う）
+    /// a table of chunks lent to Cell SPEs by DMA (handles are move-only `SpeBuf<@s>`, represented as `Ty::GpuBuf`)
+    pub spe: bool,
+    /// `photonic_arena`（2026-12）: 光モードの表（`OptMode<@o>` = `Ty::Qubit`、`OptBus<@o, N>` = `Ty::QReg`、
+    /// `OptFence<@o>` = `Ty::QpuFence`） / a table of optical modes (`OptMode<@o>` = `Ty::Qubit`, `OptBus<@o, N>` =
+    /// `Ty::QReg`, `OptFence<@o>` = `Ty::QpuFence`)
+    pub photonic: bool,
+    /// `quantum_arena`（2026-12）: 共通プラグイン ABI（fascon_accel_abi.h）の量子ビットの表 / a table of qubits on the common
+    /// plugin ABI (fascon_accel_abi.h)
+    pub quantum: bool,
+    /// spe_arena の `#[local_store(BYTES)]`（既定 262,144） / the `#[local_store(BYTES)]` of an spe_arena (262,144 by default)
+    pub local_store: u64,
+    /// photonic_arena / quantum_arena を結び付けた spe_arena（`@o.bind_spe(@s)`） / the spe_arena a photonic_arena or
+    /// quantum_arena is bound to (`@o.bind_spe(@s)`)
+    pub bind_spe: Option<usize>,
+    /// 結び付けがトップレベルの宣言か（false = 関数の中の文） / whether the binding is a top-level declaration (false = a
+    /// statement inside a function)
+    pub bind_static: bool,
+}
+
+impl ArenaInfo {
+    /// 光・量子のチャネルの表（photonic_arena・quantum_arena: 共通プラグイン ABI を使う） / a photonic or quantum channel table
+    /// (photonic_arena, quantum_arena: they use the common plugin ABI)
+    pub fn accel(&self) -> bool {
+        self.photonic || self.quantum
+    }
+    /// 宣言のキーワード / the declaring keyword
+    pub fn kind_kw(&self) -> &'static str {
+        if self.photonic {
+            "photonic_arena"
+        } else if self.quantum {
+            "quantum_arena"
+        } else if self.qpu {
+            "qpu_arena"
+        } else if self.spe {
+            "spe_arena"
+        } else if self.gpu {
+            "gpu_arena"
+        } else {
+            "arena"
+        }
+    }
 }
 
 /// `chan @ch: own T[CAP];`
@@ -404,11 +449,14 @@ impl Tables {
             Ty::Str => "Str".to_string(),
             Ty::Slice(e) => format!("[{}]", self.display(e)),
             Ty::Dma(a) => format!("Dma<{}>", self.arenas[*a].name),
-            Ty::GpuBuf(a) => format!("GpuBuf<{}>", self.arenas[*a].name),
-            Ty::GpuFence(a) => format!("GpuFence<{}>", self.arenas[*a].name),
-            Ty::Qubit(a) => format!("Qubit<{}>", self.arenas[*a].name),
-            Ty::QReg(a, n) => format!("QReg<{}, {}>", self.arenas[*a].name, n),
-            Ty::QpuFence(a) => format!("QpuFence<{}>", self.arenas[*a].name),
+            // 名前はアリーナの種類で変わる（spe_arena は SpeBuf・SpeFence、photonic_arena は OptMode・OptBus・OptFence）
+            // the names depend on the kind of arena (SpeBuf / SpeFence for spe_arena, OptMode / OptBus / OptFence for
+            // photonic_arena)
+            Ty::GpuBuf(a) => format!("{}<{}>", if self.arenas[*a].spe { "SpeBuf" } else { "GpuBuf" }, self.arenas[*a].name),
+            Ty::GpuFence(a) => format!("{}<{}>", if self.arenas[*a].spe { "SpeFence" } else { "GpuFence" }, self.arenas[*a].name),
+            Ty::Qubit(a) => format!("{}<{}>", if self.arenas[*a].photonic { "OptMode" } else { "Qubit" }, self.arenas[*a].name),
+            Ty::QReg(a, n) => format!("{}<{}, {}>", if self.arenas[*a].photonic { "OptBus" } else { "QReg" }, self.arenas[*a].name, n),
+            Ty::QpuFence(a) => format!("{}<{}>", if self.arenas[*a].photonic { "OptFence" } else { "QpuFence" }, self.arenas[*a].name),
             Ty::Never => "!".to_string(),
             Ty::Struct(s) => self.structs[*s].name.clone(),
             Ty::Option(i) => format!("Option<{}>", self.display(i)),

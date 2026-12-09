@@ -177,6 +177,44 @@ pub const TASK_CAP_MAX: u64 = 256;
 /// qpu_arena の容量の上限（論理量子ビットの数） / the capacity limit of a qpu_arena (the number of logical qubits)
 pub const QPU_CAP_MAX: u64 = 4096;
 
+// ───── Cell 理論・光・量子の拡張（2026-12。docs/SPEC-1.0-ACCEL.ja.md） / the Cell, photonic and quantum extensions ─────
+/// spe_arena の容量を書かないときのスロット数 / the slot count of an spe_arena written without a capacity
+pub const SPE_CAP_DEFAULT: u64 = 16;
+/// `#[local_store(BYTES)]` の既定（Cell の SPE のローカルストアと同じ 256 KiB） / the default of `#[local_store(BYTES)]`
+/// (256 KiB, the local store of a Cell SPE)
+pub const LOCAL_STORE_DEFAULT: u64 = 262_144;
+/// `#[local_store(BYTES)]` の範囲（F2710） / the range of `#[local_store(BYTES)]` (F2710)
+pub const LOCAL_STORE_MIN: u64 = 1024;
+pub const LOCAL_STORE_MAX: u64 = 16 << 20;
+/// photonic_arena の光バス・quantum_arena のレジスタの幅の上限（測定の結果を u64 に並べるため。F2720 / F2730）
+/// the width limit of photonic_arena buses and quantum_arena registers (results are packed into a u64; F2720 / F2730)
+pub const ACCEL_REG_MAX: u64 = 64;
+/// bind_spe の最小タイル（バイト）。量子: 2^10 個の振幅（16 KiB）の 2 面（ダブルバッファリング）、光: 16 モード × 16 モードの
+/// 伝達行列の区画（4 KiB）と 16 波長の場（4 KiB）の 2 面（F2715）
+/// the minimum tile of bind_spe (bytes). Quantum: two buffers (double buffering) of 2^10 amplitudes (16 KiB); photonic:
+/// two buffers of a 16 x 16 block of the transfer matrix (4 KiB) and the fields of 16 wavelengths (4 KiB) (F2715)
+pub const SPE_MIN_TILE_QUANTUM: u64 = 2 * 1024 * 16;
+pub const SPE_MIN_TILE_PHOTONIC: u64 = 2 * (16 * 16 * 16 + 16 * 16 * 16);
+
+/// quantum_arena の汎用ゲート `gate1` / `gate2` の番号（FASCON_QPU_* と同じ。13 = U3(θ, φ, λ)）。128〜255 はプラグインが
+/// 決める番号で、組み込みのシミュレータは知らない番号をパニック 0x0015 で止める
+/// the numbers of the generic gates `gate1` / `gate2` of a quantum_arena (as FASCON_QPU_*; 13 = U3(θ, φ, λ)); 128 to 255
+/// are numbers defined by plugins, and the built-in simulator stops unknown numbers with panic 0x0015
+pub const QUANTUM_GATE1_IDS: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+pub const QUANTUM_GATE2_IDS: &[u8] = &[32, 33, 34, 35, 36, 37];
+/// photonic_arena の素子: (メソッド名, 番号 FASCON_OPT_*, モードの数, 引数の数)。elem1 / elem2 の番号と同じ。128〜255 は
+/// プラグインが決める番号
+/// photonic_arena elements: (method name, number FASCON_OPT_*, modes, parameters); the same numbers as elem1 / elem2;
+/// 128 to 255 are numbers defined by plugins
+pub const OPT_ELEMS: [(&str, u8, u8, u8); 5] = [("phase_shift", 1, 1, 1), ("displace", 2, 1, 2), ("single_photon", 3, 1, 0), ("beam_splitter", 1, 2, 2), ("mzi", 2, 2, 2)];
+/// 素子の番号の C のマクロ名 / the C macro name of an element number
+pub fn opt_elem_macro(id: u8, modes: u8) -> String {
+    match OPT_ELEMS.iter().find(|e| e.1 == id && e.2 == modes) {
+        Some(e) => format!("FASCON_OPT_{}", e.0.to_ascii_uppercase()),
+        None => format!("{}u", id),
+    }
+}
+
 /// qpu_arena のゲート: (メソッド名, 番号 FASCON_QPU_*, 量子ビットの数, 角度を取るか)。番号は runtime/fascon2_rt.h と同じ
 /// qpu_arena gates: (method name, number FASCON_QPU_*, how many qubits, whether it takes an angle); the numbers match
 /// runtime/fascon2_rt.h
@@ -211,6 +249,39 @@ pub fn qpu_gate_macro(op: u8) -> String {
     match qpu_gate(op) {
         Some((n, _, _)) => format!("FASCON_QPU_{}", n.to_ascii_uppercase()),
         None => format!("{}u", op),
+    }
+}
+
+/// photonic_arena / quantum_arena の 1 つの素子・ゲートの形 / the shape of one element or gate of a photonic_arena /
+/// quantum_arena
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccelOp {
+    /// 1 = 1 つのチャネル、2 = 2 つ / 1 = one channel, 2 = two
+    pub modes: u8,
+    /// 光バス・レジスタの添字で指すか（`_at`） / picked by index on a bus or register (`_at`)
+    pub at: bool,
+    /// `_at` の光バス・レジスタの幅 / the width of the bus or register of an `_at` operation
+    pub width: u32,
+    /// 素子・ゲートの番号（コンパイル時に決まるとき）。None = 引数の式を実行時に / the element or gate number when known at
+    /// compile time; None = the argument expression, at run time
+    pub id: Option<u8>,
+    /// 番号を引数で書く汎用の形か（elem1 / elem2 / gate1 / gate2 ..） / whether the number is an argument (the generic elem1 /
+    /// elem2 / gate1 / gate2 ..)
+    pub generic: bool,
+    /// ソースに書いた実数の引数の数（残りは 0.0） / the real parameters written in the source (the rest are 0.0)
+    pub nparams: u8,
+}
+
+impl AccelOp {
+    /// 引数の中の位置: (チャネル・添字の数, 番号の位置, 実数の最初の位置) / positions among the arguments: (how many
+    /// channels / indices, the position of the number, the first real parameter)
+    pub fn layout(&self) -> (usize, Option<usize>, usize) {
+        let chans = if self.at { 1 + self.modes as usize } else { self.modes as usize };
+        if self.generic {
+            (chans, Some(chans), chans + 1)
+        } else {
+            (chans, None, chans)
+        }
     }
 }
 
@@ -295,6 +366,26 @@ pub enum MethodKind {
     QpuDispatch(usize),
     QpuReclaim(usize),
     QpuReclaimWait(usize),
+    /// spe_arena（2026-12）: `@s.dispatch(kernel, arg, h)`（2 つ目の usize はカーネル関数の番号。h は消え、SpeFence が返る）・
+    /// `@s.reclaim(f)`（待たない）・`@s.reclaim_wait(f)`（完了まで待つ: Sleep 効果）・`@s.local_store()`（バイト数）
+    /// spe_arena (December 2026): `@s.dispatch(kernel, arg, h)` (the second usize is the kernel function; h is consumed and
+    /// a SpeFence comes back), `@s.reclaim(f)` (no waiting), `@s.reclaim_wait(f)` (waits: the Sleep effect),
+    /// `@s.local_store()` (bytes)
+    SpeDispatch(usize, usize),
+    SpeReclaim(usize),
+    SpeReclaimWait(usize),
+    SpeLocalStore(usize),
+    /// photonic_arena / quantum_arena の素子・ゲート（汎用の elem1 / elem2 / gate1 / gate2 と、その糖衣）
+    /// elements and gates of a photonic_arena / quantum_arena (the generic elem1 / elem2 / gate1 / gate2 and their sugar)
+    AccelElem(usize, AccelOp),
+    /// photonic_arena: `photon_detect(m)`（光子の数 u32）・`homodyne(m, θ)`（直交位相 f64）・`detect_bus(bus)`（u64 のビット列）。
+    /// m / bus は消える / photonic_arena: `photon_detect(m)` (a photon count u32), `homodyne(m, θ)` (a quadrature f64),
+    /// `detect_bus(bus)` (a u64 of bits); m / bus are consumed
+    OptDetect(usize),
+    OptHomodyne(usize),
+    OptDetectBus(usize, u32),
+    /// 関数の中の `@o.bind_spe(@s)`（2 つ目は spe_arena） / `@o.bind_spe(@s)` inside a function (the second is the spe_arena)
+    AccelBindSpe(usize, usize),
     /// 窓とビュー: `s.len()`、`x.window(off, len)` / `window_mut`（bool = 書き込み可）、`x.view(T, off)` / `view_mut`
     /// （構造体の番号）、`x.read(T, off)`（複製）、`d.copy_from(s)`
     /// windows and views
@@ -502,6 +593,11 @@ pub struct Sema<'p> {
     /// 暗号モードの #[secret] の解析結果（暗号モードでないプログラムでは None） / results of the crypto-mode #[secret] analysis
     /// (None for programs that are not in crypto mode)
     pub crypto: Option<crate::secret::SecretInfo>,
+    /// いま検査している quantum_arena / photonic_arena のメソッドの表（qpu_arena と共有する検査の文言をその表の言葉にする）
+    /// the quantum_arena / photonic_arena whose method is being checked (shared qpu_arena checks speak its terms)
+    pub accel_ctx: Option<usize>,
+    /// `#[spe_kernel]` を付けた関数 / functions marked `#[spe_kernel]`
+    pub spe_kernels: HashSet<usize>,
 }
 
 fn is_struct_name(s: &str) -> bool {
@@ -586,11 +682,118 @@ impl<'p> Sema<'p> {
             crypto_import: false,
             crypto_spans: Vec::new(),
             crypto: None,
+            accel_ctx: None,
+            spe_kernels: HashSet::new(),
         }
     }
 
     fn err(&mut self, d: Diag) {
+        let d = match self.accel_ctx {
+            Some(a) if self.t.arenas.get(a).map_or(false, |x| x.accel()) => self.kindify(a, d),
+            _ => d,
+        };
         self.diags.push(d);
+    }
+
+    /// Cell・光・量子の拡張の操作のうち、コマンドの列を送る（バッチフラッシュ）か完了を待つもの（F3911 の対象）。アリーナを返す
+    /// among the operations of the Cell, photonic and quantum extensions, those that send the command queue (a batch flush)
+    /// or wait for completion (the subject of F3911); returns the arena
+    pub fn accel_flush_op(&self, k: &MethodKind) -> Option<usize> {
+        match *k {
+            MethodKind::QpuMeasure(a) | MethodKind::QpuMeasureReg(a, _) | MethodKind::QpuResetReg(a, _) | MethodKind::QpuDispatch(a) | MethodKind::QpuReclaimWait(a) if self.t.arenas[a].accel() => Some(a),
+            MethodKind::OptDetect(a) | MethodKind::OptHomodyne(a) | MethodKind::OptDetectBus(a, _) | MethodKind::SpeDispatch(a, _) | MethodKind::SpeReclaimWait(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// Cell・光・量子の拡張の操作のアリーナ（コマンドを積むだけのものも含む） / the arena of an operation of the Cell, photonic
+    /// and quantum extensions (queue-only operations included)
+    pub fn accel_op_arena(&self, k: &MethodKind) -> Option<usize> {
+        if let Some(a) = self.accel_flush_op(k) {
+            return Some(a);
+        }
+        match *k {
+            MethodKind::AccelElem(a, _) | MethodKind::AccelBindSpe(a, _) | MethodKind::SpeReclaim(a) => Some(a),
+            MethodKind::QpuAlloc(a) | MethodKind::QpuAllocReg(a, _) | MethodKind::QpuGate(a, _) | MethodKind::QpuGateAt(a, _, _) | MethodKind::QpuReset(a) | MethodKind::QpuReclaim(a) if self.t.arenas[a].accel() => Some(a),
+            _ => None,
+        }
+    }
+
+    /// アリーナ a の言葉で報告する（quantum_arena / photonic_arena なら kindify） / report in the terms of arena a (kindify for a
+    /// quantum_arena / photonic_arena)
+    fn err_k(&mut self, a: usize, d: Diag) {
+        let d = if self.t.arenas.get(a).map_or(false, |x| x.accel()) { self.kindify(a, d) } else { d };
+        self.diags.push(d);
+    }
+
+    /// quantum_arena / photonic_arena の検査で、qpu_arena と共有する検査の文言を、その表の言葉に直す（番号も
+    /// photonic_arena なら F273x → F272x） / rewrite the wording of checks shared with qpu_arena in the terms of a quantum_arena /
+    /// photonic_arena (and the codes F273x → F272x for a photonic_arena)
+    pub fn kindify(&self, a: usize, mut d: Diag) -> Diag {
+        let photonic = self.t.arenas[a].photonic;
+        let rw = |t: &str| -> String {
+            let mut t = t.replace("qpu_arena", if photonic { "photonic_arena" } else { "quantum_arena" });
+            // レジスタの添字が実行時に重なったときのパニック: quantum_arena は 0x0016、photonic_arena は 0x0015
+            // the panic when register indices meet at run time: 0x0016 for a quantum_arena, 0x0015 for a photonic_arena
+            t = t.replace("0x0014", if photonic { "0x0015" } else { "0x0016" });
+            if photonic {
+                for (x, y) in [
+                    ("measure_reg / reset_reg", "detect_bus / quench_bus"),
+                    ("measure / reset", "photon_detect / quench"),
+                    ("measure_reg", "detect_bus"),
+                    ("reset_reg", "quench_bus"),
+                    ("`h_at(&mut r, i)`・`cx_at(&mut r, 制御, 標的)`", "`phase_shift_at(&mut bus, ch, φ)`・`beam_splitter_at(&mut bus, ch0, ch1, θ, φ)`"),
+                    ("`h_at(&mut r, i)`, `cx_at(&mut r, control, target)`", "`phase_shift_at(&mut bus, ch, φ)`, `beam_splitter_at(&mut bus, ch0, ch1, θ, φ)`"),
+                    ("`h(&mut q)`・`cx(&mut a, &mut b)`", "`phase_shift(&mut m, φ)`・`beam_splitter(&mut a, &mut b, θ, φ)`"),
+                    ("`h(&mut q)`, `cx(&mut a, &mut b)`", "`phase_shift(&mut m, φ)`, `beam_splitter(&mut a, &mut b, θ, φ)`"),
+                    ("QpuFence<", "OptFence<"),
+                    ("Qubit<", "OptMode<"),
+                    ("QReg<", "OptBus<"),
+                    ("量子レジスタ", "光バス"),
+                    ("量子ビット", "光モード"),
+                    ("レジスタ", "光バス"),
+                    ("ゲート", "素子"),
+                    ("an optical", "an optical"),
+                    ("a qubit", "an optical mode"),
+                    ("qubits", "optical modes"),
+                    ("qubit", "optical mode"),
+                    ("a register", "an optical bus"),
+                    ("registers", "optical buses"),
+                    ("register", "optical bus"),
+                    ("a gate", "an element"),
+                    ("gates", "elements"),
+                    ("gate", "element"),
+                    ("QPU", "photonic device"),
+                ] {
+                    t = t.replace(x, y);
+                }
+            }
+            t
+        };
+        d.ja = rw(&d.ja);
+        d.en = rw(&d.en);
+        for n in d.notes.iter_mut() {
+            n.ja = rw(&n.ja);
+            n.en = rw(&n.en);
+        }
+        if let Some(h) = d.hint_ja.as_mut() {
+            *h = rw(h);
+        }
+        if let Some(h) = d.hint_en.as_mut() {
+            *h = rw(h);
+        }
+        if photonic {
+            d.code = match d.code {
+                "F2730" => "F2720",
+                "F2731" => "F2721",
+                "F2732" => "F2722",
+                "F2733" => "F2723",
+                "F2734" => "F2724",
+                "F2735" => "F2725",
+                c => c,
+            };
+        }
+        d
     }
 
     // ───────────── 整数型変数 / integer type variables ─────────────
@@ -921,6 +1124,8 @@ impl<'p> Sema<'p> {
         // 1. 名前の登録 / register names
         for (i, item) in prog.items.iter().enumerate() {
             match item {
+                // `@o.bind_spe(@s);` はアリーナの宣言のあとで調べる / checked after the arena declarations
+                Item::BindSpe(_) => {}
                 // モジュールは字句の段階で展開済み（残っていれば F3701） / modules were expanded at the token level (F3701 if one is left)
                 Item::Import(im) => {
                     self.err(Diag::error(
@@ -984,6 +1189,9 @@ impl<'p> Sema<'p> {
                         asm: None,
                         sleeps: f.attrs.iter().any(|a| a.name == "sleep"),
                     });
+                    if f.attrs.iter().any(|a| a.name == "spe_kernel") {
+                        self.spe_kernels.insert(self.t.fns.len() - 1);
+                    }
                 }
                 Item::Arena(a) => {
                     if self.t.regions.contains_key(&a.name) {
@@ -991,7 +1199,25 @@ impl<'p> Sema<'p> {
                         continue;
                     }
                     self.t.regions.insert(a.name.clone(), RegionRef::Arena(self.t.arenas.len()));
-                    self.t.arenas.push(ArenaInfo { name: a.name.clone(), elem: Ty::Err, cap: 1, span: a.span, bump: a.bump, task_stack: None, dma: a.dma, shared: a.shared, gc: a.gc, gpu: a.gpu, qpu: a.qpu });
+                    self.t.arenas.push(ArenaInfo {
+                        name: a.name.clone(),
+                        elem: Ty::Err,
+                        cap: 1,
+                        span: a.span,
+                        bump: a.bump,
+                        task_stack: None,
+                        dma: a.dma,
+                        shared: a.shared,
+                        gc: a.gc,
+                        gpu: a.gpu,
+                        qpu: a.qpu,
+                        spe: a.accel.spe,
+                        photonic: a.accel.photonic,
+                        quantum: a.accel.quantum,
+                        local_store: LOCAL_STORE_DEFAULT,
+                        bind_spe: None,
+                        bind_static: false,
+                    });
                 }
                 Item::Port(pd) => {
                     if self.t.regions.contains_key(&pd.name) {
@@ -1081,8 +1307,28 @@ impl<'p> Sema<'p> {
         for item in &prog.items {
             if let Item::Arena(a) = item {
                 self.declare_arena(a);
-                if self.user_mode && (a.task_stack.is_some() || a.dma || a.gpu || a.qpu) {
-                    self.user_ban(a.span, if a.dma { "dma_arena" } else if a.gpu { "gpu_arena" } else if a.qpu { "qpu_arena" } else { "task_arena" });
+                if self.user_mode && (a.task_stack.is_some() || a.dma || a.gpu || a.qpu || a.accel.spe) {
+                    self.user_ban(a.span, if a.dma { "dma_arena" } else if a.gpu { "gpu_arena" } else if a.accel.photonic { "photonic_arena" } else if a.accel.quantum { "quantum_arena" } else if a.qpu { "qpu_arena" } else if a.accel.spe { "spe_arena" } else { "task_arena" });
+                }
+            }
+        }
+        // 3a'. トップレベルの `@o.bind_spe(@s);`（静的な結び付け。2026-12） / top-level `@o.bind_spe(@s);` (static bindings)
+        for item in &prog.items {
+            if let Item::BindSpe(b) = item {
+                let a = match self.t.regions.get(&b.arena) {
+                    Some(RegionRef::Arena(x)) => Some(*x),
+                    _ => None,
+                };
+                let sp = match self.t.regions.get(&b.spe) {
+                    Some(RegionRef::Arena(x)) => Some(*x),
+                    _ => None,
+                };
+                match a {
+                    Some(a) => self.bind_spe(a, sp, b.spe_span, &b.spe, b.span, true),
+                    None => self.err(
+                        Diag::error("F2104", b.arena_span, format!("アリーナ `{}` が見つかりません（`{}.bind_spe(..)`）", b.arena, b.arena), format!("arena `{}` not found (`{}.bind_spe(..)`)", b.arena, b.arena))
+                            .hint("`photonic_arena 名前: 容量;` か `quantum_arena 名前: 容量;` で宣言した名前を書きます", "write a name declared with `photonic_arena name: capacity;` or `quantum_arena name: capacity;`"),
+                    ),
                 }
             }
         }
@@ -1111,7 +1357,7 @@ impl<'p> Sema<'p> {
                         } else {
                             (format!("構造体 `{}` のフィールド", s.name), format!("a field of the struct `{}`", s.name))
                         };
-                        self.f2712(f.ty.span(), &ja, &en);
+                        self.f2712(f.ty.span(), &ja, &en, &ty);
                     }
                     if let Ty::Ref(..) = ty {
                         self.err(
@@ -1230,6 +1476,8 @@ impl<'p> Sema<'p> {
                 self.check_fn(f);
             }
         }
+        // 7'. `#[spe_kernel]` の関数の形と純粋さ（F2712。2026-12） / the shape and purity of `#[spe_kernel]` functions (F2712)
+        self.check_spe_kernels();
         // 8. 関数ポインタを通した呼び出しで呼ばれうる関数（呼び出しリージョン・効果の計算で使う）
         // the functions reachable through function-pointer calls (used by call regions and effects)
         crate::callback::compute_candidates(self);
@@ -1623,7 +1871,8 @@ impl<'p> Sema<'p> {
                 match it {
                     Ty::Err => Ty::Err,
                     ref t if self.has_qubit(t) => {
-                        self.f2712(*span, "own（ヒープ）", "an own (the heap)");
+                        let t = t.clone();
+                        self.f2712(*span, "own（ヒープ）", "an own (the heap)", &t);
                         Ty::Err
                     }
                     ref t if Tables::ownable(t) => Ty::Own(Box::new(it)),
@@ -1819,9 +2068,121 @@ impl<'p> Sema<'p> {
                                     Ty::GpuFence(x)
                                 }
                             }
+                            Some(x) if self.t.arenas[x].spe => {
+                                let n = self.t.arenas[x].name.clone();
+                                let want = if name == "GpuBuf" { "SpeBuf" } else { "SpeFence" };
+                                self.err(
+                                    Diag::error("F2711", *span, format!("`{}` は spe_arena です（`{}<..>` は gpu_arena のもの。spe_arena のハンドルは `{}<{}>`）", n, name, want, n), format!("`{}` is an spe_arena (`{}<..>` belongs to a gpu_arena; the handle of an spe_arena is `{}<{}>`)", n, name, want, n)),
+                                );
+                                Ty::Err
+                            }
                             Some(x) => {
                                 let n = self.t.arenas[x].name.clone();
                                 self.err(Diag::error("F2706", *span, format!("`{}` は gpu_arena ではありません（`{}<..>` は gpu_arena のものです）", n, name), format!("`{}` is not a gpu_arena (`{}<..>` belongs to a gpu_arena)", n, name)));
+                                Ty::Err
+                            }
+                            None => Ty::Err,
+                        }
+                    }
+                    // spe_arena のハンドルと引換券（2026-12。文脈依存: 同じ名前の構造体があればそちら） / the handle and the ticket
+                    // of an spe_arena (December 2026; contextual: a struct of the same name wins)
+                    "SpeBuf" | "SpeFence" if !self.t.struct_by_name.contains_key(name.as_str()) => {
+                        let a = match args.first() {
+                            Some(GenericArg::Arena(a, sp)) if args.len() == 1 => self.resolve_arena_arg(a, *sp, env),
+                            Some(GenericArg::Type(TypeExpr::Path { name: n, args: ta, span: sp })) if args.len() == 1 && ta.is_empty() => self.resolve_arena_arg(n, *sp, env),
+                            _ => {
+                                self.err(Diag::error("F0107", *span, format!("`{}` には spe_arena の名前が 1 つ必要です（`{}<@名前>`）", name, name), format!("`{}` takes one spe_arena name (`{}<@name>`)", name, name)));
+                                None
+                            }
+                        };
+                        match a {
+                            Some(x) if self.t.arenas[x].spe => {
+                                if name == "SpeBuf" {
+                                    Ty::GpuBuf(x)
+                                } else {
+                                    Ty::GpuFence(x)
+                                }
+                            }
+                            Some(x) => {
+                                let n = self.t.arenas[x].name.clone();
+                                self.err(
+                                    Diag::error("F2711", *span, format!("`{}` は spe_arena ではありません（`{}<..>` は spe_arena のものです）", n, name), format!("`{}` is not an spe_arena (`{}<..>` belongs to an spe_arena)", n, name))
+                                        .hint("チャンクの表は `#[local_store(262144)] spe_arena 名前: 要素;` で宣言します。ふつうの表のハンドルは `Id<..>`、gpu_arena は `GpuBuf<..>` です", "declare a table of chunks with `#[local_store(262144)] spe_arena name: Element;`; handles of an ordinary table are `Id<..>`, of a gpu_arena `GpuBuf<..>`"),
+                                );
+                                Ty::Err
+                            }
+                            None => Ty::Err,
+                        }
+                    }
+                    // photonic_arena の光モード・引換券（2026-12。文脈依存） / the optical mode and the ticket of a photonic_arena
+                    // (December 2026; contextual)
+                    "OptMode" | "OptFence" if !self.t.struct_by_name.contains_key(name.as_str()) => {
+                        let a = match args.first() {
+                            Some(GenericArg::Arena(a, sp)) if args.len() == 1 => self.resolve_arena_arg(a, *sp, env),
+                            Some(GenericArg::Type(TypeExpr::Path { name: n, args: ta, span: sp })) if args.len() == 1 && ta.is_empty() => self.resolve_arena_arg(n, *sp, env),
+                            _ => {
+                                self.err(Diag::error("F0107", *span, format!("`{}` には photonic_arena の名前が 1 つ必要です（`{}<@名前>`）", name, name), format!("`{}` takes one photonic_arena name (`{}<@name>`)", name, name)));
+                                None
+                            }
+                        };
+                        match a {
+                            Some(x) if self.t.arenas[x].photonic => {
+                                if name == "OptMode" {
+                                    Ty::Qubit(x)
+                                } else {
+                                    Ty::QpuFence(x)
+                                }
+                            }
+                            Some(x) => {
+                                let n = self.t.arenas[x].name.clone();
+                                self.err(
+                                    Diag::error("F2721", *span, format!("`{}` は photonic_arena ではありません（`{}<..>` は photonic_arena のものです）", n, name), format!("`{}` is not a photonic_arena (`{}<..>` belongs to a photonic_arena)", n, name))
+                                        .hint("光モードの表は `photonic_arena 名前: 容量;` で宣言します。量子ビットは `Qubit<..>`、ふつうの表のハンドルは `Id<..>` です", "declare a table of optical modes with `photonic_arena name: capacity;`; qubits are `Qubit<..>`, handles of an ordinary table `Id<..>`"),
+                                );
+                                Ty::Err
+                            }
+                            None => Ty::Err,
+                        }
+                    }
+                    // N 本の連続した光モードの光バス `OptBus<@o, N>`（N は 1〜64: F2720） / an optical bus of N contiguous modes
+                    // `OptBus<@o, N>` (N is 1 to 64: F2720)
+                    "OptBus" if !self.t.struct_by_name.contains_key(name.as_str()) => {
+                        let a = match args.first() {
+                            Some(GenericArg::Arena(a, sp)) if args.len() == 2 => self.resolve_arena_arg(a, *sp, env),
+                            Some(GenericArg::Type(TypeExpr::Path { name: n, args: ta, span: sp })) if args.len() == 2 && ta.is_empty() => self.resolve_arena_arg(n, *sp, env),
+                            _ => {
+                                self.err(Diag::error("F0107", *span, "`OptBus` には photonic_arena の名前と幅が要ります（`OptBus<@名前, N>`）", "`OptBus` takes a photonic_arena name and a width (`OptBus<@name, N>`)"));
+                                return Ty::Err;
+                            }
+                        };
+                        let n = match args.get(1) {
+                            Some(GenericArg::Int(v, sp)) => Some((*v as i128, *sp)),
+                            Some(GenericArg::Type(TypeExpr::Path { name: c, args: ca, span: sp })) if ca.is_empty() => match self.t.static_by_name.get(c).copied() {
+                                Some(si) => self.eval_static_int(si).map(|v| (v, *sp)),
+                                None => None,
+                            },
+                            _ => None,
+                        };
+                        let Some((n, nsp)) = n else {
+                            self.err(Diag::error("F0107", *span, "`OptBus<@名前, N>` の N は整数か整数の定数（static）です", "the N of `OptBus<@name, N>` must be an integer or an integer constant (static)"));
+                            return Ty::Err;
+                        };
+                        match a {
+                            Some(x) if self.t.arenas[x].photonic => {
+                                let cap = self.t.arenas[x].cap as i128;
+                                if n < 1 || n > ACCEL_REG_MAX as i128 || (cap > 0 && n > cap) {
+                                    let an = self.t.arenas[x].name.clone();
+                                    self.err(
+                                        Diag::error("F2720", nsp, format!("光バス `OptBus<{}, {}>` の幅は 1〜{}（かつ photonic_arena の容量 {} 以下）です", an, n, ACCEL_REG_MAX, cap), format!("the width of the optical bus `OptBus<{}, {}>` must be 1..={} (and at most the capacity {} of the photonic_arena)", an, n, ACCEL_REG_MAX, cap))
+                                            .hint("detect_bus は結果を u64 のビット列で返すので 64 本までです。それより広い光回路は複数の光バスに分けます", "detect_bus returns its result as the bits of a u64, so a bus has at most 64 modes; split wider circuits into several buses"),
+                                    );
+                                    return Ty::Err;
+                                }
+                                Ty::QReg(x, n as u32)
+                            }
+                            Some(x) => {
+                                let an = self.t.arenas[x].name.clone();
+                                self.err(Diag::error("F2721", *span, format!("`{}` は photonic_arena ではありません（`OptBus<..>` は photonic_arena のものです）", an), format!("`{}` is not a photonic_arena (`OptBus<..>` belongs to a photonic_arena)", an)));
                                 Ty::Err
                             }
                             None => Ty::Err,
@@ -1839,6 +2200,12 @@ impl<'p> Sema<'p> {
                             }
                         };
                         match a {
+                            Some(x) if self.t.arenas[x].photonic => {
+                                let n = self.t.arenas[x].name.clone();
+                                let want = if name == "Qubit" { "OptMode" } else { "OptFence" };
+                                self.err(Diag::error("F2721", *span, format!("`{}` は photonic_arena です（`{}<..>` は qpu_arena / quantum_arena のもの。光モードは `{}<{}>`）", n, name, want, n), format!("`{}` is a photonic_arena (`{}<..>` belongs to a qpu_arena / quantum_arena; an optical mode is `{}<{}>`)", n, name, want, n)));
+                                Ty::Err
+                            }
                             Some(x) if self.t.arenas[x].qpu => {
                                 if name == "Qubit" {
                                     Ty::Qubit(x)
@@ -1883,6 +2250,19 @@ impl<'p> Sema<'p> {
                             return Ty::Err;
                         };
                         match a {
+                            Some(x) if self.t.arenas[x].photonic => {
+                                let an = self.t.arenas[x].name.clone();
+                                self.err(Diag::error("F2721", *span, format!("`{}` は photonic_arena です（`QReg<..>` は qpu_arena / quantum_arena のもの。光バスは `OptBus<{}, N>`）", an, an), format!("`{}` is a photonic_arena (`QReg<..>` belongs to a qpu_arena / quantum_arena; an optical bus is `OptBus<{}, N>`)", an, an)));
+                                return Ty::Err;
+                            }
+                            Some(x) if self.t.arenas[x].quantum && (n < 1 || n > ACCEL_REG_MAX as i128) => {
+                                let an = self.t.arenas[x].name.clone();
+                                self.err(
+                                    Diag::error("F2730", nsp, format!("quantum_arena `{}` のレジスタ `QReg<.., {}>` の幅は 1〜{} です", an, n, ACCEL_REG_MAX), format!("the width of the register `QReg<.., {}>` of the quantum_arena `{}` must be 1..={}", n, an, ACCEL_REG_MAX))
+                                        .hint("quantum_arena のレジスタは measure_reg で u64 のビット列に測るので 64 本までです。広い回路は複数のレジスタに分けます", "quantum_arena registers are measured into the bits of a u64 by measure_reg, so they hold at most 64 qubits; split wider circuits into several registers"),
+                                );
+                                return Ty::Err;
+                            }
                             Some(x) if self.t.arenas[x].qpu => {
                                 if n < 1 || n > QPU_CAP_MAX as i128 {
                                     self.err(
@@ -2050,6 +2430,99 @@ impl<'p> Sema<'p> {
 
     // ───────────── アリーナ・MMIO / arenas and MMIO ─────────────
 
+    /// spe_arena の宣言（2026-12）: 要素の型、容量（1〜4096: F2710）、`#[local_store(BYTES)]`（1,024〜16 MiB: F2710）。要素が
+    /// POD か（F2714）と 1 スロットがローカルストアに収まるか（F2710）は、構造体の属性が決まったあと（check_wire_structs）で
+    /// the declaration of an spe_arena (December 2026): the element type, the capacity (1 to 4096: F2710) and
+    /// `#[local_store(BYTES)]` (1,024 to 16 MiB: F2710); whether the element is plain old data (F2714) and whether one slot
+    /// fits in the local store (F2710) are checked once struct attributes are known (check_wire_structs)
+    fn declare_spe_arena(&mut self, ai: usize, a: &ArenaDef) {
+        let elem = self.resolve_type(&a.elem, false, &HashMap::new());
+        if self.has_qubit(&elem) {
+            self.f2712(a.elem.span(), &format!("spe_arena `{}` の要素", a.name), &format!("an element of the spe_arena `{}`", a.name), &elem);
+        }
+        let cap = self.const_u64(&a.cap, "spe_arena の容量", "the spe_arena capacity").unwrap_or(1);
+        if cap == 0 || cap > QPU_CAP_MAX {
+            self.err(
+                Diag::error("F2710", a.cap.span, format!("spe_arena `{}` の容量 {} は 1〜{} の範囲外です（メインメモリに置くチャンクの数）", a.name, cap, QPU_CAP_MAX), format!("the capacity {} of the spe_arena `{}` is outside 1..={} (the number of chunks kept in main memory)", cap, a.name, QPU_CAP_MAX))
+                    .hint(format!("容量を省くと {} スロットです（`spe_arena {}: 要素;`）", SPE_CAP_DEFAULT, a.name), format!("without a capacity it has {} slots (`spe_arena {}: Element;`)", SPE_CAP_DEFAULT, a.name)),
+            );
+        }
+        let mut ls = LOCAL_STORE_DEFAULT;
+        if let Some((v, sp)) = a.accel.local_store {
+            if v == u128::MAX {
+                self.err(Diag::error("F2710", sp, "`#[local_store(バイト数)]` と整数で書きます（例: `#[local_store(262144)]`）", "write `#[local_store(bytes)]` with an integer (e.g. `#[local_store(262144)]`)"));
+            } else if (v as u64) < LOCAL_STORE_MIN || v > LOCAL_STORE_MAX as u128 {
+                self.err(
+                    Diag::error("F2710", sp, format!("`#[local_store({})]` は {}〜{} バイト（1 KiB〜16 MiB）の範囲外です", v, LOCAL_STORE_MIN, LOCAL_STORE_MAX), format!("`#[local_store({})]` is outside {}..={} bytes (1 KiB to 16 MiB)", v, LOCAL_STORE_MIN, LOCAL_STORE_MAX))
+                        .hint(
+                            "ローカルストアの上限はターゲットの速いメモリに合わせます: PC の L2 キャッシュ 256 KiB〜1 MiB、スーパーコンピュータの HBM / L2 2〜16 MiB、マイコンの SRAM 16〜64 KiB（既定は Cell の SPE と同じ 262,144）",
+                            "match the local-store limit to the target fast memory: a PC L2 cache of 256 KiB to 1 MiB, the HBM / L2 of a supercomputer of 2 to 16 MiB, the SRAM of a microcontroller of 16 to 64 KiB (the default, 262,144, is the local store of a Cell SPE)",
+                        ),
+                );
+            } else {
+                ls = v as u64;
+            }
+        }
+        self.t.arenas[ai].elem = elem;
+        self.t.arenas[ai].cap = cap.clamp(1, QPU_CAP_MAX) as u32;
+        self.t.arenas[ai].local_store = ls;
+    }
+
+    /// `@o.bind_spe(@s)`（トップレベルの宣言か関数の中の文）の検査と記録: o は photonic_arena / quantum_arena、s は spe_arena
+    /// （F2721 / F2731）、結び付けは 1 つの表に 1 つ（違う相手との 2 度目は F2721 / F2731）、ローカルストアは最小タイル以上（F2715）
+    /// checks and records `@o.bind_spe(@s)` (a top-level declaration or a statement in a function): o is a photonic_arena or
+    /// quantum_arena, s an spe_arena (F2721 / F2731); one binding per table (a second one to another table is F2721 /
+    /// F2731); the local store holds at least the minimum tile (F2715)
+    pub fn bind_spe(&mut self, a: usize, spe: Option<usize>, spe_sp: Span, spe_name: &str, sp: Span, top: bool) {
+        let an = self.t.arenas[a].name.clone();
+        let kw = self.t.arenas[a].kind_kw();
+        if !self.t.arenas[a].accel() {
+            let code = if self.t.arenas[a].qpu { "F2730" } else { "F2731" };
+            self.err(
+                Diag::error(code, sp, format!("`bind_spe` は photonic_arena と quantum_arena の操作です（`{}` は {}）", an, kw), format!("`bind_spe` is an operation of photonic_arena and quantum_arena (`{}` is a {})", an, kw))
+                    .hint("qpu_arena の量子ビットを Cell のローカルストアで自動タイリングするには、`quantum_arena 名前: 容量;` で宣言し直します（同じ Qubit / QReg とゲートが使えます）", "to tile the qubits of a qpu_arena on a Cell local store, declare it again with `quantum_arena name: capacity;` (the same Qubit / QReg and gates work)"),
+            );
+            return;
+        }
+        let photonic = self.t.arenas[a].photonic;
+        let (code, min_tile) = if photonic { ("F2721", SPE_MIN_TILE_PHOTONIC) } else { ("F2731", SPE_MIN_TILE_QUANTUM) };
+        let Some(s) = spe.filter(|&s| self.t.arenas[s].spe) else {
+            self.err(
+                Diag::error(code, spe_sp, format!("`{}.bind_spe(..)` の引数 `{}` は spe_arena ではありません", an, spe_name), format!("the argument `{}` of `{}.bind_spe(..)` is not an spe_arena", spe_name, an))
+                    .hint("`#[local_store(262144)] spe_arena 名前: 要素;` で宣言した表を渡します（光・量子の演算の作業バッファになるローカルストアの大きさを決める）", "pass a table declared with `#[local_store(262144)] spe_arena name: Element;` (it fixes the size of the local store used as the working buffer of photonic / quantum work)"),
+            );
+            return;
+        };
+        if let Some(prev) = self.t.arenas[a].bind_spe {
+            if prev != s {
+                let pn = self.t.arenas[prev].name.clone();
+                self.err(
+                    Diag::error(code, sp, format!("{} `{}` はもう spe_arena `{}` に結び付けてあります（結び付けは表ごとに 1 つ）", kw, an, pn), format!("the {} `{}` is already bound to the spe_arena `{}` (one binding per table)", kw, an, pn))
+                        .hint("2 つの spe_arena でタイルを分けることはできません。どちらか一方の bind_spe を残してください", "tiles cannot be split across two spe_arenas; keep one of the bind_spe calls"),
+                );
+                return;
+            }
+        }
+        let ls = self.t.arenas[s].local_store;
+        if ls < min_tile {
+            let sn = self.t.arenas[s].name.clone();
+            let (ja, en) = if photonic {
+                ("16 モード × 16 モードの伝達行列の区画と 16 波長の場（各 4 KiB）の 2 面", "two buffers of a 16 x 16 block of the transfer matrix and the fields of 16 wavelengths (4 KiB each)")
+            } else {
+                ("2^10 個の振幅（16 KiB）の 2 面（ダブルバッファリング）", "two buffers (double buffering) of 2^10 amplitudes (16 KiB)")
+            };
+            self.err(
+                Diag::error("F2715", spe_sp, format!("spe_arena `{}` のローカルストア {} バイトは、{} `{}` の最小タイル {} バイト（{}）を持てません", sn, ls, kw, an, min_tile, ja), format!("the local store of the spe_arena `{}`, {} bytes, cannot hold the minimum tile of the {} `{}`, {} bytes ({})", sn, ls, kw, an, min_tile, en))
+                    .hint(format!("`#[local_store({})]` 以上にするか、bind_spe を外して内蔵のセル分割エンジンで動かします", min_tile), format!("use `#[local_store({})]` or more, or drop bind_spe and run on the built-in cell-partitioning engine", min_tile)),
+            );
+            return;
+        }
+        self.t.arenas[a].bind_spe = Some(s);
+        if top {
+            self.t.arenas[a].bind_static = true;
+        }
+    }
+
     fn declare_arena(&mut self, a: &ArenaDef) {
         let ai = match self.t.regions.get(&a.name) {
             Some(RegionRef::Arena(x)) => *x,
@@ -2059,6 +2532,29 @@ impl<'p> Sema<'p> {
         // 1〜4096（F2730）
         // qpu_arena: a slot holds the device qubit number and count the platform layer assigned (a u64 [count 32 | number 32]);
         // the capacity is 1 to 4096 (F2730)
+        if a.accel.spe {
+            self.declare_spe_arena(ai, a);
+            return;
+        }
+        // photonic_arena / quantum_arena: 容量は 1〜4096（F2720 / F2730）。スロットは実行層が割り当てたチャネルの番号と本数
+        // photonic_arena / quantum_arena: the capacity is 1 to 4096 (F2720 / F2730); a slot holds the channel number and
+        // count assigned by the runtime
+        if a.accel.photonic || a.accel.quantum {
+            let (code, kw, ja, en) = if a.accel.photonic { ("F2720", "photonic_arena", "光モード", "optical modes") } else { ("F2730", "quantum_arena", "論理量子ビット", "logical qubits") };
+            let cap = self.const_u64(&a.cap, &format!("{} の容量", kw), &format!("the {} capacity", kw)).unwrap_or(1);
+            if cap == 0 || cap > QPU_CAP_MAX {
+                self.err(
+                    Diag::error(code, a.cap.span, format!("{} `{}` の容量 {} は 1〜{} の範囲外です（{}の数）", kw, a.name, cap, QPU_CAP_MAX, ja), format!("the capacity {} of the {} `{}` is outside 1..={} (the number of {})", cap, kw, a.name, QPU_CAP_MAX, en))
+                        .hint(
+                            format!("容量は同時に持てる{}の数です（`{} {}: 256;`）。容量を省くと上限の {} になります", ja, kw, a.name, QPU_CAP_MAX),
+                            format!("the capacity is how many {} may be held at once (`{} {}: 256;`); without one it is the maximum, {}", en, kw, a.name, QPU_CAP_MAX),
+                        ),
+                );
+            }
+            self.t.arenas[ai].elem = Ty::Int(IntTy::U64);
+            self.t.arenas[ai].cap = cap.clamp(1, QPU_CAP_MAX) as u32;
+            return;
+        }
         if a.qpu {
             let cap = self.const_u64(&a.cap, "qpu_arena の容量", "the qpu_arena capacity").unwrap_or(1);
             if cap == 0 || cap > QPU_CAP_MAX {
@@ -2095,7 +2591,7 @@ impl<'p> Sema<'p> {
             } else {
                 "arena"
             };
-            self.f2712(a.elem.span(), &format!("{} `{}` の要素", kind, a.name), &format!("an element of the {} `{}`", kind, a.name));
+            self.f2712(a.elem.span(), &format!("{} `{}` の要素", kind, a.name), &format!("an element of the {} `{}`", kind, a.name), &elem);
         }
         match &elem {
             Ty::Ref(..) => {
@@ -2496,7 +2992,7 @@ impl<'p> Sema<'p> {
         };
         let ty = self.resolve_type(&s.ty, false, &HashMap::new());
         if self.has_qubit(&ty) {
-            self.f2712(s.ty.span(), "static", "a static");
+            self.f2712(s.ty.span(), "static", "a static", &ty);
         } else if self.t.needs_drop(&ty) {
             self.err(Diag::error(
                 "F2302",
@@ -2609,7 +3105,7 @@ impl<'p> Sema<'p> {
                     "`#[isr]` は 0.1 コアの機能です。1.0 エンジン（arena / own / mmio を使うファイル）ではまだ使えません",
                     "`#[isr]` is a 0.1-core feature and is not yet available in the 1.0 engine (files using arena / own / mmio)",
                 ));
-            } else if matches!(a.name.as_str(), "syscall" | "trap" | "asm" | "sleep" | "inline" | "cold" | "fast_math" | "allow" | "no_smt") {
+            } else if matches!(a.name.as_str(), "syscall" | "trap" | "asm" | "sleep" | "inline" | "cold" | "fast_math" | "allow" | "no_smt" | "spe_kernel") {
                 // ユニバーサル OS 拡張の関数の属性（種類は構文解析で決まっている） / function attributes of the universal-OS
                 // extension (the kind was decided by the parser)
             } else {
@@ -2747,7 +3243,23 @@ impl<'p> Sema<'p> {
     /// F2732: a `Qubit<..>` cannot be stored (locals, parameters, return values and Options / arrays of them only); it
     /// cannot live in a struct (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena
     /// included), an own, a channel or a static
-    fn f2712(&mut self, sp: Span, where_ja: &str, where_en: &str) {
+    fn f2712(&mut self, sp: Span, where_ja: &str, where_en: &str, held: &Ty) {
+        // photonic_arena の光モード・光バス（F2722） / optical modes and buses of a photonic_arena (F2722)
+        if self.qubit_arena(held).map_or(false, |a| self.t.arenas[a].photonic) {
+            self.err(
+                Diag::error(
+                    "F2722",
+                    sp,
+                    format!("`OptMode<..>`・`OptBus<..>` は{}に保存できません（光モードのハンドルは第二級の移動専用の値: ローカル・引数・戻り値と、その Option・配列だけ）", where_ja),
+                    format!("an `OptMode<..>` or `OptBus<..>` cannot be stored in {} (an optical-mode handle is a second-class move-only value: locals, parameters, return values and Options / arrays of them only)", where_en),
+                )
+                .hint(
+                    "光の量子状態も複製できません（複製不可能定理）。#[wire]・#[stable_abi]・#[secret] の構造体、shared arena・gc_arena・bump_arena、own・チャネル・static に置くと、ワイヤ・ABI・共有の表・GC・一括解放を通して同じ光モードに 2 か所から届いてしまいます。光モードはローカルに持ち、検出した古典の値（u32 / f64）を保存してください",
+                    "quantum states of light cannot be cloned either (the no-cloning theorem). In a #[wire], #[stable_abi] or #[secret] struct, a shared arena, gc_arena or bump_arena, an own, a channel or a static, a wire format, an ABI, a shared table, the GC or a bulk release would let two places reach the same optical mode; keep modes in locals and store the detected classical values (u32 / f64)",
+                ),
+            );
+            return;
+        }
         self.err(
             Diag::error(
                 "F2732",
@@ -2760,6 +3272,24 @@ impl<'p> Sema<'p> {
                 "stored, the move checker could no longer follow the no-cloning theorem (one owner per qubit), and a wire format, an ABI, a shared table or the GC would let two places reach the same qubit; keep qubits in locals and store the measured classical bits (u8)",
             ),
         );
+    }
+
+    /// 型が（推移的に、値として）持つ最初の Qubit / QReg（光モード・光バスも）のアリーナ / the arena of the first Qubit /
+    /// QReg (optical modes and buses too) a type holds (transitively, by value)
+    pub fn qubit_arena(&self, t: &Ty) -> Option<usize> {
+        self.qubit_arena_d(t, 0)
+    }
+    fn qubit_arena_d(&self, t: &Ty, d: u32) -> Option<usize> {
+        if d >= 32 {
+            return None;
+        }
+        match t {
+            Ty::Qubit(a) | Ty::QReg(a, _) => Some(*a),
+            Ty::Option(i) | Ty::Own(i) | Ty::Array(i, _) | Ty::DmaOwn(i) | Ty::User(i) => self.qubit_arena_d(i, d + 1),
+            Ty::Result(a, b) => self.qubit_arena_d(a, d + 1).or_else(|| self.qubit_arena_d(b, d + 1)),
+            Ty::Struct(s) => self.t.structs[*s].fields.iter().find_map(|f| self.qubit_arena_d(&f.ty, d + 1)),
+            _ => None,
+        }
     }
 
     /// `Dma<..>` を（推移的に）含む型か / whether a type contains a `Dma<..>` (transitively)
@@ -3113,7 +3643,7 @@ impl<'p> Sema<'p> {
         }
         let mut elem = self.resolve_type(&c.elem, true, &HashMap::new());
         if self.has_qubit(&elem) {
-            self.f2712(c.elem.span(), "チャネルの要素", "a channel element");
+            self.f2712(c.elem.span(), "チャネルの要素", "a channel element", &elem);
             elem = Ty::Err;
         }
         let cap = self.const_u64(&c.cap, "チャネルの容量", "the channel capacity").unwrap_or(2);
@@ -3202,7 +3732,52 @@ impl<'p> Sema<'p> {
             }
             // `--qpu=off`（F2733: 状態ベクトルのシミュレータも QPU も使わず、スタブで動かす） / `--qpu=off` (F2733: neither the
             // state-vector simulator nor a QPU; a stub runs instead)
-            if a.qpu && crate::universal::QPU_OFF.load(std::sync::atomic::Ordering::Relaxed) && !self.prog.items.iter().any(|it| matches!(it, Item::Arena(d) if d.name == a.name && d.allow_qpu_stub)) {
+            // Cell・光・量子の拡張（2026-12）: spe_arena の要素は POD（F2714）で、1 スロットがローカルストアに収まる（F2710）。
+            // `--spe=off`（F2713）・`--photonic=off`（F2723）・`--quantum=off`（F2733）の警告
+            // the Cell, photonic and quantum extensions (December 2026): spe_arena elements are plain old data (F2714) and one
+            // slot fits in the local store (F2710); the warnings for `--spe=off` (F2713), `--photonic=off` (F2723) and
+            // `--quantum=off` (F2733)
+            let stub_ok = || self.prog.items.iter().any(|it| matches!(it, Item::Arena(d) if d.name == a.name && d.accel.allow_stub));
+            if a.spe && !a.elem.is_err() {
+                if !self.is_gpu_pod(&a.elem) {
+                    let d = self.t.display(&a.elem);
+                    errs.push(
+                        Diag::error("F2714", a.span, format!("spe_arena `{}` の要素 `{}` は POD ではありません（整数・浮動小数点数と、その配列・構造体だけ）", a.name, d), format!("the element `{}` of the spe_arena `{}` is not plain old data (integers, floats and arrays / structs of them only)", d, a.name))
+                            .hint("チャンクはメインメモリとローカルストアの間をバイト列のまま DMA で行き来します。own・Id・参照・関数ポインタ・Str・bool・Option はほかの表やヒープを指すか、写したビット列では壊れた値になります", "chunks travel between main memory and the local store by DMA as raw bytes; own, Id, references, function pointers, Str, bool and Option point into other tables or heaps, or become broken values once copied as bits"),
+                    );
+                } else {
+                    let (sz, _) = crate::driver::size_align(&self.t, &a.elem, (self.t.ptr_bits / 8) as u64);
+                    if sz > a.local_store {
+                        let d = self.t.display(&a.elem);
+                        errs.push(
+                            Diag::error("F2710", a.span, format!("spe_arena `{}` の 1 スロット（`{}` = {} バイト）は #[local_store({})] を超えます", a.name, d, sz, a.local_store), format!("one slot of the spe_arena `{}` (`{}` = {} bytes) exceeds #[local_store({})]", a.name, d, sz, a.local_store))
+                                .hint(
+                                    "1 チャンクは SPE のローカルストアへまるごと DMA で写されるので、ローカルストアより大きくできません。要素を小さなチャンクに分けるか、`#[local_store(バイト数)]` を上げます（16 MiB まで）",
+                                    "a chunk is copied whole into the local store of an SPE by DMA, so it cannot be larger than the local store; split the element into smaller chunks or raise `#[local_store(bytes)]` (up to 16 MiB)",
+                                ),
+                        );
+                    }
+                }
+            }
+            if a.spe && crate::universal::SPE_OFF.load(std::sync::atomic::Ordering::Relaxed) && !stub_ok() {
+                errs.push(
+                    Diag::warning("F2713", a.span, format!("`--spe=off` なので spe_arena `{}` の dispatch は SPE へ出さず、メインメモリの上で呼んだコアが逐次に走らせます", a.name), format!("with `--spe=off` the dispatches of the spe_arena `{}` go to no SPE; the calling core runs them one by one in main memory", a.name))
+                        .hint("結果は同じですが、ローカルストアでのチャンクの並列実行（仮想 SPE）は使いません。意図どおりなら `#[allow(spe_stub)]` を spe_arena に付けると警告は消えます", "the results are the same, but chunks are not run in parallel on local stores (virtual SPEs); if this is intended, `#[allow(spe_stub)]` on the spe_arena silences the warning"),
+                );
+            }
+            if a.photonic && crate::universal::PHOTONIC_OFF.load(std::sync::atomic::Ordering::Relaxed) && !stub_ok() {
+                errs.push(
+                    Diag::warning("F2723", a.span, format!("`--photonic=off` なので photonic_arena `{}` は光の装置にもシミュレータにも出しません（スタブ: 素子は何もせず、検出はいつも 0）", a.name), format!("with `--photonic=off` the photonic_arena `{}` goes neither to a photonic device nor to the simulator (a stub: elements do nothing and detections always give 0)", a.name))
+                        .hint("意図どおりなら `#[allow(photonic_stub)]` を photonic_arena に付けると警告は消えます", "if this is intended, `#[allow(photonic_stub)]` on the photonic_arena silences the warning"),
+                );
+            }
+            if a.quantum && crate::universal::QUANTUM_OFF.load(std::sync::atomic::Ordering::Relaxed) && !stub_ok() {
+                errs.push(
+                    Diag::warning("F2733", a.span, format!("`--quantum=off` なので quantum_arena `{}` は QPU にもシミュレータにも出しません（スタブ: ゲートは何もせず、測定はいつも 0 を返します）", a.name), format!("with `--quantum=off` the quantum_arena `{}` goes neither to a QPU nor to the simulator (a stub: gates do nothing and measurements always give 0)", a.name))
+                        .hint("意図どおりなら `#[allow(quantum_stub)]` を quantum_arena に付けると警告は消えます", "if this is intended, `#[allow(quantum_stub)]` on the quantum_arena silences the warning"),
+                );
+            }
+            if a.qpu && !a.accel() && crate::universal::QPU_OFF.load(std::sync::atomic::Ordering::Relaxed) && !self.prog.items.iter().any(|it| matches!(it, Item::Arena(d) if d.name == a.name && d.allow_qpu_stub)) {
                 errs.push(
                     Diag::warning("F2733", a.span, format!("`--qpu=off` なので qpu_arena `{}` は QPU にもシミュレータにも出しません（スタブ: ゲートは何もせず、測定はいつも 0 を返します）", a.name), format!("with `--qpu=off` the qpu_arena `{}` goes neither to a QPU nor to the simulator (a stub: gates do nothing and measurements always give 0)", a.name))
                         .hint("dispatch は FASCON_QPU_CIRCUIT(番号) で登録した回路を、呼んだコアのスタブの上でその場で走らせ、すぐ完了します。量子の結果が要るときは `--qpu=off` を外してください（PC では状態ベクトルのシミュレータが動きます）", "dispatch runs the circuit registered with FASCON_QPU_CIRCUIT(id) in place on the calling core, on the stub, and completes at once; drop `--qpu=off` when you need quantum results (on the PC the state-vector simulator runs)"),
@@ -3226,10 +3801,16 @@ impl<'p> Sema<'p> {
                 if self.has_qubit(&f.ty) {
                     continue;
                 }
+                // little-endian のワイヤ構造体は f32 / f64（とその配列）も持てる（IEEE-754 のビット列はどれも正しい値。2026-12:
+                // spe_arena のチャンク `#[wire(le)] struct QChunk { re: [f64; 4096], .. }` のため）
+                // a little-endian wire struct may hold f32 / f64 (and arrays of them) too (every IEEE-754 bit pattern is a valid
+                // value; December 2026, for spe_arena chunks such as `#[wire(le)] struct QChunk { re: [f64; 4096], .. }`)
                 let ok = match &f.ty {
                     Ty::Int(_) | Ty::Err => true,
+                    Ty::Float(_) => !be,
                     Ty::Array(e, _) => match &**e {
                         Ty::Int(i) => !be || i.bits(64) == 8,
+                        Ty::Float(_) => !be,
                         Ty::Struct(x) => self.t.structs[*x].wire.is_some(),
                         _ => false,
                     },
@@ -4238,8 +4819,16 @@ impl<'p> Sema<'p> {
                         r
                     }
                     ForIter::Arena(a, sp) => match self.t.regions.get(a) {
-                        Some(RegionRef::Arena(x)) if self.t.arenas[*x].qpu => {
+                        Some(RegionRef::Arena(x)) if self.t.arenas[*x].spe => {
                             self.err(
+                                Diag::error("F2711", *sp, format!("spe_arena `{}` は for で回せません（SPE へ貸し出し中のチャンクがあり、スロットに届くのは移動専用のハンドル `SpeBuf<{}>` だけです）", a, a), format!("the spe_arena `{}` cannot be iterated (some chunks may be lent to an SPE; slots are reached only through the move-only handle `SpeBuf<{}>`)", a, a))
+                                    .hint("ハンドルを自分の配列か Option の並びに持ち、そこを回してください", "keep the handles in an array or a row of Options of your own and iterate that"),
+                            );
+                            Ty::Err
+                        }
+                        Some(RegionRef::Arena(x)) if self.t.arenas[*x].qpu => {
+                            let x = *x;
+                            self.err_k(x,
                                 Diag::error("F2731", *sp, format!("qpu_arena `{}` は for で回せません（量子ビットの状態は読めず、スロットに届くのは移動専用のハンドル `Qubit<{}>` だけです）", a, a), format!("the qpu_arena `{}` cannot be iterated (qubit states cannot be read; slots are reached only through the move-only handle `Qubit<{}>`)", a, a))
                                     .hint("量子ビットはローカル（か Option の配列）に持ち、それぞれにゲートを掛けてください。数だけなら `.len()` で分かります", "keep the qubits in locals (or an array of Options) and apply gates to each; `.len()` tells how many there are"),
                             );
@@ -4742,16 +5331,20 @@ impl<'p> Sema<'p> {
                 Some(RegionRef::Arena(a)) if self.t.arenas[a].qpu => {
                     self.check_expr_noref(idx);
                     let an = self.t.arenas[a].name.clone();
-                    self.err(
+                    self.err_k(a,
                         Diag::error("F2731", e.span, format!("qpu_arena `{}` のスロットは `{}[q]` で読み書きできません（量子ビットの状態は測定でしか取り出せず、スロットの値は装置の番号です）", an, an), format!("the slots of the qpu_arena `{}` cannot be read or written as `{}[q]` (a qubit state comes out only through measurement, and a slot holds a device number)", an, an))
                             .hint(format!("ゲートは `{}.h(&mut q)`、測定は `{}.measure(q)`（u8 の 0 / 1）です", an, an), format!("apply gates with `{}.h(&mut q)` and measure with `{}.measure(q)` (a u8, 0 or 1)", an, an)),
                     );
                     return Ty::Err;
                 }
-                Some(RegionRef::Arena(a)) if self.t.arenas[a].gpu => {
+                Some(RegionRef::Arena(a)) if self.t.arenas[a].gpu || self.t.arenas[a].spe => {
                     let it = self.check_expr(idx, Some(&Ty::GpuBuf(a)));
                     let ir = self.resolve(&it);
-                    self.gpu_handle_ok(idx.span, a, &ir, false);
+                    if self.t.arenas[a].spe {
+                        self.spe_handle_ok(idx.span, a, &ir, false);
+                    } else {
+                        self.gpu_handle_ok(idx.span, a, &ir, false);
+                    }
                     self.arena_index.insert(e.id, a);
                     return self.t.arenas[a].elem.clone();
                 }
@@ -6488,6 +7081,35 @@ impl<'p> Sema<'p> {
     /// qpu_arena methods: alloc / alloc_reg, quantum gates and the `_at` gates, measure / measure_reg, reset / reset_reg,
     /// dispatch, reclaim, reclaim_wait, len, capacity
     fn check_qpu_method(&mut self, e: &Expr, a: usize, method: &str, msp: Span, args: &[Expr]) -> Ty {
+        // quantum_arena（2026-12）: 汎用ゲート・cnot・bind_spe。cnot / cnot_at は cx / cx_at の別名
+        // quantum_arena (December 2026): generic gates, cnot and bind_spe; cnot / cnot_at are aliases of cx / cx_at
+        if self.t.arenas[a].quantum {
+            if let Some(t) = self.check_quantum_extra(e, a, method, args) {
+                return t;
+            }
+            if method == "cnot" {
+                return self.check_qpu_method(e, a, "cx", msp, args);
+            }
+            if method == "cnot_at" {
+                return self.check_qpu_method(e, a, "cx_at", msp, args);
+            }
+            // quantum_arena のレジスタは 64 本まで（F2730） / quantum_arena registers hold at most 64 qubits (F2730)
+            if method == "alloc_reg" {
+                if let Some(v) = args.first().and_then(|x| self.const_eval(x)) {
+                    if v > ACCEL_REG_MAX as i128 {
+                        let an = self.t.arenas[a].name.clone();
+                        for x in args {
+                            self.check_expr_noref(x);
+                        }
+                        self.err(
+                            Diag::error("F2730", args[0].span, format!("quantum_arena `{}` のレジスタの幅 {} は 1〜{} の範囲外です", an, v, ACCEL_REG_MAX), format!("the register width {} of the quantum_arena `{}` is outside 1..={}", v, an, ACCEL_REG_MAX))
+                                .hint("quantum_arena のレジスタは measure_reg で u64 のビット列に測るので 64 本までです", "quantum_arena registers are measured into the bits of a u64 by measure_reg, so they hold at most 64 qubits"),
+                        );
+                        return Ty::Err;
+                    }
+                }
+            }
+        }
         let an = self.t.arenas[a].name.clone();
         let nargs = |n: usize, s: &mut Sema| {
             if args.len() != n {
@@ -6813,8 +7435,20 @@ impl<'p> Sema<'p> {
         if self.in_bypass > 0 {
             self.err(Diag::error("F0811", e.span, "volatile_bypass の中ではアリーナを操作できません", "arenas cannot be used inside volatile_bypass"));
         }
+        if self.t.arenas[a].spe {
+            return self.check_spe_method(e, a, method, msp, args);
+        }
+        if self.t.arenas[a].photonic {
+            let saved = self.accel_ctx.replace(a);
+            let t = self.check_photonic_method(e, a, method, msp, args);
+            self.accel_ctx = saved;
+            return t;
+        }
         if self.t.arenas[a].qpu {
-            return self.check_qpu_method(e, a, method, msp, args);
+            let saved = self.accel_ctx.replace(a);
+            let t = self.check_qpu_method(e, a, method, msp, args);
+            self.accel_ctx = saved;
+            return t;
         }
         let (k, t) = match method {
             "alloc" => {
@@ -7807,5 +8441,688 @@ impl<'p> Sema<'p> {
         };
         self.methods.insert(e.id, k);
         Some(t)
+    }
+}
+
+// ───────────── Cell 理論（spe_arena）・光（photonic_arena）・量子（quantum_arena）の拡張（2026-12） ─────────────
+// ───────────── the Cell-theory (spe_arena), photonic (photonic_arena) and quantum (quantum_arena) extensions ─────────────
+
+/// spe_arena の操作 / the operations of an spe_arena
+const SPE_OPS: &str = "alloc / free / dispatch / reclaim / reclaim_wait / len / capacity / local_store";
+/// photonic_arena の操作 / the operations of a photonic_arena
+const OPT_OPS: &str = "alloc / alloc_bus / elem1 / elem2 / elem1_at / elem2_at / phase_shift / displace / single_photon / beam_splitter / mzi（光バスには `_at`）/ photon_detect / homodyne / quench / detect_bus / quench_bus / dispatch_mvm / reclaim / reclaim_wait / bind_spe / len / capacity";
+const OPT_OPS_EN: &str = "alloc / alloc_bus / elem1 / elem2 / elem1_at / elem2_at / phase_shift / displace / single_photon / beam_splitter / mzi (with `_at` on a bus) / photon_detect / homodyne / quench / detect_bus / quench_bus / dispatch_mvm / reclaim / reclaim_wait / bind_spe / len / capacity";
+
+impl<'p> Sema<'p> {
+    /// spe_arena の引数の検査（F2711）: ハンドル `SpeBuf<@a>`（fence = false）か引換券 `SpeFence<@a>`（fence = true）
+    /// checks an spe_arena argument (F2711): the handle `SpeBuf<@a>` (fence = false) or the ticket `SpeFence<@a>` (fence = true)
+    fn spe_handle_ok(&mut self, sp: Span, a: usize, got: &Ty, fence: bool) {
+        let ok = match got.strip_ref() {
+            Ty::GpuBuf(b) => !fence && *b == a,
+            Ty::GpuFence(b) => fence && *b == a,
+            Ty::Err => true,
+            _ => false,
+        };
+        if ok {
+            return;
+        }
+        let an = self.t.arenas[a].name.clone();
+        let want = if fence { format!("SpeFence<{}>", an) } else { format!("SpeBuf<{}>", an) };
+        let d = self.t.display(got.strip_ref());
+        let (ja, en) = match got.strip_ref() {
+            Ty::GpuBuf(b) | Ty::GpuFence(b) if *b != a => (format!("別のアリーナ `{}` のもの", self.t.arenas[*b].name), format!("one of another arena, `{}`", self.t.arenas[*b].name)),
+            _ => ("型が違う".to_string(), "of a different type".to_string()),
+        };
+        self.err(
+            Diag::error("F2711", sp, format!("`{}` が要るところに `{}`（{}）が渡されています", want, d, ja), format!("`{}` is expected here, but `{}` ({}) is given", want, d, en))
+                .hint(
+                    "ハンドル `SpeBuf<..>` は alloc と reclaim / reclaim_wait が、引換券 `SpeFence<..>` は dispatch が返します。どちらも出てきた spe_arena にだけ使えます（チャンクの大きさとローカルストアは表ごとに違う）",
+                    "handles `SpeBuf<..>` come from alloc and reclaim / reclaim_wait, tickets `SpeFence<..>` from dispatch; each works only with the spe_arena it came from (chunk sizes and local stores differ per table)",
+                ),
+        );
+    }
+
+    /// `@s.dispatch(kernel, ..)` の 1 つ目: `#[spe_kernel]` の関数の名前で、チャンクの型がこの表の要素（F2712 / F2711）。関数の番号を返す
+    /// the first argument of `@s.dispatch(kernel, ..)`: the name of a `#[spe_kernel]` function whose chunk type is this
+    /// table's element (F2712 / F2711); returns the function index
+    fn spe_kernel_arg(&mut self, x: &Expr, a: usize) -> Option<usize> {
+        let an = self.t.arenas[a].name.clone();
+        let _ = self.check_expr(x, None);
+        let fi = match (&x.kind, self.res.get(&x.id)) {
+            (ExprKind::Path(_), Some(Res::Fn(fi))) => Some(*fi),
+            _ => None,
+        };
+        let Some(fi) = fi else {
+            self.err(
+                Diag::error("F2712", x.span, format!("`{}.dispatch` の 1 つ目は `#[spe_kernel]` を付けた関数の名前です", an), format!("the first argument of `{}.dispatch` is the name of a function marked `#[spe_kernel]`", an))
+                    .hint("`#[spe_kernel] fn k(chunk: &mut 要素, arg: u64) { .. }` を書き、`dispatch(k, arg, h)` で渡します（関数ポインタの変数や式は渡せません: 中身を検査できないため）", "write `#[spe_kernel] fn k(chunk: &mut Element, arg: u64) { .. }` and pass it as `dispatch(k, arg, h)` (function-pointer variables and expressions are not accepted: their bodies cannot be checked)"),
+            );
+            return None;
+        };
+        let fname = self.t.fns[fi].name.clone();
+        if !self.spe_kernels.contains(&fi) {
+            self.err(
+                Diag::error("F2712", x.span, format!("関数 `{}` には `#[spe_kernel]` がありません（SPE へ出せるのは純粋な計算のカーネルだけ）", fname), format!("the function `{}` is not marked `#[spe_kernel]` (only pure computing kernels can go to an SPE)", fname))
+                    .hint("関数に `#[spe_kernel]` を付けると、ローカルストアの外へ触れないこと（ヒープ・ほかのアリーナ・I/O・システムコールを使わないこと）をコンパイラが確かめ、SIMD と restrict の最適化を掛けます", "`#[spe_kernel]` on the function makes the compiler check that it touches nothing outside the local store (no heap, no other arena, no I/O or system call) and apply SIMD and restrict optimizations"),
+            );
+            return None;
+        }
+        let elem = self.t.arenas[a].elem.clone();
+        let p0 = self.t.fns[fi].params.first().map(|p| p.ty.clone());
+        if let Some(Ty::Ref(true, inner)) = p0 {
+            if *inner != elem && !inner.is_err() && !elem.is_err() {
+                let (dk, de) = (self.t.display(&inner), self.t.display(&elem));
+                self.err(
+                    Diag::error("F2711", x.span, format!("カーネル `{}` は `{}` のチャンクを取りますが、spe_arena `{}` の要素は `{}` です", fname, dk, an, de), format!("the kernel `{}` takes a `{}` chunk, but the element of the spe_arena `{}` is `{}`", fname, dk, an, de))
+                        .hint("カーネルは同じ要素の型の spe_arena へだけ出せます", "a kernel can only go to an spe_arena of the same element type"),
+                );
+                return None;
+            }
+        }
+        Some(fi)
+    }
+
+    /// spe_arena のメソッド: alloc / free / dispatch / reclaim / reclaim_wait / len / capacity / local_store
+    /// the methods of an spe_arena
+    fn check_spe_method(&mut self, e: &Expr, a: usize, method: &str, msp: Span, args: &[Expr]) -> Ty {
+        let an = self.t.arenas[a].name.clone();
+        let elem = self.t.arenas[a].elem.clone();
+        let nargs = |n: usize, s: &mut Sema| {
+            if args.len() != n {
+                s.err(Diag::error("F0061", e.span, format!("`{}.{}()` の引数は {} 個です", an, method, n), format!("`{}.{}()` takes {} argument(s)", an, method, n)));
+            }
+        };
+        let (k, t) = match method {
+            // PPE（管理コア）がメインメモリのスロットに値を置き、移動専用のハンドルを返す / the PPE (management core) puts the
+            // value into a main-memory slot and returns the move-only handle
+            "alloc" => {
+                nargs(1, self);
+                if let Some(x) = args.first() {
+                    let t = self.check_expr(x, Some(&elem));
+                    self.expect_ty(x.span, &elem, &t);
+                }
+                (MethodKind::ArenaAlloc(a), Ty::Option(Box::new(Ty::GpuBuf(a))))
+            }
+            "free" => {
+                nargs(1, self);
+                if let Some(x) = args.first() {
+                    let t = self.check_expr(x, Some(&Ty::GpuBuf(a)));
+                    let r = self.resolve(&t);
+                    self.spe_handle_ok(x.span, a, &r, false);
+                    self.handle_by_value(x, &r, a, method);
+                }
+                (MethodKind::ArenaFree(a), Ty::Bool)
+            }
+            // 仮想 SPE へ DMA の形で貸し出す: ハンドルはここで消え（以後の使用は F0382）、引換券 SpeFence が返る
+            // lending to a virtual SPE in the DMA model: the handle is consumed here (later use is F0382) and the ticket
+            // SpeFence comes back
+            "dispatch" => {
+                nargs(3, self);
+                let fi = match args.first() {
+                    Some(x) => self.spe_kernel_arg(x, a),
+                    None => None,
+                };
+                if let Some(x) = args.get(1) {
+                    let t = self.check_expr(x, None);
+                    let r = self.resolve(&t);
+                    if !(r.is_int() || r.is_float() || r.is_err()) {
+                        let d = self.t.display(&r);
+                        self.err(
+                            Diag::error("F0308", x.span, format!("`{}.dispatch` の 2 つ目（カーネルへの定数）は整数か浮動小数点数です（`{}` は不可）", an, d), format!("the second argument of `{}.dispatch` (the constant for the kernel) is an integer or a float (not `{}`)", an, d))
+                                .hint("カーネルへ渡せるのは 64 ビットに収まる定数 1 つだけです。大きな設定はチャンクの中に置いて一緒に DMA で送ります", "a kernel gets one constant that fits in 64 bits; larger settings go inside the chunk and travel with it by DMA"),
+                        );
+                    }
+                    if let Some(fi) = fi {
+                        // カーネルの 2 つ目の引数の型に合わせる / match the type of the kernel's second parameter
+                        if let Some(p1) = self.t.fns[fi].params.get(1).map(|p| p.ty.clone()) {
+                            self.unify(&p1, &r);
+                        }
+                    }
+                }
+                if let Some(x) = args.get(2) {
+                    let t = self.check_expr(x, Some(&Ty::GpuBuf(a)));
+                    let r = self.resolve(&t);
+                    self.spe_handle_ok(x.span, a, &r, false);
+                    self.handle_by_value(x, &r, a, method);
+                }
+                (MethodKind::SpeDispatch(a, fi.unwrap_or(usize::MAX)), Ty::GpuFence(a))
+            }
+            // 回収: 仕事が終わっていればハンドルが戻る（reclaim は待たない。reclaim_wait は終わるまで待つ: Sleep 効果）
+            // reclaiming: the handle comes back once the work is done (reclaim does not wait; reclaim_wait waits: the Sleep
+            // effect)
+            "reclaim" | "reclaim_wait" => {
+                nargs(1, self);
+                if let Some(x) = args.first() {
+                    let t = self.check_expr(x, Some(&Ty::GpuFence(a)));
+                    let r = self.resolve(&t);
+                    self.spe_handle_ok(x.span, a, &r, true);
+                }
+                let k = if method == "reclaim" { MethodKind::SpeReclaim(a) } else { MethodKind::SpeReclaimWait(a) };
+                (k, Ty::Option(Box::new(Ty::GpuBuf(a))))
+            }
+            "len" => {
+                nargs(0, self);
+                (MethodKind::ArenaLen(a), Ty::Int(IntTy::Usize))
+            }
+            "capacity" => {
+                nargs(0, self);
+                (MethodKind::ArenaCapacity(a), Ty::Int(IntTy::Usize))
+            }
+            "local_store" => {
+                nargs(0, self);
+                (MethodKind::SpeLocalStore(a), Ty::Int(IntTy::Usize))
+            }
+            m => {
+                for x in args {
+                    self.check_expr_noref(x);
+                }
+                self.err(
+                    Diag::error("F2710", msp, format!("spe_arena `{}` に操作 `{}` はありません（{}）", an, m, SPE_OPS), format!("the spe_arena `{}` has no operation `{}` ({})", an, m, SPE_OPS))
+                        .hint("スロットには PPE が `名前[h]`（h は `SpeBuf<名前>`）で届きます。チャンクの計算は `#[spe_kernel]` の関数を dispatch で仮想 SPE へ出します", "the PPE reaches a slot as `name[h]` (h is a `SpeBuf<name>`); chunk computations go to a virtual SPE as a `#[spe_kernel]` function through dispatch"),
+                );
+                return Ty::Err;
+            }
+        };
+        self.methods.insert(e.id, k);
+        t
+    }
+
+    /// photonic_arena / quantum_arena の素子・ゲート 1 つ（汎用と糖衣）。チャネルの借用・添字・番号・実数の引数を調べ、
+    /// AccelOp を返す。2 つのチャネルの添字が同じ定数・同じ変数なら F2725 / F2735
+    /// one element or gate of a photonic_arena / quantum_arena (generic and sugar): checks the channel borrows, indices, the
+    /// number and the real parameters, and returns the AccelOp; two channel indices that are the same constant or the same
+    /// variable are F2725 / F2735
+    fn check_accel_op(&mut self, e: &Expr, a: usize, method: &str, args: &[Expr], modes: u8, at: bool, id: Option<u8>, nparams: u8) -> Option<AccelOp> {
+        let an = self.t.arenas[a].name.clone();
+        let photonic = self.t.arenas[a].photonic;
+        let generic = id.is_none();
+        let chans = if at { 1 + modes as usize } else { modes as usize };
+        let want = chans + usize::from(generic) + nparams as usize;
+        if args.len() != want {
+            self.err(Diag::error("F0061", e.span, format!("`{}.{}()` の引数は {} 個です", an, method, want), format!("`{}.{}()` takes {} argument(s)", an, method, want)));
+        }
+        let mut width = 0u32;
+        let mut ok = true;
+        if at {
+            match args.first() {
+                Some(x) => match self.qpu_reg_arg(x, a, method) {
+                    Some(n) => width = n,
+                    None => ok = false,
+                },
+                None => ok = false,
+            }
+            let mut consts: Vec<Option<i128>> = Vec::new();
+            for x in args.iter().skip(1).take(modes as usize) {
+                consts.push(self.qpu_index(x, &an, method));
+            }
+            if modes == 2 && args.len() >= 3 {
+                let same_const = matches!((consts.first(), consts.get(1)), (Some(Some(x)), Some(Some(y))) if x == y);
+                let same_local = match (&args[1].kind, &args[2].kind) {
+                    (ExprKind::Path(_), ExprKind::Path(_)) => matches!((self.res.get(&args[1].id), self.res.get(&args[2].id)), (Some(Res::Local(b1)), Some(Res::Local(b2))) if b1 == b2),
+                    _ => false,
+                };
+                if same_const || same_local {
+                    let (code, ja, en, pc) = if photonic {
+                        ("F2725", "2 つの光モードが同じ（自分自身との干渉は 2 入力 2 出力の素子になりません）", "the two optical modes are the same (interference with itself is not a two-in, two-out element)", "0x0015")
+                    } else {
+                        ("F2735", "制御と標的が同じ量子ビット（自分自身への制御ゲートは複製に当たります）", "the control and the target are the same qubit (a controlled gate on itself would amount to cloning)", "0x0016")
+                    };
+                    let what_ja = if same_const { "同じ定数" } else { "同じ変数" };
+                    let what_en = if same_const { "the same constant" } else { "the same variable" };
+                    self.err(
+                        Diag::error(code, args[1].span.to(args[2].span), format!("`{}.{}` の 2 つの添字が{}で、{}", an, method, what_ja, ja), format!("the two indices of `{}.{}` are {}: {}", an, method, what_en, en))
+                            .hint(format!("違う添字を渡します（`ch, ch + 1` など）。実行時に同じ値になったときは、パニック {} で止まります", pc), format!("pass different indices (`ch, ch + 1` and so on); equal values at run time stop with panic {}", pc)),
+                    );
+                }
+            }
+        } else {
+            for x in args.iter().take(modes as usize) {
+                self.qpu_qubit_arg(x, a, method);
+            }
+        }
+        // 番号: 汎用の形は整数の式。コンパイル時に決まれば、組み込みの番号（か 128〜255 のプラグインの番号）か確かめる
+        // the number: an integer expression in the generic form; when known at compile time, it must be a built-in number
+        // (or a plugin number in 128..=255)
+        let mut idv = id;
+        if generic {
+            if let Some(x) = args.get(chans) {
+                let t = self.check_expr(x, None);
+                let r = self.want_int(&t);
+                if !r.is_int() && !r.is_err() {
+                    let d = self.t.display(&r);
+                    self.err(Diag::error("F0308", x.span, format!("`{}.{}` の番号は整数です（`{}` は不可）", an, method, d), format!("the number of `{}.{}` must be an integer (not `{}`)", an, method, d)));
+                    ok = false;
+                } else if let Some(v) = self.const_eval(x) {
+                    let known = if photonic {
+                        OPT_ELEMS.iter().any(|el| el.1 as i128 == v && el.2 == modes)
+                    } else if modes == 1 {
+                        QUANTUM_GATE1_IDS.iter().any(|&g| g as i128 == v)
+                    } else {
+                        QUANTUM_GATE2_IDS.iter().any(|&g| g as i128 == v)
+                    };
+                    if known || (128..=255).contains(&v) {
+                        idv = Some(v as u8);
+                    } else {
+                        let (code, ja, en, list) = if photonic {
+                            let l: Vec<String> = OPT_ELEMS.iter().filter(|el| el.2 == modes).map(|el| format!("{} = {}", el.1, el.0)).collect();
+                            ("F2720", "光学素子", "optical element", l.join(", "))
+                        } else {
+                            let l: Vec<String> = (if modes == 1 { QUANTUM_GATE1_IDS } else { QUANTUM_GATE2_IDS }).iter().map(|g| format!("{} = {}", g, if *g == 13 { "u3" } else { qpu_gate(*g).map_or("?", |x| x.0) })).collect();
+                            ("F2730", "量子ゲート", "quantum gate", l.join(", "))
+                        };
+                        self.err(
+                            Diag::error(code, x.span, format!("`{}.{}` の番号 {} の{}は定義されていません（組み込み: {}。128〜255 はプラグインが決める番号）", an, method, v, ja, list), format!("the {} number {} of `{}.{}` is not defined (built in: {}; 128 to 255 are numbers defined by plugins)", en, v, an, method, list))
+                                .hint("組み込みの番号か、FASCON_PHOTONIC_LIB / FASCON_QPU_LIB で読み込むプラグインが受け持つ 128〜255 の番号を使います", "use a built-in number, or a number from 128 to 255 handled by a plugin loaded with FASCON_PHOTONIC_LIB / FASCON_QPU_LIB"),
+                        );
+                        ok = false;
+                    }
+                }
+            }
+        }
+        let first_param = chans + usize::from(generic);
+        for x in args.iter().skip(first_param).take(nparams as usize) {
+            let f64t = Ty::Float(FloatTy::F64);
+            let t = self.check_expr(x, Some(&f64t));
+            self.expect_ty(x.span, &f64t, &t);
+        }
+        for x in args.iter().skip(want) {
+            self.check_expr_noref(x);
+        }
+        if !ok {
+            return None;
+        }
+        Some(AccelOp { modes, at, width, id: idv, generic, nparams })
+    }
+
+    /// `@o.bind_spe(@s)` の引数の spe_arena / the spe_arena argument of `@o.bind_spe(@s)`
+    fn bind_spe_arg(&mut self, x: &Expr, a: usize, sp: Span) -> Option<usize> {
+        let name = match &x.kind {
+            ExprKind::ArenaRef(n) | ExprKind::Path(n) => n.clone(),
+            _ => String::new(),
+        };
+        let s = match self.t.regions.get(&name) {
+            Some(RegionRef::Arena(s)) => Some(*s),
+            _ => None,
+        };
+        let before = self.t.arenas[a].bind_spe;
+        self.bind_spe(a, s, x.span, &name, sp, false);
+        let after = self.t.arenas[a].bind_spe;
+        match (s, after) {
+            (Some(s), Some(b)) if s == b && (before.is_none() || before == Some(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// photonic_arena のメソッド / the methods of a photonic_arena
+    fn check_photonic_method(&mut self, e: &Expr, a: usize, method: &str, msp: Span, args: &[Expr]) -> Ty {
+        let an = self.t.arenas[a].name.clone();
+        let nargs = |n: usize, s: &mut Sema| {
+            if args.len() != n {
+                s.err(Diag::error("F0061", e.span, format!("`{}.{}()` の引数は {} 個です", an, method, n), format!("`{}.{}()` takes {} argument(s)", an, method, n)));
+            }
+        };
+        let (k, t) = match method {
+            // 確保: 真空の光モード。チャネルが無ければ None / allocation: an optical mode in the vacuum; None when no channel is left
+            "alloc" => {
+                nargs(0, self);
+                for x in args {
+                    self.check_expr_noref(x);
+                }
+                (MethodKind::QpuAlloc(a), Ty::Option(Box::new(Ty::Qubit(a))))
+            }
+            // 光バス: 連続した N 本（N はコンパイル時の整数 1〜64、容量以下: F2720） / an optical bus of N contiguous modes (N is a
+            // compile-time integer, 1 to 64, at most the capacity: F2720)
+            "alloc_bus" => {
+                nargs(1, self);
+                let mut n = None;
+                if let Some(x) = args.first() {
+                    let t = self.check_expr(x, None);
+                    let r = self.want_int(&t);
+                    if r.is_int() || r.is_err() {
+                        n = self.const_u64(x, "光バスの幅", "the width of an optical bus");
+                    }
+                    if let Some(v) = n {
+                        let cap = self.t.arenas[a].cap as u64;
+                        if v < 1 || v > ACCEL_REG_MAX || v > cap {
+                            self.err(
+                                Diag::error("F2720", x.span, format!("光バスの幅 {} は 1〜{}（かつ photonic_arena `{}` の容量 {} 以下）の範囲外です", v, ACCEL_REG_MAX, an, cap), format!("the optical-bus width {} is outside 1..={} (or past the capacity {} of the photonic_arena `{}`)", v, ACCEL_REG_MAX, cap, an))
+                                    .hint("detect_bus の結果は u64 のビット列なので、光バスは 64 本までです", "the result of detect_bus is the bits of a u64, so a bus has at most 64 modes"),
+                            );
+                            n = None;
+                        }
+                    }
+                }
+                for x in args.iter().skip(1) {
+                    self.check_expr_noref(x);
+                }
+                match n {
+                    Some(v) => (MethodKind::QpuAllocReg(a, v as u32), Ty::Option(Box::new(Ty::QReg(a, v as u32)))),
+                    None => return Ty::Err,
+                }
+            }
+            "len" => {
+                nargs(0, self);
+                (MethodKind::ArenaLen(a), Ty::Int(IntTy::Usize))
+            }
+            "capacity" => {
+                nargs(0, self);
+                (MethodKind::ArenaCapacity(a), Ty::Int(IntTy::Usize))
+            }
+            // 光電変換・検出と遮断: 光モードを値で受け取って消す（以後の使用は F0382） / photodetection and quenching: the
+            // optical mode is taken by value and consumed (later use is F0382)
+            "photon_detect" | "quench" | "homodyne" => {
+                nargs(if method == "homodyne" { 2 } else { 1 }, self);
+                if let Some(x) = args.first() {
+                    let t = self.check_expr(x, Some(&Ty::Qubit(a)));
+                    let r = self.resolve(&t);
+                    match &r {
+                        Ty::Qubit(b) if *b == a => {}
+                        Ty::Ref(..) => {
+                            let d = self.t.display(r.strip_ref());
+                            self.err(
+                                Diag::error("F0507", x.span, format!("参照から `{}` の値を移動できません（`{}.{}` は光モードを消すので、持ち主が値で渡します）", d, an, method), format!("cannot move a `{}` value out of a reference (`{}.{}` consumes the optical mode, so its owner must pass it by value)", d, an, method))
+                                    .hint("引数なら `&mut OptMode<..>` ではなく `OptMode<..>`（値）で受け取るか、呼び出し側で検出してください", "for a parameter, take `OptMode<..>` (by value) instead of `&mut OptMode<..>`, or detect on the caller side"),
+                            );
+                        }
+                        Ty::QReg(b, _) if *b == a => {
+                            self.err(
+                                Diag::error("F2721", x.span, format!("`{}.{}` は 1 本の光モードを取ります（渡されたのは光バス `{}`）", an, method, self.t.display(&r)), format!("`{}.{}` takes a single optical mode (an optical bus `{}` is given)", an, method, self.t.display(&r)))
+                                    .hint("光バス全体は `detect_bus(bus)`（u64 のビット列）か `quench_bus(bus)` で手放します", "a whole bus is given up with `detect_bus(bus)` (a u64 of bits) or `quench_bus(bus)`"),
+                            );
+                        }
+                        other => {
+                            let other = other.clone();
+                            self.qpu_handle_ok(x.span, a, &other, false);
+                        }
+                    }
+                }
+                if method == "homodyne" {
+                    if let Some(x) = args.get(1) {
+                        let f64t = Ty::Float(FloatTy::F64);
+                        let t = self.check_expr(x, Some(&f64t));
+                        self.expect_ty(x.span, &f64t, &t);
+                    }
+                }
+                match method {
+                    "photon_detect" => (MethodKind::OptDetect(a), Ty::Int(IntTy::U32)),
+                    "homodyne" => (MethodKind::OptHomodyne(a), Ty::Float(FloatTy::F64)),
+                    _ => (MethodKind::QpuReset(a), Ty::Unit),
+                }
+            }
+            "detect_bus" | "quench_bus" => {
+                nargs(1, self);
+                let n = match args.first() {
+                    Some(x) => self.qpu_reg_value(x, a, method),
+                    None => None,
+                };
+                for x in args.iter().skip(1) {
+                    self.check_expr_noref(x);
+                }
+                let Some(n) = n else { return Ty::Err };
+                if method == "detect_bus" {
+                    (MethodKind::OptDetectBus(a, n), Ty::Int(IntTy::U64))
+                } else {
+                    (MethodKind::QpuResetReg(a, n), Ty::Unit)
+                }
+            }
+            // 光 NPU のオフロード: FASCON_OPT_MESH(番号) で登録したメッシュに batch_size 本の入力を流す仕事を出す
+            // offloading to the optical NPU: queue batch_size inputs through the mesh registered with FASCON_OPT_MESH(id)
+            "dispatch_mvm" => {
+                nargs(2, self);
+                let u32t = Ty::Int(IntTy::U32);
+                for x in args.iter().take(2) {
+                    let t = self.check_expr(x, Some(&u32t));
+                    self.expect_ty(x.span, &u32t, &t);
+                }
+                for x in args.iter().skip(2) {
+                    self.check_expr_noref(x);
+                }
+                (MethodKind::QpuDispatch(a), Ty::QpuFence(a))
+            }
+            "reclaim" | "reclaim_wait" => {
+                nargs(1, self);
+                if let Some(x) = args.first() {
+                    let t = self.check_expr(x, Some(&Ty::QpuFence(a)));
+                    let r = self.resolve(&t);
+                    self.qpu_handle_ok(x.span, a, &r, true);
+                }
+                if method == "reclaim" {
+                    (MethodKind::QpuReclaim(a), Ty::Bool)
+                } else {
+                    (MethodKind::QpuReclaimWait(a), Ty::Unit)
+                }
+            }
+            "bind_spe" => {
+                nargs(1, self);
+                let Some(x) = args.first() else { return Ty::Err };
+                match self.bind_spe_arg(x, a, e.span) {
+                    Some(s) => (MethodKind::AccelBindSpe(a, s), Ty::Unit),
+                    None => return Ty::Err,
+                }
+            }
+            // 汎用の素子（lib/photonic/ から組み合わせて広げる）: elem1(&mut m, 番号, p0, p1)・elem2(&mut a, &mut b, 番号, p0, p1)
+            // generic elements (combined and extended from lib/photonic/)
+            "elem1" | "elem2" | "elem1_at" | "elem2_at" => {
+                let modes = if method.starts_with("elem2") { 2 } else { 1 };
+                match self.check_accel_op(e, a, method, args, modes, method.ends_with("_at"), None, 2) {
+                    Some(op) => (MethodKind::AccelElem(a, op), Ty::Unit),
+                    None => return Ty::Err,
+                }
+            }
+            m => {
+                let base = m.strip_suffix("_at").unwrap_or(m);
+                match OPT_ELEMS.iter().find(|el| el.0 == base).copied() {
+                    Some((_, id, modes, np)) => match self.check_accel_op(e, a, m, args, modes, m.ends_with("_at"), Some(id), np) {
+                        Some(op) => (MethodKind::AccelElem(a, op), Ty::Unit),
+                        None => return Ty::Err,
+                    },
+                    None => {
+                        for x in args {
+                            self.check_expr_noref(x);
+                        }
+                        self.err(
+                            Diag::error("F2720", msp, format!("photonic_arena `{}` に光学操作 `{}` はありません（{}）", an, m, OPT_OPS), format!("the photonic_arena `{}` has no optical operation `{}` ({})", an, m, OPT_OPS_EN))
+                                .hint(
+                                    "1 本の光モードの素子は `&mut m` と実数、2 本の素子は `&mut a, &mut b` と実数を取ります。光バスには `beam_splitter_at(&mut bus, ch0, ch1, θ, φ)` のように添字で指します。新しい素子は elem1 / elem2 の番号（128〜255 はプラグイン）か lib/photonic/ の関数で組み立てます",
+                                    "one-mode elements take `&mut m` and reals, two-mode elements `&mut a, &mut b` and reals; on a bus, pick modes by index as in `beam_splitter_at(&mut bus, ch0, ch1, θ, φ)`. New elements are built from elem1 / elem2 numbers (128 to 255 for plugins) or functions in lib/photonic/",
+                                ),
+                        );
+                        return Ty::Err;
+                    }
+                }
+            }
+        };
+        self.methods.insert(e.id, k);
+        t
+    }
+
+    /// quantum_arena だけの操作: 汎用ゲート gate1 / gate2（`_at`）、cnot / cnot_at、bind_spe。None ならほかの操作（qpu_arena と同じ）
+    /// operations only quantum_arena has: the generic gates gate1 / gate2 (`_at`), cnot / cnot_at and bind_spe; None for the
+    /// other operations (shared with qpu_arena)
+    fn check_quantum_extra(&mut self, e: &Expr, a: usize, method: &str, args: &[Expr]) -> Option<Ty> {
+        let (k, t) = match method {
+            "gate1" | "gate2" | "gate1_at" | "gate2_at" => {
+                let modes = if method.starts_with("gate2") { 2 } else { 1 };
+                match self.check_accel_op(e, a, method, args, modes, method.ends_with("_at"), None, 3) {
+                    Some(op) => (MethodKind::AccelElem(a, op), Ty::Unit),
+                    None => return Some(Ty::Err),
+                }
+            }
+            "bind_spe" => {
+                if args.len() != 1 {
+                    let an = self.t.arenas[a].name.clone();
+                    self.err(Diag::error("F0061", e.span, format!("`{}.bind_spe()` の引数は 1 個です", an), format!("`{}.bind_spe()` takes 1 argument(s)", an)));
+                }
+                let x = args.first()?;
+                match self.bind_spe_arg(x, a, e.span) {
+                    Some(s) => (MethodKind::AccelBindSpe(a, s), Ty::Unit),
+                    None => return Some(Ty::Err),
+                }
+            }
+            _ => return None,
+        };
+        self.methods.insert(e.id, k);
+        Some(t)
+    }
+
+    /// `#[spe_kernel]` の関数の検査（F2712）: 形は `fn k(chunk: &mut T)` か `fn k(chunk: &mut T, arg: 整数 | 浮動小数点数)`
+    /// で戻り値なし、本体はローカルストアの中だけ（ヒープ・アリーナ・I/O・システムコール・関数ポインタ・extern "C"・
+    /// 純粋でない関数の呼び出しを使わない）。呼ぶ関数も同じ規則で推移的に確かめる
+    /// checks of `#[spe_kernel]` functions (F2712): the shape is `fn k(chunk: &mut T)` or `fn k(chunk: &mut T, arg: integer |
+    /// float)` with no result, and the body stays inside the local store (no heap, arena, I/O, system call, function
+    /// pointer, extern "C" or call to a function that is not pure); callees are checked transitively by the same rules
+    pub fn check_spe_kernels(&mut self) {
+        if self.spe_kernels.is_empty() {
+            return;
+        }
+        let mut kernels: Vec<usize> = self.spe_kernels.iter().copied().collect();
+        kernels.sort();
+        // 関数ごとの最初の違反（推移的に） / the first violation of each function (transitively)
+        let mut memo: HashMap<usize, Option<(Span, String, String)>> = HashMap::new();
+        for fi in kernels {
+            let item = self.t.fns[fi].item;
+            let Item::Fn(fd) = &self.prog.items[item] else { continue };
+            let fname = fd.name.clone();
+            // 形 / the shape
+            let params: Vec<Ty> = self.t.fns[fi].params.iter().map(|p| p.ty.clone()).collect();
+            let ret = self.t.fns[fi].ret.clone();
+            let shape_ok = !params.is_empty()
+                && params.len() <= 2
+                && matches!(&params[0], Ty::Ref(true, inner) if self.is_gpu_pod(inner) && matches!(**inner, Ty::Struct(_) | Ty::Array(..)))
+                && params.get(1).map_or(true, |p| p.is_int() || p.is_float())
+                && (ret == Ty::Unit)
+                && matches!(fd.kind, FnKind::Normal)
+                && !fd.is_async;
+            if !shape_ok {
+                self.err(
+                    Diag::error("F2712", fd.name_span, format!("`#[spe_kernel] fn {}` の形が違います（`fn {}(chunk: &mut 要素, arg: u64)` か `fn {}(chunk: &mut 要素)` で、戻り値はなし）", fname, fname, fname), format!("`#[spe_kernel] fn {}` has the wrong shape (it must be `fn {}(chunk: &mut Element, arg: u64)` or `fn {}(chunk: &mut Element)` with no result)", fname, fname, fname))
+                        .hint("カーネルはローカルストアへ DMA で写したチャンク 1 つ（POD の構造体か配列）を `&mut` で受け取り、定数を 1 つだけ受け取れます。結果はチャンクに書き、DMA でメインメモリへ戻ります", "a kernel takes one chunk copied into the local store by DMA (a plain-old-data struct or array) as `&mut`, and at most one constant; results are written into the chunk and go back to main memory by DMA"),
+                );
+                continue;
+            }
+            if let Some((sp, ja, en)) = self.spe_pure(fi, &mut memo, 0) {
+                self.err(
+                    Diag::error("F2712", sp, format!("`#[spe_kernel] fn {}` がローカルストアの外へ触れています: {}", fname, ja), format!("`#[spe_kernel] fn {}` touches something outside the local store: {}", fname, en))
+                        .hint(
+                            "SPE のカーネルは DMA で受け取ったチャンクと定数だけで計算します（ヒープの確保・ほかのアリーナ・I/O・システムコール・関数ポインタ・extern \"C\" は使えない）。必要な値はチャンクの中に置いて一緒に送ってください",
+                            "an SPE kernel computes from the chunk it received by DMA and its constant only (no heap allocation, other arenas, I/O, system calls, function pointers or extern \"C\"); put the values it needs inside the chunk and send them along",
+                        ),
+                );
+            }
+        }
+    }
+
+    /// 関数 fi がローカルストアの中だけで計算するか（違反があれば最初の位置と説明） / whether function fi computes inside the
+    /// local store only (the first violation and its explanation otherwise)
+    fn spe_pure(&self, fi: usize, memo: &mut HashMap<usize, Option<(Span, String, String)>>, depth: u32) -> Option<(Span, String, String)> {
+        if let Some(r) = memo.get(&fi) {
+            return r.clone();
+        }
+        if depth > 32 {
+            return None;
+        }
+        // 再帰の途中は「純粋」とみなす（固定点） / assume pure while recursing (a fixed point)
+        memo.insert(fi, None);
+        let item = self.t.fns[fi].item;
+        let r = match &self.prog.items[item] {
+            Item::Fn(fd) => match fd.kind {
+                FnKind::Normal => {
+                    let mut out = None;
+                    self.spe_scan_block(&fd.body, memo, depth, &mut out);
+                    out
+                }
+                _ => Some((fd.name_span, format!("`{}` は extern \"C\"・割り込み・システムコールなどの特別な関数です", fd.name), format!("`{}` is a special function (extern \"C\", an interrupt, a system call ..)", fd.name))),
+            },
+            _ => None,
+        };
+        memo.insert(fi, r.clone());
+        r
+    }
+
+    fn spe_scan_block(&self, b: &Block, memo: &mut HashMap<usize, Option<(Span, String, String)>>, depth: u32, out: &mut Option<(Span, String, String)>) {
+        for st in &b.stmts {
+            if out.is_some() {
+                return;
+            }
+            match st {
+                Stmt::Let(l) => {
+                    if let Some(x) = &l.init {
+                        self.spe_scan_expr(x, memo, depth, out);
+                    }
+                }
+                Stmt::Expr(x) => self.spe_scan_expr(x, memo, depth, out),
+            }
+        }
+        if let Some(t) = &b.tail {
+            if out.is_none() {
+                self.spe_scan_expr(t, memo, depth, out);
+            }
+        }
+    }
+
+    fn spe_scan_expr(&self, e: &Expr, memo: &mut HashMap<usize, Option<(Span, String, String)>>, depth: u32, out: &mut Option<(Span, String, String)>) {
+        if out.is_some() {
+            return;
+        }
+        let bad = |ja: &str, en: &str| Some((e.span, ja.to_string(), en.to_string()));
+        let v: Option<(Span, String, String)> = match &e.kind {
+            ExprKind::ArenaRef(n) => Some((e.span, format!("外のリージョン `{}` を参照しています", n), format!("it refers to the outside region `{}`", n))),
+            ExprKind::Own(_) | ExprKind::OwnAlloc(_) => bad("own の確保（ヒープ）をしています", "it allocates an own (the heap)"),
+            ExprKind::TypeCall { name, .. } => Some((e.span, format!("`{}`（装置・DMA の組み込み）を呼んでいます", name), format!("it calls `{}` (a device / DMA builtin)", name))),
+            ExprKind::CallIndirect { .. } => bad("関数ポインタを通して呼んでいます（行き先を確かめられない）", "it calls through a function pointer (the target cannot be checked)"),
+            ExprKind::Critical(_) | ExprKind::Atomic(_) | ExprKind::RcuRead(_) | ExprKind::VolatileBypass(_) | ExprKind::CatchFault(_) => bad("critical・atomic・rcu_read・volatile・catch_fault の区間は使えません（システムの操作）", "critical, atomic, rcu_read, volatile and catch_fault sections are not allowed (system operations)"),
+            ExprKind::Path(n) => match self.res.get(&e.id) {
+                Some(Res::Static(si)) => {
+                    let st = &self.t.statics[*si];
+                    let ok = st.int_value.is_some() || matches!(st.ty, Ty::Float(_) | Ty::Bool);
+                    if ok {
+                        None
+                    } else {
+                        Some((e.span, format!("static `{}`（メインメモリの表）を読んでいます", n), format!("it reads the static `{}` (a table in main memory)", n)))
+                    }
+                }
+                Some(Res::Fn(_)) => Some((e.span, format!("関数 `{}` を値（関数ポインタ）として使っています", n), format!("it uses the function `{}` as a value (a function pointer)", n))),
+                _ => match self.t.regions.get(n) {
+                    Some(_) => Some((e.span, format!("外のリージョン `{}` を参照しています", n), format!("it refers to the outside region `{}`", n))),
+                    None => None,
+                },
+            },
+            ExprKind::Call { callee, .. } => match self.calls.get(&e.id) {
+                Some(CallKind::User(fi)) => {
+                    if self.t.fns[*fi].extern_c.is_some() {
+                        Some((e.span, format!("extern \"C\" の関数 `{}` を呼んでいます", callee), format!("it calls the extern \"C\" function `{}`", callee)))
+                    } else {
+                        match self.spe_pure(*fi, memo, depth + 1) {
+                            Some((_, ja, en)) => Some((e.span, format!("`{}` を呼んでいます（{}）", callee, ja), format!("it calls `{}` ({})", callee, en))),
+                            None => None,
+                        }
+                    }
+                }
+                Some(CallKind::Builtin(b)) => {
+                    let pure = matches!(b, Builtin::FloatFromBits(_) | Builtin::Min | Builtin::Max | Builtin::Select | Builtin::CtEq | Builtin::Drop | Builtin::Declassify);
+                    if pure {
+                        None
+                    } else {
+                        Some((e.span, format!("組み込みの `{}`（I/O・システムの操作）を呼んでいます", callee), format!("it calls the builtin `{}` (I/O or a system operation)", callee)))
+                    }
+                }
+                Some(CallKind::Indirect) => bad("関数ポインタを通して呼んでいます（行き先を確かめられない）", "it calls through a function pointer (the target cannot be checked)"),
+                _ => None,
+            },
+            _ => None,
+        };
+        if v.is_some() {
+            *out = v;
+            return;
+        }
+        for c in crate::flow::children(e) {
+            if out.is_some() {
+                return;
+            }
+            match c {
+                crate::flow::Child::E(x) => self.spe_scan_expr(x, memo, depth, out),
+                crate::flow::Child::B(b) => self.spe_scan_block(b, memo, depth, out),
+            }
+        }
     }
 }

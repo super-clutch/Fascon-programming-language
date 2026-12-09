@@ -84,6 +84,20 @@ pub enum Item {
     Port(PortDef),
     /// `import net::tcp;`
     Import(ImportDef),
+    /// `@opt.bind_spe(@spe);`（トップレベル）: photonic_arena / quantum_arena の演算を spe_arena のローカルストアで自動タイリング
+    /// する静的な結び付け / a static binding (at top level) that tiles the work of a photonic_arena / quantum_arena on the
+    /// local store of an spe_arena
+    BindSpe(BindSpeDef),
+}
+
+/// `@opt.bind_spe(@spe);` / `@qpu.bind_spe(@spe);`
+#[derive(Clone, Debug)]
+pub struct BindSpeDef {
+    pub arena: String,
+    pub arena_span: Span,
+    pub spe: String,
+    pub spe_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +202,29 @@ pub struct ArenaDef {
     /// `#[numa_node(n)]`（--target hpc: 共有の表を NUMA ノード n の物理メモリへ固定する） / `#[numa_node(n)]` (--target hpc:
     /// bind a shared table to the physical memory of NUMA node n)
     pub numa_node: Option<(u128, Span)>,
+    /// アクセラレータの種類（2026-12。Cell 理論・光・量子の拡張） / the accelerator kind (December 2026: the Cell, photonic and
+    /// quantum extensions)
+    pub accel: AccelDecl,
+}
+
+/// アクセラレータの宣言の種類 / the kind of an accelerator declaration
+#[derive(Clone, Debug, Default)]
+pub struct AccelDecl {
+    /// `spe_arena @s: T;` / `spe_arena @s: T[N];`: Cell の SPE へ DMA で貸し出すチャンクの表（ハンドルは移動専用の `SpeBuf<@s>`）
+    /// a table of chunks lent to Cell SPEs by DMA (handles are move-only `SpeBuf<@s>`)
+    pub spe: bool,
+    /// `#[local_store(BYTES)]` の値と位置（spe_arena。省略時は 262,144） / the value and position of `#[local_store(BYTES)]`
+    /// (spe_arena; 262,144 when omitted)
+    pub local_store: Option<(u128, Span)>,
+    /// `photonic_arena @o: N;`: 光モードの表（ハンドルは移動専用の `OptMode<@o>` と `OptBus<@o, N>`）
+    /// a table of optical modes (handles are move-only `OptMode<@o>` and `OptBus<@o, N>`)
+    pub photonic: bool,
+    /// `quantum_arena @q: N;`: 共通プラグイン ABI の量子ビットの表（`Qubit<@q>`・`QReg<@q, N>`。qpu_arena の規則をすべて持つ）
+    /// a table of qubits on the common plugin ABI (`Qubit<@q>`, `QReg<@q, N>`; every rule of qpu_arena applies)
+    pub quantum: bool,
+    /// `#[allow(spe_stub)]`・`#[allow(photonic_stub)]`・`#[allow(quantum_stub)]`: `--spe=off` などのスタブは意図どおり
+    /// `#[allow(spe_stub)]`, `#[allow(photonic_stub)]`, `#[allow(quantum_stub)]`: the `--spe=off` (and so on) stub is intended
+    pub allow_stub: bool,
 }
 
 /// `chan @ch: own T[CAP];`: コア間のロックフリーなチャネル / a lock-free channel between cores
