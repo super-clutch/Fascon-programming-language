@@ -5,6 +5,12 @@ mod assets;
 #[allow(dead_code)]
 mod ast;
 mod callback;
+// C の生成。codegen.rs（中心: Cg の構造体・generate の流れ）が子のモジュールを持つ: codegen_ir.rs（文と式）・codegen_mono.rs
+// （型ごとの C の形）・codegen_soa.rs（列と集計）・codegen_tsoa.rs（完全列化）・codegen_kernel.rs（リージョン・OS・装置・
+// アクセラレータ）・codegen_gc.rs（fascon-gc）。docs/ARCHITECTURE.md
+// C generation. codegen.rs (the hub: the Cg struct and the generate driver) owns child modules: codegen_ir.rs (statements
+// and expressions), codegen_mono.rs (per-type C shapes), codegen_soa.rs (columns and reductions), codegen_tsoa.rs (True
+// SoA), codegen_kernel.rs (regions, OS, devices, accelerators) and codegen_gc.rs (fascon-gc); see docs/ARCHITECTURE.md
 mod codegen;
 mod context;
 mod diag;
