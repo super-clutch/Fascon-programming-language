@@ -1,0 +1,376 @@
+// quantum::cell_statevec — Cell 型の状態ベクトルエンジン（純粋な Fascon。spe_arena のローカルストアでの自動タイリング）
+// quantum::cell_statevec — a Cell-style state-vector engine (pure Fascon; automatic tiling in spe_arena local stores)
+//
+//   import quantum::cell_statevec;
+//   cell_statevec::init(14, 7);               // 14 量子ビット（4 チャンク × 4096 振幅）、乱数の種 7
+//   cell_statevec::h(0);
+//   let mut q = 1u32;
+//   while q < 14u32 { cell_statevec::cx(q - 1u32, q); q += 1u32; }
+//   let x = cell_statevec::measure_all();      // 0 か 16383（GHZ） / 0 or 16383 (GHZ)
+//
+// 状態は 2^n 個の複素振幅（n は 1〜16）を 4096 個ずつのチャンク（64 KiB: 実部と虚部）に分けて spe_arena に置く。
+//   - 下位 12 量子ビットだけに掛かるゲート（制御つきも）は列にためて融合し（最大 32 個）、全チャンクを仮想 SPE へ一度に
+//     dispatch して並列に流す（カーネル run_low: 自分のチャンクと、その中のゲートの表だけを触る）
+//   - 上位のビット（12〜15）に掛かるゲートは、ためた列を流してから PPE（呼んだコア）がチャンクの組を混ぜる
+// the state, 2^n complex amplitudes (n is 1 to 16), is split into chunks of 4096 amplitudes (64 KiB: real and imaginary
+// parts) held in an spe_arena.
+//   - gates that touch only the low 12 qubits (controlled ones too) are queued and fused (at most 32), and every chunk is
+//     dispatched to the virtual SPEs at once to run in parallel (the kernel run_low touches only its chunk and the gate
+//     table inside it)
+//   - gates that touch a high bit (12 to 15) flush the queue first; then the PPE (the calling core) mixes pairs of chunks
+// 1 つのゲートは複素 2x2 行列（m[0..3] = m00, m01, m10, m11 の実部、m[4..7] = 虚部）と標的・制御のビット。
+// one gate is a complex 2x2 matrix (m[0..3] = real parts of m00, m01, m10, m11; m[4..7] = imaginary parts) plus target and
+// control bits.
+
+#[wire(le)]
+struct SvChunk {
+    re: [f64; 4096],
+    im: [f64; 4096],
+    op: [u32; 32],
+    m: [f64; 256],
+    nops: u32,
+}
+#[local_store(262144)]
+spe_arena sv: SvChunk[16];
+
+struct SvState {
+    n: u32,
+    nchunks: u32,
+    rng: u64,
+    pend: u32,
+    fused: u32,
+    runs: u32,
+    prog_op: [u32; 32],
+    prog_m: [f64; 256],
+    bufs: [Option<SpeBuf<sv>>; 16],
+    fl: [Option<SpeFence<sv>>; 16],
+}
+arena svs: SvState[1];
+
+static NONE: u32 = 255;
+static LOW: u32 = 12;
+static R2: f64 = 0.7071067811865476;
+static PI: f64 = 3.141592653589793;
+
+// ───── 実数の sin / cos（C ライブラリなし: どの OS でも同じビット） / real sin / cos (no C library: the same bits on every OS)
+fn reduce(x: f64) -> f64 {
+    let tau = 2.0 * PI;
+    let k = x / tau;
+    let r = if k >= 0.0 { ((k + 0.5) as i64) as f64 } else { ((k - 0.5) as i64) as f64 };
+    x - r * tau
+}
+fn sin_r(x: f64) -> f64 {
+    let y = reduce(x);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = y;
+    let mut n = 1u32;
+    while n < 12u32 {
+        let a = (2u32 * n) as f64;
+        term = 0.0 - term * y2 / (a * (a + 1.0));
+        sum = sum + term;
+        n += 1u32;
+    }
+    sum
+}
+fn cos_r(x: f64) -> f64 {
+    let y = reduce(x);
+    let y2 = y * y;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    let mut n = 1u32;
+    while n < 12u32 {
+        let a = (2u32 * n) as f64;
+        term = 0.0 - term * y2 / ((a - 1.0) * a);
+        sum = sum + term;
+        n += 1u32;
+    }
+    sum
+}
+
+// ───── SPE のカーネル: ためたゲートの列を自分のチャンクに掛ける / the SPE kernel: apply the queued gates to its chunk
+#[spe_kernel]
+fn run_low(c: &mut SvChunk, unused: u64) {
+    let mut k = 0usize;
+    while k < (c.nops as usize) {
+        let t = (c.op[k] & 255u32) as usize;
+        let ctl = (c.op[k] >> 8u32) & 255u32;
+        let b = k * 8usize;
+        let m0r = c.m[b];
+        let m1r = c.m[b + 1usize];
+        let m2r = c.m[b + 2usize];
+        let m3r = c.m[b + 3usize];
+        let m0i = c.m[b + 4usize];
+        let m1i = c.m[b + 5usize];
+        let m2i = c.m[b + 6usize];
+        let m3i = c.m[b + 7usize];
+        let tm = 1usize << t;
+        for i in 0..4096 {
+            let on = ctl == 255u32 || ((i >> (ctl as usize)) & 1usize) == 1usize;
+            if (i & tm) == 0usize && on {
+                let j = i | tm;
+                let ar = c.re[i];
+                let ai = c.im[i];
+                let br = c.re[j];
+                let bi = c.im[j];
+                c.re[i] = m0r * ar - m0i * ai + m1r * br - m1i * bi;
+                c.im[i] = m0r * ai + m0i * ar + m1r * bi + m1i * br;
+                c.re[j] = m2r * ar - m2i * ai + m3r * br - m3i * bi;
+                c.im[j] = m2r * ai + m2i * ar + m3r * bi + m3i * br;
+            }
+        }
+        k += 1usize;
+    }
+    c.nops = 0u32 + ((unused as u32) & 0u32);
+}
+
+// ───── 状態（表の最初のスロット） / the state (the first slot of the table)
+fn first_raw() -> IdRaw {
+    let mut r: IdRaw = 0;
+    for id in svs {
+        r = id.raw();
+    }
+    r
+}
+fn state() -> Id<svs> {
+    match svs.validate(first_raw()) {
+        Some(s) => s,
+        None => svs.alloc(SvState { n: 0, nchunks: 0, rng: 0, pend: 0, fused: 0, runs: 0, prog_op: [0; 32], prog_m: [0.0; 256], bufs: [None; 16], fl: [None; 16] }).unwrap(),
+    }
+}
+
+// n 量子ビット（1〜16）を |0..0> にする。seed は測定の乱数の種 / set n qubits (1 to 16) to |0..0>; seed seeds the measurements
+fn init(n: u32, seed: u64) {
+    if n < 1u32 || n > 16u32 {
+        panic("cell_statevec: n must be 1 to 16");
+    }
+    let s = state();
+    svs[s].n = n;
+    svs[s].nchunks = if n > LOW { 1u32 << (n - LOW) } else { 1u32 };
+    svs[s].rng = seed.wrapping_mul(2u64).wrapping_add(1u64);
+    svs[s].pend = 0u32;
+    let mut c = 0usize;
+    while c < 16usize {
+        if c < (svs[s].nchunks as usize) {
+            let h = match svs[s].bufs[c].take() {
+                Some(h) => h,
+                None => sv.alloc(SvChunk { re: [0.0; 4096], im: [0.0; 4096], op: [0; 32], m: [0.0; 256], nops: 0 }).unwrap(),
+            };
+            let mut i = 0usize;
+            while i < 4096usize {
+                sv[h].re[i] = 0.0;
+                sv[h].im[i] = 0.0;
+                i += 1usize;
+            }
+            sv[h].nops = 0u32;
+            if c == 0usize {
+                sv[h].re[0] = 1.0;
+            }
+            svs[s].bufs[c] = Some(h);
+        }
+        c += 1usize;
+    }
+}
+
+// ためた列を全チャンクへ写し、並列に流して戻す / copy the queue into every chunk, run them in parallel and take them back
+fn flush() {
+    let s = state();
+    let n = svs[s].pend;
+    if n == 0u32 {
+        return;
+    }
+    let chunks = svs[s].nchunks as usize;
+    let mut c = 0usize;
+    while c < chunks {
+        let h = svs[s].bufs[c].take().unwrap();
+        let mut k = 0usize;
+        while k < (n as usize) {
+            sv[h].op[k] = svs[s].prog_op[k];
+            let mut e = 0usize;
+            while e < 8usize {
+                sv[h].m[k * 8usize + e] = svs[s].prog_m[k * 8usize + e];
+                e += 1usize;
+            }
+            k += 1usize;
+        }
+        sv[h].nops = n;
+        svs[s].fl[c] = Some(sv.dispatch(run_low, 0, h));
+        c += 1usize;
+    }
+    c = 0usize;
+    while c < chunks {
+        let f = svs[s].fl[c].take().unwrap();
+        let h = sv.reclaim_wait(f).unwrap();
+        svs[s].bufs[c] = Some(h);
+        c += 1usize;
+    }
+    svs[s].fused += n;
+    svs[s].runs += 1u32;
+    svs[s].pend = 0u32;
+}
+
+// 2 つのチャンク（同じでもよい）の振幅 i と j に 2x2 を掛ける（PPE） / apply a 2x2 to amplitude i of chunk c0 and amplitude
+// j of chunk c1 (the PPE; the two chunks may be the same)
+fn mix(c0: usize, i: usize, c1: usize, j: usize, m: &[f64; 8]) {
+    let s = state();
+    let h0 = svs[s].bufs[c0].take().unwrap();
+    if c0 == c1 {
+        let ar = sv[h0].re[i];
+        let ai = sv[h0].im[i];
+        let br = sv[h0].re[j];
+        let bi = sv[h0].im[j];
+        sv[h0].re[i] = m[0] * ar - m[4] * ai + m[1] * br - m[5] * bi;
+        sv[h0].im[i] = m[0] * ai + m[4] * ar + m[1] * bi + m[5] * br;
+        sv[h0].re[j] = m[2] * ar - m[6] * ai + m[3] * br - m[7] * bi;
+        sv[h0].im[j] = m[2] * ai + m[6] * ar + m[3] * bi + m[7] * br;
+        svs[s].bufs[c0] = Some(h0);
+        return;
+    }
+    let h1 = svs[s].bufs[c1].take().unwrap();
+    let ar = sv[h0].re[i];
+    let ai = sv[h0].im[i];
+    let br = sv[h1].re[j];
+    let bi = sv[h1].im[j];
+    sv[h0].re[i] = m[0] * ar - m[4] * ai + m[1] * br - m[5] * bi;
+    sv[h0].im[i] = m[0] * ai + m[4] * ar + m[1] * bi + m[5] * br;
+    sv[h1].re[j] = m[2] * ar - m[6] * ai + m[3] * br - m[7] * bi;
+    sv[h1].im[j] = m[2] * ai + m[6] * ar + m[3] * bi + m[7] * br;
+    svs[s].bufs[c0] = Some(h0);
+    svs[s].bufs[c1] = Some(h1);
+}
+
+// 1 つのゲート: 下位のビットだけなら列へ、上位のビットに掛かるなら PPE で / one gate: into the queue when it touches the low
+// bits only, on the PPE when it touches a high bit
+fn gate(t: u32, ctl: u32, m: &[f64; 8]) {
+    let s = state();
+    let n = svs[s].n;
+    if t >= n || (ctl != NONE && (ctl >= n || ctl == t)) {
+        panic("cell_statevec: a qubit out of range, or control = target");
+    }
+    if t < LOW && (ctl == NONE || ctl < LOW) {
+        if svs[s].pend == 32u32 {
+            flush();
+        }
+        let k = svs[s].pend as usize;
+        svs[s].prog_op[k] = t | (ctl << 8u32);
+        let mut e = 0usize;
+        while e < 8usize {
+            svs[s].prog_m[k * 8usize + e] = m[e];
+            e += 1usize;
+        }
+        svs[s].pend += 1u32;
+        return;
+    }
+    flush();
+    let total = (svs[s].nchunks as usize) * 4096usize;
+    let tm = 1usize << (t as usize);
+    let mut x = 0usize;
+    while x < total {
+        let on = ctl == NONE || ((x >> (ctl as usize)) & 1usize) == 1usize;
+        if (x & tm) == 0usize && on {
+            let y = x | tm;
+            mix(x / 4096usize, x % 4096usize, y / 4096usize, y % 4096usize, m);
+        }
+        x += 1usize;
+    }
+}
+
+// ───── ゲート / gates
+fn h(q: u32) {
+    gate(q, NONE, &[R2, R2, R2, 0.0 - R2, 0.0, 0.0, 0.0, 0.0]);
+}
+fn x(q: u32) {
+    gate(q, NONE, &[0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+}
+fn z(q: u32) {
+    gate(q, NONE, &[1.0, 0.0, 0.0, 0.0 - 1.0, 0.0, 0.0, 0.0, 0.0]);
+}
+// RZ(θ) = diag(e^(-iθ/2), e^(iθ/2))
+fn rz(q: u32, theta: f64) {
+    let c = cos_r(theta * 0.5);
+    let s = sin_r(theta * 0.5);
+    gate(q, NONE, &[c, 0.0, 0.0, c, 0.0 - s, 0.0, 0.0, s]);
+}
+// RY(θ) = [[cos θ/2, -sin θ/2], [sin θ/2, cos θ/2]]
+fn ry(q: u32, theta: f64) {
+    let c = cos_r(theta * 0.5);
+    let s = sin_r(theta * 0.5);
+    gate(q, NONE, &[c, 0.0 - s, s, c, 0.0, 0.0, 0.0, 0.0]);
+}
+// P(θ) = diag(1, e^(iθ))
+fn p(q: u32, theta: f64) {
+    gate(q, NONE, &[1.0, 0.0, 0.0, cos_r(theta), 0.0, 0.0, 0.0, sin_r(theta)]);
+}
+fn cx(c: u32, t: u32) {
+    gate(t, c, &[0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+}
+fn cz(c: u32, t: u32) {
+    gate(t, c, &[1.0, 0.0, 0.0, 0.0 - 1.0, 0.0, 0.0, 0.0, 0.0]);
+}
+
+// 振幅 i の確率 |a_i|^2 / the probability |a_i|^2 of amplitude i
+fn prob(i: u64) -> f64 {
+    flush();
+    let s = state();
+    let c = (i / 4096u64) as usize;
+    let k = (i % 4096u64) as usize;
+    let h = svs[s].bufs[c].take().unwrap();
+    let v = sv[h].re[k] * sv[h].re[k] + sv[h].im[k] * sv[h].im[k];
+    svs[s].bufs[c] = Some(h);
+    v
+}
+
+// すべての量子ビットを計算基底で測る（状態はその基底状態へ崩れる） / measure every qubit in the computational basis (the
+// state collapses to that basis state)
+fn measure_all() -> u64 {
+    flush();
+    let s = state();
+    let total = (1u64 << (svs[s].n as u64));
+    // xorshift64*
+    let mut r = svs[s].rng;
+    r = r ^ (r >> 12u64);
+    r = r ^ (r << 25u64);
+    r = r ^ (r >> 27u64);
+    svs[s].rng = r;
+    let u = (r.wrapping_mul(2685821657736338717u64) >> 11u64) as f64 / 9007199254740992.0;
+    let mut acc = 0.0;
+    let mut pick = total - 1u64;
+    let mut i = 0u64;
+    while i < total {
+        acc = acc + prob(i);
+        if acc > u {
+            pick = i;
+            break;
+        }
+        i += 1u64;
+    }
+    let mut c = 0usize;
+    while c < (svs[s].nchunks as usize) {
+        let h = svs[s].bufs[c].take().unwrap();
+        let mut k = 0usize;
+        while k < 4096usize {
+            sv[h].re[k] = 0.0;
+            sv[h].im[k] = 0.0;
+            k += 1usize;
+        }
+        svs[s].bufs[c] = Some(h);
+        c += 1usize;
+    }
+    let pc = (pick / 4096u64) as usize;
+    let h = svs[s].bufs[pc].take().unwrap();
+    sv[h].re[(pick % 4096u64) as usize] = 1.0;
+    svs[s].bufs[pc] = Some(h);
+    pick
+}
+
+// 融合して SPE で流したゲートの数・SPE への一斉の投入の回数・チャンクの数 / gates fused and run on SPEs, rounds of dispatch,
+// and chunks
+fn fused() -> u32 {
+    svs[state()].fused
+}
+fn runs() -> u32 {
+    svs[state()].runs
+}
+fn chunks() -> u32 {
+    svs[state()].nchunks
+}

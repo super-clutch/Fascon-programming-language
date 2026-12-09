@@ -7831,6 +7831,38 @@ fn contains_ivar(t: &Ty) -> bool {
 }
 
 /// 式を前順にすべて訪ねる / visit every expression in pre-order
+/// ブロックの中のすべての let（入れ子の中も）: (束縛, 名前の位置, 名前) / every let in a block (nested ones too): (binding,
+/// name span, name)
+pub fn all_lets(b: &Block) -> Vec<(BindId, Span, String)> {
+    fn blk(b: &Block, out: &mut Vec<(BindId, Span, String)>) {
+        for st in &b.stmts {
+            match st {
+                Stmt::Let(l) => {
+                    out.push((l.bind, l.name_span, l.name.clone()));
+                    if let Some(x) = &l.init {
+                        ex(x, out);
+                    }
+                }
+                Stmt::Expr(x) => ex(x, out),
+            }
+        }
+        if let Some(t) = &b.tail {
+            ex(t, out);
+        }
+    }
+    fn ex(e: &Expr, out: &mut Vec<(BindId, Span, String)>) {
+        for c in crate::flow::children(e) {
+            match c {
+                crate::flow::Child::E(x) => ex(x, out),
+                crate::flow::Child::B(b) => blk(b, out),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    blk(b, &mut out);
+    out
+}
+
 pub fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
     fn ex(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         f(e);

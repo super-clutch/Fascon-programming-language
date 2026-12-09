@@ -493,5 +493,159 @@
    "ja": "計算ノードの形の違反",
    "en": "compute node shape violation"
   }
+ },
+ {
+  "code": "F2710",
+  "title": {
+   "ja": "spe_arena の塊とローカルストア",
+   "en": "an spe_arena chunk and the local store"
+  },
+  "math": {
+   "ja": "sizeof(T) ≤ LS（LS = #[local_store]、1,024 ≤ LS ≤ 16 MiB）。DMA の踏み台は get(T → LS) ; kernel ; put(LS → T) なので、塊が LS を超えると写せない。容量 N は 1〜4096。",
+   "en": "sizeof(T) ≤ LS (LS = #[local_store], 1,024 ≤ LS ≤ 16 MiB). The DMA trampoline is get(T -> LS) ; kernel ; put(LS -> T), so a chunk larger than LS cannot be copied. The capacity N is 1 to 4096."
+  }
+ },
+ {
+  "code": "F2711",
+  "title": {
+   "ja": "SpeBuf / SpeFence の表",
+   "en": "the table of a SpeBuf / SpeFence"
+  },
+  "math": {
+   "ja": "h : SpeBuf<@s> は @s の dispatch / reclaim / free にだけ型が合う。for id in @s は禁止: 貸し出し中のスロット i（SPE が持つ）と PPE の読み書きが同時に起こりうる。",
+   "en": "h : SpeBuf<@s> type-checks only with dispatch / reclaim / free of @s. for id in @s is forbidden: slot i on loan (held by an SPE) and PPE reads and writes could happen at once."
+  }
+ },
+ {
+  "code": "F2712",
+  "title": {
+   "ja": "#[spe_kernel] の純粋さ",
+   "en": "the purity of #[spe_kernel]"
+  },
+  "math": {
+   "ja": "E(k) ⊆ {chunk の読み書き, 引数, 定数}。アリーナ・ヒープ・I/O・同期・関数の値・純粋でない呼び出しのどれかが k から届けば拒否（ローカルストアの外は SPE から見えない）。",
+   "en": "E(k) ⊆ {reads and writes of chunk, the argument, constants}. If an arena, the heap, I/O, synchronization, a function value or an impure call is reachable from k, it is rejected (nothing outside the local store is visible from an SPE)."
+  }
+ },
+ {
+  "code": "F2713",
+  "title": {
+   "ja": "--spe=off の spe_arena（警告）",
+   "en": "spe_arena under --spe=off (warning)"
+  },
+  "math": {
+   "ja": "スタブ: dispatch(k, a, h) ↦ k(&mut @s[h], a) をその場で、f := 完了済み。結果は同じだが並列にならない。",
+   "en": "The stub: dispatch(k, a, h) ↦ k(&mut @s[h], a) in place, f := complete. The result is the same but nothing runs in parallel."
+  }
+ },
+ {
+  "code": "F2714",
+  "title": {
+   "ja": "spe_arena の要素は POD",
+   "en": "the element of an spe_arena is POD"
+  },
+  "math": {
+   "ja": "T ∈ POD ⇔ T は整数・浮動小数点数・bool、またはその配列・構造体。memcpy(LS, T) が意味を保つのは POD だけ。",
+   "en": "T ∈ POD ⇔ T is an integer, float or bool, or an array / struct of them. memcpy(LS, T) preserves meaning only for POD."
+  }
+ },
+ {
+  "code": "F2715",
+  "title": {
+   "ja": "bind_spe の最小タイル",
+   "en": "the minimum tile of bind_spe"
+  },
+  "math": {
+   "ja": "量子: 16 · 2^11 = 32,768 ≤ LS。光: 16 · 1,024 = 16,384 ≤ LS（振幅 1 つ = 実部と虚部で 16 バイト）。",
+   "en": "Quantum: 16 · 2^11 = 32,768 ≤ LS. Photonic: 16 · 1,024 = 16,384 ≤ LS (one amplitude = 16 bytes of real and imaginary parts)."
+  }
+ },
+ {
+  "code": "F2720",
+  "title": {
+   "ja": "photonic_arena の容量と光学操作",
+   "en": "photonic_arena capacity and optical operations"
+  },
+  "math": {
+   "ja": "1 ≤ cap ≤ 4096、1 ≤ N ≤ min(64, cap)。操作は決まった集合 O_opt の中、elem の定数の番号は組み込みの集合の中。",
+   "en": "1 ≤ cap ≤ 4096, 1 ≤ N ≤ min(64, cap). Operations lie in the fixed set O_opt and constant elem numbers in the built-in set."
+  }
+ },
+ {
+  "code": "F2721",
+  "title": {
+   "ja": "光のハンドルの表",
+   "en": "the table of an optical handle"
+  },
+  "math": {
+   "ja": "m : OptMode<@o> は @o の操作にだけ型が合い、@o[m] は無い（光の状態は検出 D でしか観測できない）。",
+   "en": "m : OptMode<@o> type-checks only with operations of @o, and there is no @o[m] (the state of light is observed only through a detection D)."
+  }
+ },
+ {
+  "code": "F2722",
+  "title": {
+   "ja": "光モードの保存の禁止",
+   "en": "no storing of optical modes"
+  },
+  "math": {
+   "ja": "複製不可能: どの時点でもモード m の持ち主は 1 つ。ワイヤ・ABI・共有・GC は 2 つ目の道を作るので、そこへの格納を拒否する。",
+   "en": "No cloning: at any point mode m has one owner. Wires, ABIs, sharing and the GC create a second path, so storing there is rejected."
+  }
+ },
+ {
+  "code": "F2723",
+  "title": {
+   "ja": "--photonic=off の photonic_arena（警告）",
+   "en": "photonic_arena under --photonic=off (warning)"
+  },
+  "math": {
+   "ja": "スタブ: どの素子 U ↦ I、検出 ↦ 0。一般に ⟦P⟧_stub ≠ ⟦P⟧_photonic。",
+   "en": "The stub: every element U ↦ I, detections ↦ 0. In general ⟦P⟧_stub ≠ ⟦P⟧_photonic."
+  }
+ },
+ {
+  "code": "F2724",
+  "title": {
+   "ja": "検出も遮断もされずに有効範囲を出た光モード（警告）",
+   "en": "an optical mode leaving its scope without detection or quench (warning)"
+  },
+  "math": {
+   "ja": "有効範囲を出る点 p ごとに、p に届くどれかの道で m が検出・遮断・移動されていなければ（may-hold の前向きデータフロー: 合流は和集合）警告し、drop(m) = quench(m)（真空へ戻して返す）を入れる。",
+   "en": "For every point p leaving a scope, m is reported when it was not detected, quenched or moved on some path reaching p (a forward may-hold dataflow; joins take the union), and drop(m) = quench(m) (back to the vacuum and returned) is inserted."
+  }
+ },
+ {
+  "code": "F2725",
+  "title": {
+   "ja": "光バスの素子で同じモード",
+   "en": "one mode twice in a bus element"
+  },
+  "math": {
+   "ja": "2 入力の素子 E_{i,j} は i ≠ j でだけ定義される。const_eval(i) = const_eval(j) か同じ束縛ならコンパイル時に拒否し、実行時に i = j ならパニック 0x0015。",
+   "en": "A two-input element E_{i,j} is defined only for i ≠ j. const_eval(i) = const_eval(j) or the same binding is rejected at compile time, and i = j at run time panics with 0x0015."
+  }
+ },
+ {
+  "code": "F3910",
+  "title": {
+   "ja": "--target hpc の計算コアからの光・量子の操作（警告）",
+   "en": "photonic / quantum operations from compute cores under --target hpc (warning)"
+  },
+  "math": {
+   "ja": "計算コアのルート r から呼び出しの閉包で届く関数 f に光・量子の操作があれば警告（#[allow(hpc_io)] の f を除く）。",
+   "en": "A function f reachable from a compute root r through the call closure that performs photonic / quantum operations is reported (except f marked #[allow(hpc_io)])."
+  }
+ },
+ {
+  "code": "F3911",
+  "title": {
+   "ja": "閉じた区間の中のバッチフラッシュ",
+   "en": "a batch flush inside a closed section"
+  },
+  "math": {
+   "ja": "flush / wait の操作 o が、割り込みを止めた区間・rcu_read・atomic の中にあれば拒否する（どのターゲットでも）。o の時間は装置しだいで有界でない。",
+   "en": "An operation o that flushes or waits is rejected inside interrupt-masked sections, rcu_read or atomic (on every target); the time of o depends on the device and is unbounded."
+  }
  }
 ]

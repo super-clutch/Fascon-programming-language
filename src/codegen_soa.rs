@@ -133,7 +133,7 @@ impl<'a, 'p> Cg<'a, 'p> {
     /// nobody else shares only
     pub(super) fn rmw_plan<'b>(&self, a: usize, var: BindId, body: &'b Block) -> Option<(Vec<&'b Expr>, String, bool, &'b Expr)> {
         let x = &self.s.t.arenas[a];
-        if x.bump || x.dma || x.gpu || x.qpu || x.gc || x.shared || x.task_stack.is_some() {
+        if x.bump || x.dma || x.gpu || x.qpu || x.spe || x.gc || x.shared || x.task_stack.is_some() {
             return None;
         }
         if self.s.ctx.env_all.touches(a) || self.s.ctx.env_all.allocs.contains(&a) || self.s.ctx.shared.iter().any(|s| s.0 == a) {

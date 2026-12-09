@@ -623,7 +623,9 @@ pub fn analyze(s: &mut Sema) {
     }
     // 全コアで 1 つの実体（共有アリーナ・マルチコアの dma_arena） / regions with one instance for every core (shared arenas,
     // and dma_arena on multi-core)
-    let global = |a: usize| s.t.arenas[a].shared || (s.smp && (s.t.arenas[a].dma || s.t.arenas[a].gpu || s.t.arenas[a].qpu));
+    // spe_arena も全コアで 1 つ（ローカルストアのレーンと引換券の表を共有する） / an spe_arena is one instance too (the
+    // local-store lanes and fence tables are shared)
+    let global = |a: usize| s.t.arenas[a].shared || (s.smp && (s.t.arenas[a].dma || s.t.arenas[a].gpu || s.t.arenas[a].qpu || s.t.arenas[a].spe));
     // P1: 保護なしアクセス（F2601） / unprotected access
     let mut shared: Vec<(usize, String)> = Vec::new();
     let mut seen: HashSet<(u32, usize)> = HashSet::new();

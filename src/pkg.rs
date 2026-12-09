@@ -82,6 +82,8 @@ pub fn scan_text(text: &str, rel: &str) -> Vec<String> {
                     Some("trap") => Some("#[trap] exception handler"),
                     Some("syscall") => Some("#[syscall] entry"),
                     Some("framebuffer") => Some("#[framebuffer] device memory"),
+                    // Cell 理論: ローカルストアの大きさ・SPE のカーネル / Cell theory: the local store size, SPE kernels
+                    Some("local_store") | Some("spe_kernel") => Some("Cell-SPE / Photonic / Quantum offload"),
                     _ => None,
                 },
                 Tok::Ident(s) if s == "extern" && matches!(toks.get(k + 1), Some(Tok::Str(c)) if c == "C") => Some("extern \"C\" FFI"),
@@ -98,6 +100,10 @@ pub fn scan_text(text: &str, rel: &str) -> Vec<String> {
                     // 量子計算: qpu_arena の宣言・量子ビットと引換券の型 / quantum computing: qpu_arena declarations, the qubit
                     // and ticket types
                     "qpu_arena" | "Qubit" | "QReg" | "QpuFence" => Some("Quantum / QPU offload"),
+                    // Cell 理論・光・量子の拡張（2026-12）: spe_arena / photonic_arena / quantum_arena の宣言とハンドルの型
+                    // the Cell-theory, photonic and quantum extensions (December 2026): spe_arena / photonic_arena /
+                    // quantum_arena declarations and their handle types
+                    "spe_arena" | "SpeBuf" | "SpeFence" | "photonic_arena" | "OptMode" | "OptBus" | "OptFence" | "quantum_arena" => Some("Cell-SPE / Photonic / Quantum offload"),
                     "dma" if matches!(toks.get(k + 1), Some(Tok::Ident(n)) if n == "own") || matches!(toks.get(k + 2), Some(Tok::Colon)) => Some("DMA"),
                     "irq" if matches!(toks.get(k + 1), Some(Tok::Ident(_)) | Some(Tok::Fn)) => Some("interrupt handler"),
                     "user_mem" => Some("user memory (EL0)"),

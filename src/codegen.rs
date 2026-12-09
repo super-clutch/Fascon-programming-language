@@ -32,6 +32,7 @@ mod mono;
 mod soa;
 #[path = "codegen_kernel.rs"]
 mod kernel;
+pub use kernel::spe_lanes;
 use tsoa::TsField;
 
 /// 非時間的ストアの使い方（`--nontemporal=auto|on|off`） / how non-temporal stores are used (`--nontemporal=auto|on|off`)
@@ -634,7 +635,11 @@ impl<'a, 'p> Cg<'a, 'p> {
     fn uses_float(&self) -> bool {
         let is_f = |t: &Ty| matches!(t, Ty::Float(_) | Ty::FloatVar(_));
         let s = self.s;
-        s.expr_ty.iter().any(|t| crate::universal::ty_contains(s, t, &is_f))
+        // photonic_arena / quantum_arena: 素子・ゲートはいつも実数（double）の引数を運ぶ（糖衣でも汎用の形でも同じ C）
+        // photonic_arena / quantum_arena: elements and gates always carry real (double) parameters (the same C for sugar
+        // and the generic form)
+        s.t.arenas.iter().any(|a| a.accel())
+            || s.expr_ty.iter().any(|t| crate::universal::ty_contains(s, t, &is_f))
             || s.t.structs.iter().any(|st| st.fields.iter().any(|f| crate::universal::ty_contains(s, &f.ty, &is_f)))
             || s.t.statics.iter().any(|st| crate::universal::ty_contains(s, &st.ty, &is_f))
             || s.t.fns.iter().any(|f| f.params.iter().any(|p| crate::universal::ty_contains(s, &p.ty, &is_f)) || crate::universal::ty_contains(s, &f.ret, &is_f))

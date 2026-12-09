@@ -1512,9 +1512,13 @@ static void host_spe_load(void) {
             host_spe_be.dispatch = (host_spe_dispatch_fn)host_acc_sym(h, "fascon_plat_spe_dispatch");
             host_spe_be.poll = (host_spe_poll_fn)host_acc_sym(h, "fascon_plat_spe_poll");
             host_spe_be.wait = (host_spe_wait_fn)host_acc_sym(h, "fascon_plat_spe_wait");
-            if (ver == NULL || ver() != FASCON_ACCEL_ABI_VERSION || host_spe_be.dispatch == NULL || host_spe_be.poll == NULL || host_spe_be.wait == NULL) {
-                fprintf(stderr, "[host] spe: FASCON_SPE_LIB=%s must export fascon_accel_plugin_abi_version (returning %u), fascon_plat_spe_dispatch, fascon_plat_spe_poll and fascon_plat_spe_wait\n", path, (unsigned)FASCON_ACCEL_ABI_VERSION);
-                fascon_plat_kernel_panic(FASCON_PANIC_SPE, "spe: the library of FASCON_SPE_LIB lacks functions or has another ABI version");
+            if (ver != NULL && ver() != FASCON_ACCEL_ABI_VERSION) {
+                fprintf(stderr, "[host] spe: FASCON_SPE_LIB=%s speaks plugin ABI version %u; this host speaks version %u (include/fascon_accel_abi.h)\n", path, (unsigned)ver(), (unsigned)FASCON_ACCEL_ABI_VERSION);
+                fascon_plat_kernel_panic(FASCON_PANIC_SPE, "spe: the library of FASCON_SPE_LIB has another ABI version");
+            }
+            if (ver == NULL || host_spe_be.dispatch == NULL || host_spe_be.poll == NULL || host_spe_be.wait == NULL) {
+                fprintf(stderr, "[host] spe: FASCON_SPE_LIB=%s must export fascon_accel_plugin_abi_version, fascon_plat_spe_dispatch, fascon_plat_spe_poll and fascon_plat_spe_wait\n", path);
+                fascon_plat_kernel_panic(FASCON_PANIC_SPE, "spe: the library of FASCON_SPE_LIB lacks functions");
             }
             host_spe_be.on = 1;
             fprintf(stderr, "[host] spe: FASCON_SPE_LIB=%s (spe_arena chunks go to this library)\n", path);
@@ -1771,9 +1775,13 @@ static void host_acc_load(uint16_t domain) {
             host_acc_be[d].init = (host_acc_init_fn)host_acc_sym(h, "fascon_plat_accel_init");
             host_acc_be[d].flush_batch = (host_acc_flush_fn)host_acc_sym(h, "fascon_plat_accel_flush_batch");
             host_acc_be[d].release_range = (host_acc_release_fn)host_acc_sym(h, "fascon_plat_accel_release_range");
-            if (ver == NULL || ver() != FASCON_ACCEL_ABI_VERSION || host_acc_be[d].init == NULL || host_acc_be[d].flush_batch == NULL || host_acc_be[d].release_range == NULL) {
-                fprintf(stderr, "[host] accel: %s=%s must export fascon_accel_plugin_abi_version (returning %u), fascon_plat_accel_init, fascon_plat_accel_flush_batch and fascon_plat_accel_release_range\n", var, path, (unsigned)FASCON_ACCEL_ABI_VERSION);
-                fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: the plugin library lacks functions or has another ABI version");
+            if (ver != NULL && ver() != FASCON_ACCEL_ABI_VERSION) {
+                fprintf(stderr, "[host] accel: %s=%s speaks plugin ABI version %u; this host speaks version %u (include/fascon_accel_abi.h)\n", var, path, (unsigned)ver(), (unsigned)FASCON_ACCEL_ABI_VERSION);
+                fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: the plugin library has another ABI version");
+            }
+            if (ver == NULL || host_acc_be[d].init == NULL || host_acc_be[d].flush_batch == NULL || host_acc_be[d].release_range == NULL) {
+                fprintf(stderr, "[host] accel: %s=%s must export fascon_accel_plugin_abi_version, fascon_plat_accel_init, fascon_plat_accel_flush_batch and fascon_plat_accel_release_range\n", var, path);
+                fascon_plat_kernel_panic(FASCON_PANIC_ACCEL, "accel: the plugin library lacks functions");
             }
             host_acc_be[d].on = 1;
             fprintf(stderr, "[host] accel: %s=%s (%s channels, elements and reads go to this library)\n", var, path, domain == FASCON_ACCEL_DOMAIN_PHOTONIC ? "photonic" : "quantum");
@@ -2334,21 +2342,32 @@ static void host_o_bs_fock(host_acc_arena *A, uint32_t c, uint32_t pa, uint32_t 
     const uint32_t D = host_opt_cut();
     const uint64_t len = host_o_pow(D, C->nm), wa = host_o_pow(D, pa), wb = host_o_pow(D, pb);
     double *re = (double *)host_acc_calloc((size_t)len, sizeof(double)), *im = (double *)host_acc_calloc((size_t)len, sizeof(double));
-    double cr[34], ci[34];
+    /* 係数は (na, nb) ごとに 1 回だけ（D × D 組。光子の数ごとの二項展開） / coefficients once per (na, nb) (D x D pairs; the
+     * binomial expansion per photon number) */
+    double *cr = (double *)host_acc_calloc((size_t)D * D * 32u, sizeof(double)), *ci = (double *)host_acc_calloc((size_t)D * D * 32u, sizeof(double));
+    uint8_t have[256];
+    memset(have, 0, sizeof have);
     for (uint64_t i = 0u; i < len; i++) {
         if (C->re[i] == 0.0 && C->im[i] == 0.0) continue;
         const uint32_t na = (uint32_t)((i / wa) % D), nb = (uint32_t)((i / wb) % D);
         const uint64_t base = i - (uint64_t)na * wa - (uint64_t)nb * wb;
-        host_o_bs_coeff(na, nb, th, ph, cr, ci);
+        const size_t at = ((size_t)na * D + nb) * 32u;
+        if (!have[na * D + nb]) {
+            host_o_bs_coeff(na, nb, th, ph, cr + at, ci + at);
+            have[na * D + nb] = 1u;
+        }
+        const double *kr = cr + at, *ki = ci + at;
         const uint32_t N = na + nb;
         for (uint32_t ma = 0u; ma <= N; ma++) {
             const uint32_t mb = N - ma;
             if (ma >= D || mb >= D) continue; /* 打ち切りの外（D 段より多い光子） / beyond the cut-off */
             const uint64_t o = base + (uint64_t)ma * wa + (uint64_t)mb * wb;
-            re[o] += cr[ma] * C->re[i] - ci[ma] * C->im[i];
-            im[o] += cr[ma] * C->im[i] + ci[ma] * C->re[i];
+            re[o] += kr[ma] * C->re[i] - ki[ma] * C->im[i];
+            im[o] += kr[ma] * C->im[i] + ki[ma] * C->re[i];
         }
     }
+    free(cr);
+    free(ci);
     free(C->re);
     free(C->im);
     C->re = re;

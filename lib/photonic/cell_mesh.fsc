@@ -1,0 +1,273 @@
+// photonic::cell_mesh — 光 NPU: 16 モードの Clements / Reck 干渉計メッシュを WDM（波長多重）の塊に分けて仮想 SPE で並列に流す
+// （純粋な Fascon。spe_arena の自動タイリング）
+// photonic::cell_mesh — an optical NPU: a 16-mode Clements / Reck interferometer mesh split into WDM (wavelength-division)
+// chunks run in parallel on virtual SPEs (pure Fascon; automatic tiling with spe_arena)
+//
+//   import photonic::cell_mesh;
+//   cell_mesh::load_clements(&theta, &phi);      // 120 個の MZI の位相 / the phases of 120 MZIs
+//   cell_mesh::set_field(w, mode, re, im);       // 波長 w（0〜255）の入力の光の場 / the input field of wavelength w
+//   let tiles = cell_mesh::run(64);              // 64 波長 → 32 波長ずつの塊 2 つを並列に / 64 wavelengths -> 2 chunks of 32
+//   let p = cell_mesh::power(w, mode);           // 出力の強さ |E|^2 / the output power |E|^2
+//   cell_mesh::mvm(7, 64);                       // C で登録したメッシュ（FASCON_OPT_MESH(7)）を光の表で（bind_spe でタイリング）
+//                                                // a mesh registered in C (FASCON_OPT_MESH(7)) on the photonic table (tiled by bind_spe)
+//
+// 1 つの塊（MeshTile）は 32 波長 × 16 モードの光の場と、メッシュの MZI の表（下のモード番号と cos / sin）を持つ（12.6 KiB。
+// ローカルストア 256 KiB に収まる）。SPE のカーネル mesh_tile は自分の塊だけを触り、MZI を順に掛ける。どの塊もほかの塊を
+// 待たない（波長ごとに独立）
+// one chunk (MeshTile) holds the optical fields of 32 wavelengths x 16 modes and the MZI table of the mesh (lower mode
+// number and cos / sin) (12.6 KiB; fits a 256 KiB local store). The SPE kernel mesh_tile touches only its chunk and applies
+// the MZIs in order; no chunk waits for another (wavelengths are independent)
+//
+// メッシュの形 / mesh shapes (16 modes, 120 MZIs each):
+//   Clements: 列 d（0〜15）の MZI は組 (i, i + 1)、i ≡ d (mod 2) / column d (0 to 15) acts on pairs (i, i + 1), i ≡ d (mod 2)
+//   Reck: k = 1..15 について、組 (i, i + 1) を i = k - 1 から 0 まで / for k = 1..15, pairs (i, i + 1) from i = k - 1 down to 0
+// MZI(θ, φ) = PS(φ) → BS(π/4) → PS(θ) → BS(π/4)（include/fascon_accel_abi.h の FASCON_OPT_MZI と同じ） / the same MZI as
+// FASCON_OPT_MZI of include/fascon_accel_abi.h
+
+#[wire(le)]
+struct MeshTile {
+    re: [f64; 512],
+    im: [f64; 512],
+    lo: [u32; 120],
+    ct: [f64; 120],
+    st: [f64; 120],
+    cp: [f64; 120],
+    sp: [f64; 120],
+    nwave: u32,
+}
+#[local_store(262144)]
+spe_arena tiles: MeshTile[8];
+
+// C で書いたメッシュ（dispatch_mvm）用の光の表。bind_spe でタイリングする / the photonic table for meshes written in C
+// (dispatch_mvm), tiled through bind_spe
+photonic_arena wdm: 64;
+wdm.bind_spe(tiles);
+
+struct MeshState {
+    ready: bool,
+    nmzi: u32,
+    runs: u32,
+    bufs: [Option<SpeBuf<tiles>>; 8],
+    fl: [Option<SpeFence<tiles>>; 8],
+}
+arena meshes: MeshState[1];
+
+static MODES: u32 = 16;
+static WAVES: u32 = 32;
+static PI: f64 = 3.141592653589793;
+
+// ───── 実数の sin / cos（C ライブラリなし） / real sin / cos (no C library)
+fn reduce(x: f64) -> f64 {
+    let tau = 2.0 * PI;
+    let k = x / tau;
+    let r = if k >= 0.0 { ((k + 0.5) as i64) as f64 } else { ((k - 0.5) as i64) as f64 };
+    x - r * tau
+}
+fn sin_r(x: f64) -> f64 {
+    let y = reduce(x);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = y;
+    let mut n = 1u32;
+    while n < 12u32 {
+        let a = (2u32 * n) as f64;
+        term = 0.0 - term * y2 / (a * (a + 1.0));
+        sum = sum + term;
+        n += 1u32;
+    }
+    sum
+}
+fn cos_r(x: f64) -> f64 {
+    let y = reduce(x);
+    let y2 = y * y;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    let mut n = 1u32;
+    while n < 12u32 {
+        let a = (2u32 * n) as f64;
+        term = 0.0 - term * y2 / ((a - 1.0) * a);
+        sum = sum + term;
+        n += 1u32;
+    }
+    sum
+}
+
+// ───── SPE のカーネル: 塊の全波長に MZI を順に掛ける / the SPE kernel: apply the MZIs in order to every wavelength of the chunk
+#[spe_kernel]
+fn mesh_tile(t: &mut MeshTile, nmzi: u64) {
+    let h = 0.7071067811865476;
+    let mut w = 0usize;
+    while w < (t.nwave as usize) {
+        let base = w * 16usize;
+        let mut k = 0usize;
+        while k < (nmzi as usize) {
+            let i = base + (t.lo[k] as usize);
+            let j = i + 1usize;
+            let ar0 = t.re[i] * t.cp[k] - t.im[i] * t.sp[k];
+            let ai0 = t.re[i] * t.sp[k] + t.im[i] * t.cp[k];
+            let ar1 = h * (ar0 - t.re[j]);
+            let ai1 = h * (ai0 - t.im[j]);
+            let br1 = h * (ar0 + t.re[j]);
+            let bi1 = h * (ai0 + t.im[j]);
+            let ar2 = ar1 * t.ct[k] - ai1 * t.st[k];
+            let ai2 = ar1 * t.st[k] + ai1 * t.ct[k];
+            t.re[i] = h * (ar2 - br1);
+            t.im[i] = h * (ai2 - bi1);
+            t.re[j] = h * (ar2 + br1);
+            t.im[j] = h * (ai2 + bi1);
+            k += 1usize;
+        }
+        w += 1usize;
+    }
+}
+
+// ───── 状態 / the state
+fn first_raw() -> IdRaw {
+    let mut r: IdRaw = 0;
+    for id in meshes {
+        r = id.raw();
+    }
+    r
+}
+fn state() -> Id<meshes> {
+    let s = match meshes.validate(first_raw()) {
+        Some(s) => s,
+        None => meshes.alloc(MeshState { ready: false, nmzi: 0, runs: 0, bufs: [None; 8], fl: [None; 8] }).unwrap(),
+    };
+    if !meshes[s].ready {
+        let mut c = 0usize;
+        while c < 8usize {
+            let h = tiles.alloc(MeshTile { re: [0.0; 512], im: [0.0; 512], lo: [0; 120], ct: [0.0; 120], st: [0.0; 120], cp: [0.0; 120], sp: [0.0; 120], nwave: 0 }).unwrap();
+            meshes[s].bufs[c] = Some(h);
+            c += 1usize;
+        }
+        meshes[s].ready = true;
+    }
+    s
+}
+
+// MZI の表をすべての塊へ書く（k 番目: 組 (lo, lo + 1)、位相 θ / φ） / write the MZI table into every chunk (entry k: pair
+// (lo, lo + 1), phases θ / φ)
+fn put_mzi(k: usize, lo: u32, theta: f64, phi: f64) {
+    let s = state();
+    let ct = cos_r(theta);
+    let st = sin_r(theta);
+    let cp = cos_r(phi);
+    let sp = sin_r(phi);
+    let mut c = 0usize;
+    while c < 8usize {
+        let h = meshes[s].bufs[c].take().unwrap();
+        tiles[h].lo[k] = lo;
+        tiles[h].ct[k] = ct;
+        tiles[h].st[k] = st;
+        tiles[h].cp[k] = cp;
+        tiles[h].sp[k] = sp;
+        meshes[s].bufs[c] = Some(h);
+        c += 1usize;
+    }
+}
+
+// Clements メッシュ（120 個の θ / φ を列の順、組の順に） / a Clements mesh (120 θ / φ, column by column, pair by pair)
+fn load_clements(theta: &[f64; 120], phi: &[f64; 120]) {
+    let mut k = 0usize;
+    let mut d = 0u32;
+    while d < MODES {
+        let mut i = d % 2u32;
+        while i + 1u32 < MODES {
+            put_mzi(k, i, theta[k], phi[k]);
+            k += 1usize;
+            i += 2u32;
+        }
+        d += 1u32;
+    }
+    meshes[state()].nmzi = k as u32;
+}
+
+// Reck メッシュ（120 個の θ / φ を三角形の順に） / a Reck mesh (120 θ / φ in triangle order)
+fn load_reck(theta: &[f64; 120], phi: &[f64; 120]) {
+    let mut k = 0usize;
+    let mut top = 1u32;
+    while top < MODES {
+        let mut i = top;
+        while i > 0u32 {
+            i -= 1u32;
+            put_mzi(k, i, theta[k], phi[k]);
+            k += 1usize;
+        }
+        top += 1u32;
+    }
+    meshes[state()].nmzi = k as u32;
+}
+
+// 波長 w（0〜255）・モード mode（0〜15）の光の場 / the optical field of wavelength w (0 to 255) at mode mode (0 to 15)
+fn set_field(w: u32, mode: u32, re: f64, im: f64) {
+    let s = state();
+    let c = (w / WAVES) as usize;
+    let k = ((w % WAVES) * MODES + mode) as usize;
+    let h = meshes[s].bufs[c].take().unwrap();
+    tiles[h].re[k] = re;
+    tiles[h].im[k] = im;
+    meshes[s].bufs[c] = Some(h);
+}
+fn field_re(w: u32, mode: u32) -> f64 {
+    let s = state();
+    let c = (w / WAVES) as usize;
+    let h = meshes[s].bufs[c].take().unwrap();
+    let v = tiles[h].re[((w % WAVES) * MODES + mode) as usize];
+    meshes[s].bufs[c] = Some(h);
+    v
+}
+fn field_im(w: u32, mode: u32) -> f64 {
+    let s = state();
+    let c = (w / WAVES) as usize;
+    let h = meshes[s].bufs[c].take().unwrap();
+    let v = tiles[h].im[((w % WAVES) * MODES + mode) as usize];
+    meshes[s].bufs[c] = Some(h);
+    v
+}
+fn power(w: u32, mode: u32) -> f64 {
+    let re = field_re(w, mode);
+    let im = field_im(w, mode);
+    re * re + im * im
+}
+
+// nwave 波長（1〜256）を 32 波長ずつの塊に分け、全部を一度に SPE へ出して待つ。使った塊の数を返す
+// split nwave wavelengths (1 to 256) into chunks of 32, dispatch them all at once and wait; returns the chunks used
+fn run(nwave: u32) -> u32 {
+    if nwave < 1u32 || nwave > 256u32 {
+        panic("cell_mesh: nwave must be 1 to 256");
+    }
+    let s = state();
+    let used = ((nwave + WAVES - 1u32) / WAVES) as usize;
+    let nmzi = meshes[s].nmzi as u64;
+    let mut c = 0usize;
+    while c < used {
+        let h = meshes[s].bufs[c].take().unwrap();
+        let left = nwave - (c as u32) * WAVES;
+        tiles[h].nwave = if left < WAVES { left } else { WAVES };
+        meshes[s].fl[c] = Some(tiles.dispatch(mesh_tile, nmzi, h));
+        c += 1usize;
+    }
+    c = 0usize;
+    while c < used {
+        let f = meshes[s].fl[c].take().unwrap();
+        let h = tiles.reclaim_wait(f).unwrap();
+        meshes[s].bufs[c] = Some(h);
+        c += 1usize;
+    }
+    meshes[s].runs += 1u32;
+    used as u32
+}
+
+fn runs() -> u32 {
+    meshes[state()].runs
+}
+
+// C で登録したメッシュ（FASCON_OPT_MESH(mesh_id)、<名前>.accel.c）を光の表で流す。表は bind_spe でこのモジュールの
+// spe_arena に結んであるので、PC のエンジンは空間モードの区画 × 深さのタイル × WDM の塊に分けて並列に流す
+// run a mesh registered in C (FASCON_OPT_MESH(mesh_id), <name>.accel.c) on the photonic table; the table is bound to this
+// the spe_arena of this module with bind_spe, so the PC engine splits it into spatial blocks x depth tiles x WDM chunks in parallel
+fn mvm(mesh_id: u32, batch: u32) {
+    let f = wdm.dispatch_mvm(mesh_id, batch);
+    wdm.reclaim_wait(f);
+}

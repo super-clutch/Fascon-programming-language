@@ -303,13 +303,57 @@ impl<'a, 'p> Cg<'a, 'p> {
 
     /// ブロックの文を出す（関数本体用・スコープの解放付き） / emit a block's statements (with scope drops)
     pub(super) fn block_stmts(&mut self, b: &Block, dest: Option<&str>) {
-        for st in &b.stmts {
+        let keep = b.stmts.len() - if b.tail.is_none() { self.trailing_accel_release(b) } else { 0 };
+        for st in &b.stmts[..keep] {
             self.stmt(st);
         }
         if let Some(t) = &b.tail {
             self.tail_into(t, dest);
         }
         self.emit_scope_drops(self.scopes.len() - 1, "scope end");
+    }
+
+    /// 光・量子（photonic_arena / quantum_arena）: ブロックの最後で、そのブロックの let の光モード・量子ビット・光バス・レジスタを
+    /// 宣言の逆順に返すだけの文（`quench` / `quench_bus` / `reset` / `reset_reg`）の数。その文は出さず、スコープの出口の自動の
+    /// 返却（`if (h != 0u) { arena_N_qreset(h); }`、同じ順序）に任せる。厳格形（--emit-strict-fascon）が書き出す明示の返却が、
+    /// 元のソースと同じ C に戻るように（qpu_arena と、ほかのアリーナには効かない）
+    /// photonic / quantum (photonic_arena / quantum_arena): the number of statements at the end of a block that only give
+    /// back the block's own optical modes, qubits, buses or registers (`quench` / `quench_bus` / `reset` / `reset_reg`) in
+    /// reverse declaration order. Those statements are not emitted; the automatic give-back at the scope exit (`if (h != 0u)
+    /// { arena_N_qreset(h); }`, in the same order) does the work, so the explicit give-backs written by the strict form
+    /// (--emit-strict-fascon) compile to the same C as the original source (no effect on qpu_arena or any other arena)
+    pub(super) fn trailing_accel_release(&self, b: &Block) -> usize {
+        let decl: Vec<BindId> = b.stmts.iter().filter_map(|st| if let Stmt::Let(l) = st { Some(l.bind) } else { None }).collect();
+        let mut n = 0usize;
+        let mut prev: Option<usize> = None;
+        for st in b.stmts.iter().rev() {
+            let Stmt::Expr(e) = st else { break };
+            let ExprKind::MethodCall { args, .. } = &e.kind else { break };
+            let a = match self.s.methods.get(&e.id) {
+                Some(MethodKind::QpuReset(a)) | Some(MethodKind::QpuResetReg(a, _)) => *a,
+                _ => break,
+            };
+            if !self.s.t.arenas[a].accel() || args.len() != 1 {
+                break;
+            }
+            let x = &args[0];
+            if !matches!(x.kind, ExprKind::Path(_)) {
+                break;
+            }
+            let Some(Res::Local(bind)) = self.s.res.get(&x.id) else { break };
+            let Some(pos) = decl.iter().position(|v| v == bind) else { break };
+            if !matches!(self.local(*bind).ty, Ty::Qubit(q) | Ty::QReg(q, _) if q == a) {
+                break;
+            }
+            // 後ろから見て宣言の位置が増えていく（= 宣言の逆順に書いてある） / seen from the back, declaration positions grow
+            // (= written in reverse declaration order)
+            if prev.map_or(false, |p| pos <= p) {
+                break;
+            }
+            prev = Some(pos);
+            n += 1;
+        }
+        n
     }
 
     pub(super) fn tail_into(&mut self, t: &Expr, dest: Option<&str>) {
@@ -2719,6 +2763,12 @@ impl<'a, 'p> Cg<'a, 'p> {
             // 入れ子の配列リテラルの値はもう新しい一時配列なので、そのまま借りる / the value of a nested array literal is
             // already a new temporary array: borrow it as is
             if Self::nested_rows(&t).is_some() && matches!(e.kind, ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..)) {
+                return v;
+            }
+            // 1 段の配列リテラル（`f(&[1.0, 2.0])`）も同じ: C の配列は `T t[N] = 配列;` で写せないので、一時配列をそのまま借りる
+            // a one-level array literal (`f(&[1.0, 2.0])`) as well: a C array cannot be copied with `T t[N] = array;`, so the
+            // temporary array is borrowed as is
+            if matches!(t, Ty::Array(..)) && matches!(e.kind, ExprKind::ArrayLit(_)) && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 return v;
             }
             let tmp = self.hoist_force(&t, &v);
