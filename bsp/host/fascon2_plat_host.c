@@ -1260,6 +1260,13 @@ void fascon_plat_qpu_wait(uint64_t fence) {
 #include <pthread.h>
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+/* macOS: ucontext のために _XOPEN_SOURCE を立てているので、<unistd.h> の _SC_NPROCESSORS_ONLN は隠れ、<sys/sysctl.h> も
+ * u_int などが無くて読めない。libSystem の sysctlbyname をここで宣言して hw.activecpu を読む
+ * macOS: _XOPEN_SOURCE is set for ucontext, which hides _SC_NPROCESSORS_ONLN of <unistd.h> and keeps <sys/sysctl.h> from
+ * compiling (no u_int and the like), so sysctlbyname of libSystem is declared here and hw.activecpu is read */
+extern int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+#endif
 #ifndef HOST_ACC_LS_MAX
 #define HOST_ACC_LS_MAX 262144u /* ワーカーごとのローカルストア 1 面（バイト。Cell の SPE と同じ 256 KiB） / one local store per worker (bytes) */
 #endif
@@ -1412,6 +1419,10 @@ static uint32_t host_acc_cpus(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return (uint32_t)si.dwNumberOfProcessors;
+#elif defined(__APPLE__)
+    int n = 0;
+    size_t len = sizeof n;
+    return sysctlbyname("hw.activecpu", &n, &len, NULL, 0) == 0 && n > 0 ? (uint32_t)n : 1u;
 #else
     const long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (uint32_t)n : 1u;
