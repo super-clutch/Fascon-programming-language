@@ -320,6 +320,18 @@ impl<'a, 'p> P<'a, 'p> {
     }
 
     fn expr_raw(&self, e: &Expr, write: bool, ns: bool, ind: usize) -> String {
+        // seq の `next(K)` / `done()`（脱糖衣したブロックを元の形で書く） / `next(K)` / `done()` of a seq (the desugared block
+        // written back in its own form)
+        if let Some(&(si, tgt)) = self.s.prog.seq_jumps.get(&e.id) {
+            let q = &self.s.prog.seqs[si];
+            return match tgt {
+                // static の名前で書いた行き先はその名前で（もう一度コンパイルしても同じ C） / a target written as a static
+                // keeps its name (compiling again gives the same C)
+                Some(_) if q.target_names.iter().any(|(id, _)| *id == e.id) => format!("next({})", q.target_names.iter().find(|(id, _)| *id == e.id).map(|x| x.1.clone()).unwrap_or_default()),
+                Some(k) => format!("next({}{})", k, seq_ty_text(q.state_ty)),
+                None => "done()".to_string(),
+            };
+        }
         match &e.kind {
             ExprKind::Int(v, _) => {
                 let lit = self.int_lit(e, *v);
@@ -601,7 +613,7 @@ impl<'a, 'p> P<'a, 'p> {
                 }
                 Stmt::Expr(e) => {
                     let t = self.expr(e, false, false, ind + 1);
-                    if e.kind.is_block_like() {
+                    if e.kind.is_block_like() && !self.s.prog.seq_jumps.contains_key(&e.id) {
                         let _ = writeln!(o, "{}{}", pad, t);
                     } else {
                         let _ = writeln!(o, "{}{};", pad, t);
@@ -1012,6 +1024,44 @@ impl<'a, 'p> P<'a, 'p> {
                     continue;
                 }
                 let pnames: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+                // seq（2026-12）: ステップの形のまま書く（状態は最初の引数、next / done はそのまま） / a seq is written in its
+                // step form (the state is the first parameter; next / done stay as written)
+                if let Some(info) = self.s.prog.seqs.iter().find(|x| x.name == fd.name) {
+                    let tn = seq_ty_text(info.state_ty);
+                    let steps: Vec<String> = info.steps.iter().map(|(v, _)| v.to_string()).collect();
+                    let mut tr: Vec<String> = info.edges.iter().map(|(a, b)| format!("{} -> {}", a, b)).collect();
+                    tr.extend(info.done_from.iter().map(|a| format!("{} -> done", a)));
+                    let _ = writeln!(
+                        out,
+                        "// {}",
+                        self.c(
+                            &format!("seq: 状態 {}（{}、完了 = {}）、ステップ {}、遷移 {}。C では switch の飛び先の表（壊れた状態はパニック 0x0017）", info.state_text, tn, info.done, steps.join(", "), if tr.is_empty() { "なし".to_string() } else { tr.join(", ") }),
+                            &format!("seq: state {} ({}, done = {}), steps {}, transitions {}; a switch jump table in C (a corrupted state is panic 0x0017)", info.state_text, tn, info.done, steps.join(", "), if tr.is_empty() { "none".to_string() } else { tr.join(", ") })
+                        )
+                    );
+                    self.push_scope(&pnames);
+                    let mut body = String::from("{\n");
+                    if let Some(ExprKind::Match { arms, .. }) = fd.body.tail.as_ref().map(|m| &m.kind) {
+                        for a in arms {
+                            let (Pattern::Int(k, _), ExprKind::Block(b)) = (&a.pat, &a.body.kind) else { continue };
+                            if *k as u128 == info.done {
+                                continue;
+                            }
+                            // 末尾の false は脱糖衣で足したもの / the trailing false was added by the desugaring
+                            let mut b2 = b.clone();
+                            b2.tail = None;
+                            let label = match info.label_names.iter().find(|(v, _)| *v == *k as u128) {
+                                Some((_, n)) => n.clone(),
+                                None => format!("{}{}", k, tn),
+                            };
+                            let _ = writeln!(body, "    {} => {}", label, self.block(&b2, 1));
+                        }
+                    }
+                    body.push('}');
+                    self.pop_scope();
+                    let _ = writeln!(out, "seq {}({}) -> bool {}\n", f.name, ps.join(", "), body);
+                    continue;
+                }
                 self.push_scope(&pnames);
                 let body = self.block(&fd.body, 0);
                 self.pop_scope();
@@ -1036,6 +1086,15 @@ impl<'a, 'p> P<'a, 'p> {
                 let _ = writeln!(out, "{}fn {}({}){} {}\n", if fd.is_async { "async " } else { "" }, f.name, ps.join(", "), ret, body);
             }
         }
+    }
+}
+
+/// seq の状態の型の名前 / the name of a seq state type
+fn seq_ty_text(t: crate::lexer::IntTy) -> &'static str {
+    match t {
+        crate::lexer::IntTy::U8 => "u8",
+        crate::lexer::IntTy::U16 => "u16",
+        _ => "u32",
     }
 }
 

@@ -174,6 +174,9 @@ def payload(top, linux=False):
     e.append((os.path.join(ROOT, "THIRD_PARTY_NOTICES.md"), f"{top}/THIRD_PARTY_NOTICES.md"))
     e.append((os.path.join(ROOT, "runtime", "fascon2_rt.h"), f"{top}/include/fascon2_rt.h"))
     e.append((os.path.join(a.legacy, "include", "fascon_rt.h"), f"{top}/include/fascon_rt.h"))
+    # 加速器のプラグインの公開 ABI と雛形（2026-12） / the public accelerator plugin ABI and its template (December 2026)
+    e.append((os.path.join(ROOT, "include", "fascon_accel_abi.h"), f"{top}/include/fascon_accel_abi.h"))
+    e.append((os.path.join(ROOT, "examples", "accel_plugin_stub.c"), f"{top}/examples/accel_plugin_stub.c"))
     add_tree(e, os.path.join(ROOT, "bsp"), f"{top}/bsp")
     add_tree(e, os.path.join(ROOT, "boards"), f"{top}/boards")
     add_tree(e, os.path.join(ROOT, "lib"), f"{top}/lib")
@@ -213,7 +216,7 @@ e = []
 for f in ("Cargo.toml", "Cargo.lock", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "CONTRIBUTING.md", "THIRD_PARTY_NOTICES.md", ".gitignore"):
     if os.path.isfile(os.path.join(ROOT, f)):
         e.append((os.path.join(ROOT, f), f"{top}/{f}"))
-for d in ("src", "runtime", "bsp", "boards", "lib", "data", "examples", "tests", "bench", "docs", "tools", "packaging", "vscode-extension"):
+for d in ("src", "runtime", "include", "bsp", "boards", "lib", "data", "examples", "tests", "bench", "docs", "tools", "packaging", "vscode-extension"):
     add_tree(e, os.path.join(ROOT, d), f"{top}/{d}", skip=("build", "__pycache__"))
 write_zip(os.path.join(a.out, f"{top}.zip"), e)
 

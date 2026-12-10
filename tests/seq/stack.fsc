@@ -1,0 +1,46 @@
+// fascon stack（--target rtos）: seq は自分を呼ばない switch なので、ほかの関数と同じく最大のスタックが証明できる。
+// タスクの表の状態（Id<表>）で進める形と、明示の状態（&mut u8）の形
+// fascon stack (--target rtos): a seq is a switch that never calls itself, so its maximum stack is proven like any other
+// function; the form driven by a state in a table (Id<table>) and the form with an explicit state (&mut u8)
+struct Task {
+    step: u8,
+    n: u32,
+}
+arena @tasks: Task[16];
+
+seq advance(id: Id<@tasks>) -> bool {
+    0 => {
+        @tasks[id].n += 1;
+        if @tasks[id].n >= 2 {
+            next(1);
+        }
+    }
+    1 => {
+        done();
+    }
+}
+
+seq toggle(st: &mut u8, n: &mut u32) -> bool {
+    0 => {
+        *n += 1;
+        next(1);
+    }
+    1 => {
+        if *n >= 3 {
+            done();
+        }
+        next(0);
+    }
+}
+
+fn main() {
+    let id = @tasks.alloc(Task { step: 0, n: 0 }).unwrap();
+    while !advance(id) {
+    }
+    let mut s = 0u8;
+    let mut n = 0u32;
+    while !toggle(&mut s, &mut n) {
+    }
+    print_int(@tasks[id].n as i64);
+    print_int(n as i64);
+}

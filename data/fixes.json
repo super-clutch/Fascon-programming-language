@@ -434,5 +434,35 @@
    "ja": "2 つ目のモードを次のモード（+ 1）にする",
    "en": "Use the next mode (+ 1) as the second one"
   }
+ },
+ {
+  "code": "F2910",
+  "kind": "replace_in_span",
+  "pattern": "u8",
+  "replace": "&mut u8",
+  "title": {
+   "ja": "状態を `&mut` で受ける（next が書き換える）",
+   "en": "Take the state by `&mut` (next writes it)"
+  }
+ },
+ {
+  "code": "F2910",
+  "kind": "replace_in_span",
+  "pattern": "u16",
+  "replace": "&mut u16",
+  "title": {
+   "ja": "状態を `&mut` で受ける（next が書き換える）",
+   "en": "Take the state by `&mut` (next writes it)"
+  }
+ },
+ {
+  "code": "F2910",
+  "kind": "replace_in_span",
+  "pattern": "u32",
+  "replace": "&mut u32",
+  "title": {
+   "ja": "状態を `&mut` で受ける（next が書き換える）",
+   "en": "Take the state by `&mut` (next writes it)"
+  }
  }
 ]

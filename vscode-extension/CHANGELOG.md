@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0 — seq: sequences of compile-time steps (Fascon 1.0) / seq: コンパイル時の番号のステップの順次構文（Fascon 1.0）
+
+The version name stays Fascon 1.0 (1.0.0). Specification: `docs/SPEC-1.0-SEQ.md`. / 版の名前は Fascon 1.0（1.0.0）のまま。仕様は `docs/SPEC-1.0-SEQ.ja.md`。
+
+- **`seq name(state, ..) -> bool { 0 => { .. } 1 => { .. } }`**: a deterministic, zero-overhead alternative to async / await (no heap, lifetimes, generics or closures). The first parameter holds the state: `&mut u8 / u16 / u32`, `&mut` of a struct (`#[seq_state(field)]`, `step` or the first field), or `Id<table>`. Each call runs the current step once; `next(K)` moves to step K and returns false, `done()` finishes and returns true, and a step that does neither is polled again next time. / async / await の決定論的でオーバーヘッドのない代わり。最初の引数が状態（`&mut u8 / u16 / u32`、構造体への `&mut`、`Id<表>`）。呼ぶたびに今のステップを 1 回走らせ、`next(K)` で移って false、`done()` で終わって true、どちらもなければ次にまた見回る。
+- **Checks**: F2910 (shape), F2911 (the same step twice), F2912 (next without an existing, constant target), F2913 (a step not reached from step 0: breadth-first search, warning), F2914 (no path to done()); in the dictionary, rules and a quick fix. / **検査**: F2910〜F2914 を辞書・規則・修正へ。
+- **One ordinary function**: the effect is the union of all steps (a Sleep step called from irq / critical is F2603), no reference survives between steps (F0515), and `fascon stack` proves it like any function. In C it is a `switch (state)` jump table whose default stops with panic 0x0017 on a corrupted state; the latch and commit points work as in any function. / **ふつうの関数**: 効果は全ステップの和（F2603）、ステップをまたぐ参照なし（F0515）、`fascon stack` で証明。C は `switch (状態)` の飛び先の表で、壊れた状態はパニック 0x0017。
+- **Tables of states**: with `Id<table>`, filters such as `table[id].step == 1` scan a one-bit filter column. `fascon regions` lists states, steps and transitions; the strict form keeps the seq form. **Editor**: `seq` highlighting and the snippets `seq` and `seqloop`. / **表の中の状態**は 1 ビットの列で走査。regions・厳格形・エディタのスニペット。
+- Programs without `seq` generate the same C, byte for byte. / `seq` を使わないプログラムの生成 C は 1 バイトも変わらない。
+
 ## 1.0.0 — Cell theory, photonic and quantum offload: spe_arena, photonic_arena, quantum_arena, bind_spe (Fascon 1.0) / Cell 理論・光・量子のオフロード: spe_arena・photonic_arena・quantum_arena・bind_spe（Fascon 1.0）
 
 The version name stays Fascon 1.0 (1.0.0). Specification: `docs/SPEC-1.0-ACCEL.md`; extension guide: `docs/CONTRIBUTING.md`. / 版の名前は Fascon 1.0（1.0.0）のまま。仕様は `docs/SPEC-1.0-ACCEL.ja.md`、拡張の手引きは `docs/CONTRIBUTING.md`。

@@ -100,6 +100,18 @@ bsp・lsp・doctor・stack・pkg）を読み分けるだけで、診断の文言
 | 報告 | `driver.rs`・`strict.rs`・`pkg.rs` | `fascon regions` の節（`accel_summary`・`mvm_tile_plan`）、厳格形（`accel_desugar`・`accel_releases`）、安全性のラベル |
 | データ | `data/*.json`・`src/stdlib.rs`・`lib/quantum/`・`lib/photonic/` | 辞書・解説・修正と、組み込みのライブラリ |
 
+## 7. seq の道筋（2026-12）
+
+仕様は `docs/SPEC-1.0-SEQ.ja.md`。seq は新しい実行時の仕組みを足さず、構文解析の終わりにふつうの関数へ脱糖衣する:
+
+| 段 | ファイル | していること |
+| --- | --- | --- |
+| 字句・事前走査・モジュール | `lexer.rs`・`prescan.rs`・`modules.rs` | `seq 名前(` を 1.0 の印（0.1 のエンジンへ送らない）・関数の名前・モジュールの名前の付け替えの対象にする |
+| 構文と脱糖衣 | `parser.rs`・`seq.rs` | `parse_seq` がステップを読み、`lower_seqs` が構造体・表・static のそろった所で状態の場所を決め（`*st`・`j.step`・`表[id].step`）、番号（F2910・F2911）・行き先（F2912）・ステップ 0 からの幅優先の到達（F2913・F2914）を検査し、`match 状態 { K => { ..; false } .., 完了 => true, _ => false }` と `next` / `done` のブロックを作る。`Program.seqs`・`seq_matches`・`seq_jumps` に記録 |
+| 意味・流れ・文脈 | `sema.rs` ほか | 変更なし（ふつうの関数として型・移動・効果・F0515・F2603・スタックを検査。`#[seq_state]` だけ受け付ける） |
+| C | `codegen_ir.rs`・`codegen.rs` | `seq_matches` の match を `switch` にし（`lower_seq_switch`）、default はコミット点のあとパニック 0x0017。番号に使った static は `FASCON_MAYBE_UNUSED` |
+| 報告 | `driver.rs`・`strict.rs` | regions の seq の節（`seq_summary`）、厳格形は `seq_jumps` から `next` / `done` を書き戻して seq の形のまま |
+
 ---
 
 <a id="english"></a>
@@ -206,3 +218,15 @@ The specification is `docs/SPEC-1.0-ACCEL.md`. As an example of the files one fe
 | PC | `bsp/host/fascon2_plat_host.c` | The virtual-SPE pool, dynamic cell partitioning, the Fock / coherent engine, tiling and plugin loading; `qemu.rs` adds `-pthread` / `-ldl` and `main.rs` builds `<name>.accel.c` along |
 | Reports | `driver.rs`, `strict.rs`, `pkg.rs` | The regions section (`accel_summary`, `mvm_tile_plan`), the strict form (`accel_desugar`, `accel_releases`), the safety label |
 | Data | `data/*.json`, `src/stdlib.rs`, `lib/quantum/`, `lib/photonic/` | Dictionary, explanations and fixes, and the built-in libraries |
+
+### 7. The seq path (December 2026)
+
+The specification is `docs/SPEC-1.0-SEQ.md`. seq adds no run-time machinery; it is desugared into an ordinary function at the end of parsing:
+
+| Stage | Files | What happens |
+| --- | --- | --- |
+| Tokens, pre-scan, modules | `lexer.rs`, `prescan.rs`, `modules.rs` | `seq name(` is a 1.0 marker (never sent to the 0.1 engine), a function name and a target of module renaming |
+| Syntax and desugaring | `parser.rs`, `seq.rs` | `parse_seq` reads the steps; `lower_seqs`, once structs, tables and statics are known, decides the state place (`*st`, `j.step`, `table[id].step`), checks numbers (F2910, F2911), targets (F2912) and breadth-first reachability from step 0 (F2913, F2914), and builds `match state { K => { ..; false } .., done => true, _ => false }` with blocks for `next` / `done`; recorded in `Program.seqs`, `seq_matches`, `seq_jumps` |
+| Semantics, flow, contexts | `sema.rs` and others | Unchanged (types, moves, effects, F0515, F2603 and the stack are checked as for any function; only `#[seq_state]` is accepted) |
+| C | `codegen_ir.rs`, `codegen.rs` | The match of `seq_matches` becomes a `switch` (`lower_seq_switch`); default commits the latch, then panic 0x0017; statics used as numbers get `FASCON_MAYBE_UNUSED` |
+| Reports | `driver.rs`, `strict.rs` | The seq section of regions (`seq_summary`); the strict form writes `next` / `done` back from `seq_jumps` and keeps the seq form |

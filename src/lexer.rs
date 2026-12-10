@@ -906,6 +906,8 @@ pub fn has_v2_markers(toks: &[Token]) -> bool {
             Tok::Ident(s) if s == "syscall" && matches!(next, Some(Tok::Ident(_))) && matches!(toks.get(k + 2).map(|t| &t.tok), Some(Tok::Ident(a)) if a == "at") => return true,
             Tok::Ident(s) if s == "irq" && matches!(next, Some(Tok::Ident(_))) && matches!(toks.get(k + 2).map(|t| &t.tok), Some(Tok::Ident(a)) if a == "at") => return true,
             Tok::Ident(s) if s == "critical" && matches!(next, Some(Tok::Fn)) => return true,
+            // `seq 名前(`（2026-12） / `seq name(` (December 2026)
+            Tok::Ident(s) if s == "seq" && matches!(next, Some(Tok::Ident(_))) && matches!(toks.get(k + 2).map(|t| &t.tok), Some(Tok::LParen)) => return true,
             Tok::HashBang => {
                 // #![fascon(1)] / #![reframing(rust)]
                 if let (Some(Tok::LBracket), Some(Tok::Ident(s))) = (next, toks.get(k + 2).map(|t| &t.tok)) {

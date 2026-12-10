@@ -1,0 +1,14 @@
+// expect: F2910
+// seq の状態は最初の引数で、`next` が書き換えるので `&mut` で受ける（値の u8 では呼んだ側に残らない）
+// the state of a seq is its first parameter, taken by `&mut` because `next` writes it (a u8 by value would not survive
+// in the caller)
+seq tick(st: u8) -> bool {
+    0 => {
+        next(1);
+    }
+    1 => {
+        done();
+    }
+}
+
+fn main() {}

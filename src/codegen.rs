@@ -800,7 +800,10 @@ impl<'a, 'p> Cg<'a, 'p> {
                         }
                     };
                     let d = self.cdecl(&ty, &format!("fsc_{}", sd.name));
-                    let _ = writeln!(statics, "static const {} = {}; /* {} {} */", d, init, self.c("line", "line"), self.line_of(sd.span));
+                    // seq のステップの番号・行き先に書いた static は値になって C で使われないことがある（2026-12）
+                    // a static written as a seq step number or target becomes a value and may go unused in C (December 2026)
+                    let mu = if self.s.prog.seqs.iter().any(|q| q.statics.contains(&sd.name)) { "FASCON_MAYBE_UNUSED " } else { "" };
+                    let _ = writeln!(statics, "static {}const {} = {}; /* {} {} */", mu, d, init, self.c("line", "line"), self.line_of(sd.span));
                 }
             }
         }

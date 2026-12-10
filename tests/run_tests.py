@@ -48,6 +48,17 @@
                     F3910 land; panics 0x0015 / 0x0016; the plugin template (examples/accel_plugin_stub.c, a version mismatch, a
                     missing library); regions; the package label; the strict form; the stubs on Cortex-M0 / M3 and RV32 without a
                     C library
+- seq（ステップの順次構文、2026-12）: tests/ok/seq_basic.fsc（DMA・GPU・明示の状態・表の状態）の C が状態ごとの switch の
+                    飛び先の表（完了の case、壊れた状態の default はパニック 0x0017）で、malloc・スレッドなし・自分を呼ばないこと、
+                    gcc / clang の -Werror・ASan + UBSan・--gpu=off で同じ出力、regions の seq の節と状態の絞り込みの 1 ビットの列、
+                    厳格形が seq の形のまま、tests/seq/corrupt.fsc（パニック 0x0017）、tests/seq/stack.fsc（fascon stack が 64 /
+                    32 ビットで証明）、fascon-core があっても 1.0 エンジンへ行くこと。F2910〜F2914・F0515・F2603 は tests/err
+                    the C of tests/ok/seq_basic.fsc (DMA, GPU, an explicit state, a state in a table) is a switch jump table per
+                    state (the done case, default → panic 0x0017) with no malloc or threads and no self calls; -Werror with gcc /
+                    clang, ASan + UBSan and --gpu=off give the same output; the seq section of regions and the one-bit filter
+                    columns of the state; the strict form keeps the seq form; tests/seq/corrupt.fsc (panic 0x0017);
+                    tests/seq/stack.fsc (fascon stack proves it with 64 / 32-bit ABIs); seq files go to the 1.0 engine even with
+                    fascon-core present. F2910–F2914, F0515 and F2603 are in tests/err
 - --target hpc    : tests/ok/hpc_compute.fsc の生成 C（64 ビット Id・コアの入口のピン留めと NUMA の固定）と regions の HPC の節、
                     tests/hpc/io_noise.fsc の警告 F3901 / the C of tests/ok/hpc_compute.fsc (64-bit Ids, pinning and NUMA binding
                     at core entries), the HPC section of regions, and the F3901 warning of tests/hpc/io_noise.fsc
@@ -1601,6 +1612,106 @@ if BARE:
     report(not bad, "accel/bare_stub.fsc (spe / photonic / quantum stubs without a C library on %s: no malloc, no threads, SPE kernels in place)" % ", ".join(n for n, _, _, _ in BARE), "; ".join(bad))
 else:
     skip("accel/bare_stub.fsc without a C library", "arm-none-eabi-gcc / riscv64-unknown-elf-gcc with qemu-arm / qemu-riscv32 are needed")
+
+
+# ───── seq（ステップの順次構文、2026-12） / seq (sequences of steps, December 2026) ─────
+# - 生成 C: 状態ごとの `switch` の飛び先の表（ステップの case・完了の case・壊れた状態の default はパニック 0x0017）、malloc・
+#   スレッド・アセンブリなし、seq は自分を呼ばない。gcc / clang の -Wall -Wextra -Werror、ASan + UBSan、--gpu=off で同じ出力
+# - regions の seq の節（状態・ステップ・遷移・到達）と、Id<表> の状態の絞り込みが 1 ビットの列で走査されること
+# - 厳格形は seq の形のまま（型付きの番号・next / done）。往復は上の厳格形の検査が tests/ok で確かめる
+# - tests/seq/corrupt.fsc: 壊れた状態はパニック 0x0017（終了コード 70）。tests/seq/stack.fsc: fascon stack（--target rtos）
+#   が 64 ビットと 32 ビットの ABI で最大のスタックを証明する
+# - 0.1 エンジン（fascon-core）があっても、seq のファイルは 1.0 エンジンへ行く
+# - the generated C: a `switch` jump table on the state (step cases, the done case, default for a corrupted state with panic
+#   0x0017), no malloc, threads or assembly, no seq calls itself; -Wall -Wextra -Werror with gcc / clang, ASan + UBSan, the
+#   same output with --gpu=off
+# - the seq section of regions (state, steps, transitions, reachability), and filters on an Id<table> state scanned through
+#   a one-bit column
+# - the strict form keeps the seq form (typed numbers, next / done); the round trip is checked on tests/ok by the strict
+#   check above
+# - tests/seq/corrupt.fsc: a corrupted state is panic 0x0017 (exit code 70); tests/seq/stack.fsc: fascon stack
+#   (--target rtos) proves the maximum stack with the 64-bit and 32-bit ABIs
+# - with the 0.1 engine (fascon-core) present, seq files still go to the 1.0 engine
+seq_src = os.path.join(ROOT, "tests", "ok", "seq_basic.fsc")
+so = os.path.join(tmp, "seq-basic")
+r = run([FASCON, "build", seq_src, "--out-dir", so, "--lang", "en", "--engine", "1"])
+seq_c = open(os.path.join(so, "seq_basic.fascon.c"), encoding="utf-8").read() if r.returncode == 0 else ""
+need = ["switch (j->step) {", "switch (g->step) {", "switch ((*st)) {", "switch (arena_tasks_at_r(id, &_flt)->step) {", "case 255u: {", "case 65535u: {", "fascon_panic(FASCON_PANIC_SEQ, \"seq drive_job: the state j.step is not one of its steps\""]
+miss = [x for x in need if x not in seq_c]
+hit = [w for w in BANNED_C + (r"\bmalloc\s*\(", r"\bthrd_create\b") if re.search(w, c_code_only(seq_c))]
+selfcall = []
+for name in ("drive_job", "gpu_job", "blink", "advance"):
+    m = re.search(r"static bool fsc_%s\([^)]*\) \{(.*?)\n\}\n" % name, seq_c, re.S)
+    if not m or ("fsc_%s(" % name) in m.group(1):
+        selfcall.append(name)
+report(r.returncode == 0 and not miss and not hit and not selfcall and seq_c.count("default: {") >= 4, "ok/seq_basic.fsc (C: a switch jump table per seq, the done case, default → panic 0x0017; no malloc, threads or assembly; no seq calls itself)", "missing %s, banned %s, self calls %s %s" % (miss, hit, selfcall, r.stderr[-300:]))
+if have_cc:
+    bad = []
+    defs = ["-D%s=1" % l.split()[1] for l in seq_c.split("\n")[:80] if l.startswith("#define FASCON2_") and l.split()[1] != "FASCON2_RT_IMPLEMENTATION"]
+    gpu_c = os.path.join(ROOT, "tests", "ok", "seq_basic.gpu.c")
+    for cc_ in [c for c in ("gcc", "clang") if shutil.which(c)]:
+        rr = run([cc_, "-std=c11", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", "-Werror=int-conversion", "-Werror=incompatible-pointer-types", "-DFASCON2_HOSTED_MMIO"] + defs + ["-I" + so, os.path.join(so, "seq_basic.fascon.c"), os.path.join(ROOT, "bsp", "host", "fascon2_plat_host.c"), gpu_c, "-o", os.path.join(so, "a-" + cc_)])
+        if rr.returncode != 0:
+            bad.append("%s: %s" % (cc_, rr.stderr[-400:]))
+    if shutil.which("gcc"):
+        exe = os.path.join(so, "a-asan")
+        rr = run(["gcc", "-std=c11", "-O1", "-g", "-pthread", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DFASCON2_HOSTED_MMIO"] + defs + ["-I" + so, os.path.join(so, "seq_basic.fascon.c"), os.path.join(ROOT, "bsp", "host", "fascon2_plat_host.c"), gpu_c, "-o", exe])
+        if rr.returncode == 0:
+            rr = run([exe], timeout=300)
+            if rr.returncode != 0 or rr.stdout != open(os.path.join(ROOT, "tests", "ok", "seq_basic.expected"), encoding="utf-8").read():
+                bad.append("asan: rc=%d %s" % (rr.returncode, rr.stderr[-400:]))
+        elif not any(x in rr.stderr for x in ("sanitize", "asan", "libclang_rt")):
+            bad.append("asan cc: " + rr.stderr[-300:])
+    rr = run([FASCON, "run", seq_src, "--gpu=off", "--out-dir", os.path.join(tmp, "seq-gpuoff"), "--lang", "en"])
+    if rr.returncode != 0 or rr.stdout != open(os.path.join(ROOT, "tests", "ok", "seq_basic.expected"), encoding="utf-8").read():
+        bad.append("--gpu=off: rc=%d %s %s" % (rr.returncode, rr.stdout[-200:], rr.stderr[-300:]))
+    report(not bad, "ok/seq_basic.fsc (-Wall -Wextra -Werror with gcc / clang, ASan + UBSan, the same output with --gpu=off)", "; ".join(bad))
+# regions: seq の節と、状態の絞り込みの 1 ビットの列 / regions: the seq section and the one-bit filter columns of the state
+r = run([FASCON, "regions", seq_src, "--lang", "en"])
+lines = [
+    "  seq drive_job (line 37): state j.step (u8, done = 255), steps 0 (line 38), 1 (line 45), 2 (line 52)",
+    "transitions: 0 → 1, 1 → 2, 2 → done",
+    "  seq blink (line 89): state *st (u16, done = 65535), steps 0 (line 90), 1 (line 94)",
+    "transitions: 0 → 1, 1 → 0, 1 → done",
+    "  seq advance (line 110): state tasks[id].step (u8, done = 255), steps 0 (line 111), 1 (line 117), 2 (line 124)",
+    "every step is reached from step 0",
+    "C: a switch (tasks[id].step) jump table (3 step cases + the done case + default for a corrupted state: panic 0x0017)",
+    "filter bit column          1 bit/slot",
+]
+miss = [x for x in lines if x not in r.stdout]
+report(r.returncode == 0 and not miss, "regions of seq_basic.fsc (state, steps, transitions, reachability, switch; filters on tasks[id].step scan a one-bit column)", "missing %s" % miss)
+# 厳格形: seq の形のまま / the strict form keeps the seq form
+r = run([FASCON, "build", seq_src, "--emit-strict-fascon", "--out-dir", os.path.join(tmp, "seq-strict"), "--lang", "en", "--engine", "1"])
+sp = os.path.join(tmp, "seq-strict", "seq_basic.strict.fsc")
+text = open(sp, encoding="utf-8").read() if os.path.isfile(sp) else ""
+need = ["seq drive_job(j: &mut Job) -> bool {", "    0u8 => {", "next(1u8);", "done();", "seq blink(st: &mut u16, count: &mut u32) -> bool {", "next(0u16);", "seq advance(id: Id<tasks>) -> bool {", "next(FINISH);", "    FINISH => {", "// seq: state j.step (u8, done = 255), steps 0, 1, 2, transitions 0 -> 1, 1 -> 2, 2 -> done"]
+miss = [x for x in need if x not in text]
+report(r.returncode == 0 and not miss and "return false" not in text, "seq strict form (seq kept with typed step numbers, next / done written as such, the static FINISH kept by name)", "missing %s" % miss)
+# 壊れた状態 / a corrupted state
+if have_cc:
+    r = run([FASCON, "run", os.path.join(ROOT, "tests", "seq", "corrupt.fsc"), "--out-dir", os.path.join(tmp, "seq-corrupt"), "--lang", "en"])
+    report(r.returncode == 70 and r.stdout == "0\nbefore\n" and "FASCON PANIC 0x0017 seq work: the state j.step is not one of its steps" in r.stderr, "seq/corrupt.fsc (a state that is neither a step nor done: panic 0x0017 on the spot)", "rc=%d %s %s" % (r.returncode, r.stdout[-200:], r.stderr[-300:]))
+# fascon stack（--target rtos）: 64 ビットと 32 ビット / fascon stack (--target rtos): 64-bit and 32-bit
+bad = []
+cnt = 0
+for name, extra, tool, cls in [("x86-64" if X86_HOST else platform.machine(), [], shutil.which("gcc"), "ELF64")] + ([("armv7m", ["--target", "rtos+armv7m"], ARM_EABI, "ELF32")] if ARM_EABI else []):
+    if not tool:
+        continue
+    cnt += 1
+    r = run([FASCON, "stack", os.path.join(ROOT, "tests", "seq", "stack.fsc"), "--out-dir", os.path.join(tmp, "seq-stack-" + name), "--lang", "en", "--limit", "4096"] + (extra if extra else ["--target", "rtos"]), timeout=300)
+    if r.returncode != 0 or "OK: proven to fit the limit" not in r.stdout:
+        bad.append("%s: %s" % (name, (r.stdout + r.stderr)[-400:]))
+if cnt:
+    report(not bad, "seq/stack.fsc (fascon stack --target rtos proves the maximum stack of seq functions: a switch, no recursion)", "; ".join(bad))
+# 0.1 エンジンがあっても 1.0 へ / with the 0.1 engine present, still the 1.0 engine
+core = os.environ.get("FASCON_CORE") or next((p for p in (os.path.join(os.path.dirname(FASCON), "fascon-core"), os.path.join(os.path.dirname(FASCON), "fascon-core.exe")) if os.path.isfile(p)), None)
+if core and os.path.isfile(core):
+    env = dict(os.environ)
+    env["FASCON_CORE"] = core
+    r = run([FASCON, "check", os.path.join(ROOT, "tests", "err", "f2912_next_to_missing_step.fsc"), "--lang", "en"], env=env)
+    report("error[F2912]" in r.stderr, "seq with fascon-core present (the auto engine sends seq files to the 1.0 engine)", r.stderr[-300:] + r.stdout[-300:])
+else:
+    skip("seq with fascon-core present", "no fascon-core next to fascon or in FASCON_CORE")
 
 
 # `fascon dict` で日英とも引けること。`fascon explain` が tests/err のどのファイルにも 3 つのステップを出すこと

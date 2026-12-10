@@ -1,0 +1,17 @@
+// expect: F2912
+// 行き先はコンパイル時の番号（遷移を見て到達と完了を検査するため）。実行時に選ぶなら if で分けて next(1) / next(2)
+// the target is a compile-time number (so reachability and completion can be checked from the transitions); to choose at
+// run time, branch with if and write next(1) / next(2)
+seq pick(st: &mut u8, k: u8) -> bool {
+    0 => {
+        next(k);
+    }
+    1 => {
+        done();
+    }
+    2 => {
+        done();
+    }
+}
+
+fn main() {}

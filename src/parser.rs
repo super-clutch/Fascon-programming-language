@@ -32,13 +32,20 @@ pub struct Parser<'a> {
     pub question_marks: Vec<(ExprId, Span)>,
     /// `#[fast_math]` を付けたループ / loops written with `#[fast_math]`
     fast_math_loops: std::collections::HashMap<ExprId, Span>,
+    /// 読んだ `seq` の項目（構文解析の終わりに脱糖衣する） / the `seq` items read (desugared at the end of parsing)
+    seq_raw: Vec<seq::SeqRaw>,
 }
+
+// `seq`（コンパイル時の番号のステップで順序を書く順次構文、2026-12） / `seq` (sequences with compile-time step numbers,
+// December 2026)
+#[path = "seq.rs"]
+mod seq;
 
 type PResult<T> = Result<T, ()>;
 
 impl<'a> Parser<'a> {
     pub fn new(toks: &'a [Token], syms: &'a SymTab) -> Parser<'a> {
-        Parser { toks, pos: 0, diags: Vec::new(), next_expr: 0, next_bind: 0, no_struct: false, pending_gt: false, syms, alias_params: Vec::new(), reframe: false, derefs: std::collections::HashSet::new(), par_fors: Vec::new(), question_marks: Vec::new(), fast_math_loops: std::collections::HashMap::new() }
+        Parser { toks, pos: 0, diags: Vec::new(), next_expr: 0, next_bind: 0, no_struct: false, pending_gt: false, syms, alias_params: Vec::new(), reframe: false, derefs: std::collections::HashSet::new(), par_fors: Vec::new(), question_marks: Vec::new(), fast_math_loops: std::collections::HashMap::new(), seq_raw: Vec::new() }
     }
 
     /// リージョンの名前（`名前` か、古い書き方の `@名前`）。`@` は要らない（書いても同じ意味）
@@ -186,8 +193,11 @@ impl<'a> Parser<'a> {
                 Err(()) => self.recover_item(),
             }
         }
+        // seq をふつうの関数へ（構造体・アリーナ・static がそろってから。宣言の順序に縛られない）
+        // seq into ordinary functions (once every struct, arena and static is known; declaration order does not matter)
+        let (seqs, seq_matches, seq_jumps) = self.lower_seqs(&mut items);
         let question_marks = self.question_marks.iter().map(|(e, _)| *e).collect();
-        Program { items, n_exprs: self.next_expr, n_binds: self.next_bind, v2_attr, reframing_attr, par_fors: std::mem::take(&mut self.par_fors), derefs: std::mem::take(&mut self.derefs), question_marks, fast_math_loops: std::mem::take(&mut self.fast_math_loops) }
+        Program { items, n_exprs: self.next_expr, n_binds: self.next_bind, v2_attr, reframing_attr, par_fors: std::mem::take(&mut self.par_fors), derefs: std::mem::take(&mut self.derefs), question_marks, fast_math_loops: std::mem::take(&mut self.fast_math_loops), seqs, seq_matches, seq_jumps }
     }
 
     fn parse_attrs(&mut self) -> PResult<Vec<Attr>> {
@@ -420,6 +430,10 @@ impl<'a> Parser<'a> {
         }
         if self.ident_at(0, "trap") && matches!(self.peek_at(1), Tok::Ident(_)) && self.peek_at(2) == &Tok::LParen {
             return self.parse_trap(attrs);
+        }
+        // `seq 名前(状態, ..) -> bool { 0 => { .. } .. }`（文脈依存キーワード） / a contextual keyword
+        if self.ident_at(0, "seq") && matches!(self.peek_at(1), Tok::Ident(_)) && self.peek_at(2) == &Tok::LParen {
+            return self.parse_seq(attrs);
         }
         if self.ident_at(0, "user_mem") && matches!(self.peek_at(1), Tok::ArenaName(_) | Tok::Ident(_)) && self.peek_at(2) == &Tok::For {
             return self.parse_user_mem();

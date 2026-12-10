@@ -1,0 +1,9 @@
+// expect: F2910
+// seq の戻り値は bool（true = 完了、false = まだ） / a seq returns bool (true = done, false = not yet)
+seq work(st: &mut u8) -> u32 {
+    0 => {
+        done();
+    }
+}
+
+fn main() {}

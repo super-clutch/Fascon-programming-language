@@ -719,6 +719,30 @@
     ],
     "description": "<名前>.accel.c に書く quantum_arena の回路（@qpu.dispatch(番号, ショット数) で走る。光のメッシュは FASCON_OPT_MESH(番号) と fascon_accel_job_mvm）/ a quantum_arena circuit written in <name>.accel.c (run by @qpu.dispatch(id, shots); photonic meshes use FASCON_OPT_MESH(id) and fascon_accel_job_mvm)"
   },
+  "seq (steps)": {
+    "prefix": "seq",
+    "body": [
+      "seq ${1:drive}(${2:j}: &mut ${3:Job}) -> bool {",
+      "\t0 => {",
+      "\t\t$0",
+      "\t\tnext(1);",
+      "\t}",
+      "\t1 => {",
+      "\t\tdone();",
+      "\t}",
+      "}"
+    ],
+    "description": "コンパイル時の番号のステップで順序を書く（async / await の決定論的な代わり）。最初の引数が状態（&mut u8 / &mut 構造体の step / Id<表>）。next(K) は状態を K にして false、done() は完了にして true、どちらもなければ同じステップのまま false / steps with compile-time numbers (a deterministic alternative to async / await); the first parameter is the state (&mut u8, the step of a &mut struct, or Id<table>); next(K) sets the state to K and gives false, done() finishes and gives true, neither stays in the step and gives false"
+  },
+  "seq: drive loop": {
+    "prefix": "seqloop",
+    "body": [
+      "while !${1:drive}(&mut ${2:j}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "seq が done() するまで呼び続ける（待ちの間にほかの仕事をはさめる）/ call a seq until it reaches done() (other work can run in between)"
+  },
   "hpc: target + topology": {
     "prefix": "fascon-target-hpc",
     "body": [

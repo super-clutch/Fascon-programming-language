@@ -306,7 +306,7 @@ pub fn rewrite(toks: &mut Vec<Token>, ex: &Expanded, main_len: u32) -> Vec<Diag>
     for k in 0..n {
         // 引数の並び `fn 名前(...)` の中か / inside the parameter list of `fn name(...)`
         match &out[k].tok {
-            Tok::LParen if k >= 2 && matches!(out[k - 2].tok, Tok::Fn) && !in_params => {
+            Tok::LParen if k >= 2 && (matches!(out[k - 2].tok, Tok::Fn) || matches!(&out[k - 2].tok, Tok::Ident(w) if w == "seq")) && !in_params => {
                 in_params = true;
                 param_depth = 1;
                 continue;

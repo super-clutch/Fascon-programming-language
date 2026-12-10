@@ -236,6 +236,7 @@ void fascon2_host_pio_out(uint32_t port, uint32_t bits, uint32_t value);
 #define FASCON_PANIC_STALE_ID 0x000Du   /* 古い（解放済み・再利用済み）Id で @a[id] / a stale Id used with @a[id] */
 #define FASCON_PANIC_UNWRAP 0x000Eu     /* None に unwrap / unwrap on None */
 #define FASCON_PANIC_OWN_CORRUPT 0x000Fu /* 所有リージョンの見出しが壊れている / corrupted own-region header */
+#define FASCON_PANIC_SEQ 0x0017u        /* seq の状態がどのステップでも完了でもない（壊れた状態） / a seq state that is neither a step nor done (a corrupted state) */
 
 FASCON_NORETURN void fascon_plat_kernel_panic(uint32_t code, const char *msg);
 void fascon_plat_print(const char *s, size_t len);

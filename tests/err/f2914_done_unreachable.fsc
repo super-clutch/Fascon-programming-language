@@ -1,0 +1,16 @@
+// expect: F2914
+// done() はステップ 2 にあるが、ステップ 0 からそこへ届かない（0 と 1 の間を回るだけ）
+// done() is in step 2, but step 0 never gets there (it only cycles between 0 and 1)
+seq stuck(st: &mut u8) -> bool {
+    0 => {
+        next(1);
+    }
+    1 => {
+        next(0);
+    }
+    2 => {
+        done();
+    }
+}
+
+fn main() {}

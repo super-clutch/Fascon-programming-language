@@ -172,6 +172,9 @@ When the program calls `exit(code)` or returns from `main`, QEMU exits through s
 | warning F2724 / F2734 | an optical mode or bus (quench) or a qubit (reset) left its scope on some path without a read; it is released automatically, but write `@opt.quench(m);` / `@qpu.reset(q);` when the result is not needed |
 | `FASCON PANIC 0x0015` (photonic_arena / quantum_arena) | equal indices of a two-input element on a bus, a stale handle, a cell larger than `FASCON_ACCEL_MAX_CELL_BITS`, or a plugin that cannot be loaded or speaks another ABI version (the reason is on the `[host]` line before it) |
 | `FASCON PANIC 0x0016` | control and target of a quantum_arena register gate met at run time |
+| F2910 / F2911 / F2912 (`seq`) | the first parameter of a seq must hold the state (`&mut u8 / u16 / u32`, `&mut` of a struct with `step`, or `Id<table>`), step numbers are distinct compile-time integers below the done value with a step 0, and `next(K)` names an existing step as a constant (branch with `if` to choose at run time) (docs/SPEC-1.0-SEQ.md) |
+| warning F2913 / F2914 (`seq`) | a step that no `next` reaches from step 0 (remove it or lead to it), or no reachable step calls `done()` (the seq would never finish) |
+| `FASCON PANIC 0x0017` | a seq was called with a state that is neither one of its steps nor done (a flipped bit, a missing initialization, a value written by hand); set the state to 0 to start over |
 | F3901 / F3902 / F3903 (`--target hpc`) | I/O, dynamic allocation or a table-wide mirror rebuild reachable from a compute core, or a core / NUMA node outside the node shape (`fascon regions` shows the HPC section) |
 
 ## 6. Building from source

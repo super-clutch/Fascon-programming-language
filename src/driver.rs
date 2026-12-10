@@ -40,6 +40,8 @@ pub struct Compiled {
     /// section (fascon regions): local store and chunk sizes, the kernel checks, static memory, the tiling splits, how handles
     /// are consumed, and the lines of batch flushes
     pub accel_summary: String,
+    /// seq の節（fascon regions） / the seq section (fascon regions)
+    pub seq_summary: String,
     /// ポインタの幅（64 / 32）と 32 ビットの CPU（--target i686 など） / the pointer width (64 / 32) and the 32-bit CPU
     /// (--target i686 and the like)
     pub ptr_bits: u32,
@@ -536,7 +538,8 @@ pub fn compile_user(path: &str, text: &str, o: &Opts, user: bool, abi: Option<&s
     let symbols = symbol_table(&s.t, &src, lang, ptr_bits);
     let hpc_summary = hpc_summary(&s, &src, lang);
     let accel_summary = accel_summary(&s, &src, &diags, lang, ptr_bits);
-    Compiled { src, diags, c, report, summary, apostrophes: lr.apostrophes, symbols, reframed: reframing, reframed_marks: lr.reframed_marks, reframe_report: rep, strict, user_layout, hpc_summary, accel_summary, ptr_bits, cpu32: o.cpu32, id64: o.profile.id64() }
+    let seq_summary = seq_summary(&s, &src, lang);
+    Compiled { src, diags, c, report, summary, apostrophes: lr.apostrophes, symbols, reframed: reframing, reframed_marks: lr.reframed_marks, reframe_report: rep, strict, user_layout, hpc_summary, accel_summary, seq_summary, ptr_bits, cpu32: o.cpu32, id64: o.profile.id64() }
 }
 
 /// 32 ビットの CPU: アリーナごとの表の大きさ（スロットの表 + 列）と合計を 32 ビットの番地空間の上限と比べる（F2106）。
@@ -621,6 +624,58 @@ pub fn mvm_tile_plan(modes: u64, local_store: u64) -> (u64, u64, u64) {
     }
     let w = (amps / (b + 2 * t)).max(1);
     (b, t, w)
+}
+
+/// seq の節（fascon regions）: 状態・ステップ・遷移・届かないステップ・C の形 / the seq section (fascon regions): the state,
+/// steps, transitions, unreachable steps and the shape of the C
+fn seq_summary(s: &Sema, src: &SourceFile, lang: Lang) -> String {
+    let seqs = &s.prog.seqs;
+    if seqs.is_empty() {
+        return String::new();
+    }
+    let line = |sp: crate::span::Span| src.line_col(sp.lo).0 + 1;
+    let mut out = String::new();
+    for q in seqs {
+        let tn = match q.state_ty {
+            crate::lexer::IntTy::U8 => "u8",
+            crate::lexer::IntTy::U16 => "u16",
+            _ => "u32",
+        };
+        let steps: Vec<String> = q.steps.iter().map(|(v, sp)| format!("{} ({} {})", v, lang.pick("行", "line"), line(*sp))).collect();
+        let mut tr: Vec<String> = q.edges.iter().map(|(a, b)| format!("{} → {}", a, b)).collect();
+        tr.extend(q.done_from.iter().map(|a| format!("{} → done", a)));
+        out.push_str(&format!(
+            "  seq {} ({} {}): {}\n",
+            q.name,
+            lang.pick("行", "line"),
+            line(q.name_span),
+            lang.pick(
+                &format!("状態 {}（{}、完了 = {}）、ステップ {}", q.state_text, tn, q.done, steps.join(", ")),
+                &format!("state {} ({}, done = {}), steps {}", q.state_text, tn, q.done, steps.join(", "))
+            )
+        ));
+        out.push_str(&format!(
+            "                    {}\n",
+            lang.pick(
+                &format!("遷移: {}", if tr.is_empty() { "なし".to_string() } else { tr.join(", ") }),
+                &format!("transitions: {}", if tr.is_empty() { "none".to_string() } else { tr.join(", ") })
+            )
+        ));
+        if q.unreachable.is_empty() {
+            out.push_str(&format!("                    {}\n", lang.pick("どのステップにもステップ 0 から届く", "every step is reached from step 0")));
+        } else {
+            let u: Vec<String> = q.unreachable.iter().map(|v| v.to_string()).collect();
+            out.push_str(&format!("                    {}\n", lang.pick(&format!("ステップ 0 から届かない: {}（F2913）", u.join(", ")), &format!("not reached from step 0: {} (F2913)", u.join(", ")))));
+        }
+        out.push_str(&format!(
+            "                    {}\n",
+            lang.pick(
+                &format!("C: switch ({}) の飛び先の表（ステップの case {} 個 + 完了の case + 壊れた状態の default はパニック 0x0017）。ヒープ・スレッドなし、自分の再帰なし（fascon stack はほかの関数と同じく測る）。効果は全ステップの和", q.state_text, q.steps.len()),
+                &format!("C: a switch ({}) jump table ({} step cases + the done case + default for a corrupted state: panic 0x0017); no heap, no threads, no recursion of its own (fascon stack measures it like any function); its effect is the union of all steps", q.state_text, q.steps.len())
+            )
+        ));
+    }
+    out
 }
 
 /// spe_arena・photonic_arena・quantum_arena の節（fascon regions）: 大きさ・置き場所・タイリング・フラッシュ・ハンドルの消え方を
@@ -1495,6 +1550,7 @@ pub fn regions_text(cm: &Compiled, lang: Lang) -> String {
     out.push_str(&target_line(cm, lang));
     out.push_str(&cm.summary);
     out.push_str(&cm.accel_summary);
+    out.push_str(&cm.seq_summary);
     out.push_str(&cm.hpc_summary);
     if let Some(r) = &cm.report {
         for (line, name, packed) in &r.own_sites {

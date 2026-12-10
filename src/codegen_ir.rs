@@ -851,6 +851,12 @@ impl<'a, 'p> Cg<'a, 'p> {
                 })];
                 self.lower_match(scrut, &arms, dest, e.span);
             }
+            // seq の本体（2026-12）: 状態の switch の飛び先の表 / the body of a seq (December 2026): a switch jump table on the
+            // state
+            ExprKind::Match { scrut, arms } if self.s.prog.seq_matches.contains_key(&e.id) => {
+                let si = self.s.prog.seq_matches[&e.id];
+                self.lower_seq_switch(si, scrut, arms, dest, e.span);
+            }
             ExprKind::Match { scrut, arms } => {
                 let a: Vec<(Pattern, ArmBody)> = arms.iter().map(|a| (a.pat.clone(), ArmBody::E(&a.body))).collect();
                 self.lower_match(scrut, &a, dest, e.span);
@@ -872,6 +878,70 @@ impl<'a, 'p> Cg<'a, 'p> {
         self.block_stmts(b, dest);
         self.scopes.pop();
         self.ind -= 1;
+    }
+
+    /// seq の本体: `switch (状態)` の飛び先の表。ステップは case、完了の状態は true を返す case、それ以外（ビットの反転・
+    /// 初期化忘れで壊れた状態）は default でパニック 0x0017。各 case の本体はふつうのブロックとして下ろす（next / done は
+    /// 状態を書いてからふつうの return と同じ出口の後始末・コミット点を通る）
+    /// the body of a seq: a `switch (state)` jump table. Steps are cases, the done state is a case returning true, and
+    /// anything else (a state corrupted by a flipped bit or a missing initialization) stops in default with panic 0x0017.
+    /// Each case body is lowered as an ordinary block (next / done write the state, then go through the same exit clean-up
+    /// and commit point as any return)
+    pub(super) fn lower_seq_switch(&mut self, si: usize, scrut: &Expr, arms: &[Arm], dest: Option<&str>, sp: Span) {
+        let info = self.s.prog.seqs[si].clone();
+        let it = match self.ty(scrut).strip_ref() {
+            Ty::Int(i) => *i,
+            _ => info.state_ty,
+        };
+        let v = self.val(scrut);
+        let c = self.c(
+            &format!("seq {}: 状態 {} の飛び先の表（ステップ {} 個 + 完了 {} + 壊れた状態のパニック）", info.name, info.state_text, info.steps.len(), info.done),
+            &format!("seq {}: the jump table on the state {} ({} steps + done {} + a panic for a corrupted state)", info.name, info.state_text, info.steps.len(), info.done),
+        );
+        self.emit(format!("switch ({}) {{ /* {} */", v, c));
+        for arm in arms {
+            match &arm.pat {
+                Pattern::Int(k, _) => {
+                    let lit = self.int_lit_c(*k, it, None);
+                    if *k as u128 == info.done {
+                        let c = self.c("完了: もう一度呼んでも true", "done: calling again gives true");
+                        self.emit(format!("case {}: {{ /* {} */", lit, c));
+                    } else {
+                        let c = self.c(&format!("ステップ {}", k), &format!("step {}", k));
+                        self.emit(format!("case {}: {{ /* {} */", lit, c));
+                    }
+                    self.ind += 1;
+                    self.scopes.push(Vec::new());
+                    match &arm.body.kind {
+                        ExprKind::Block(b) => self.block_stmts(b, dest),
+                        _ => {
+                            self.tail_into(&arm.body, dest);
+                            self.emit_scope_drops(self.scopes.len() - 1, "arm end");
+                        }
+                    }
+                    self.scopes.pop();
+                    self.emit("break;");
+                    self.ind -= 1;
+                    self.emit("}");
+                }
+                _ => {
+                    let c = self.c("どのステップでも完了でもない状態（ビットの反転・初期化忘れ）: その場で止める", "a state that is neither a step nor done (a flipped bit, a missing initialization): stop here");
+                    self.emit(format!("default: {{ /* {} */", c));
+                    self.ind += 1;
+                    let site = self.site(sp);
+                    self.commit(&site);
+                    let msg = c_escape(&format!("seq {}: the state {} is not one of its steps", info.name, info.state_text));
+                    self.emit(format!("fascon_panic(FASCON_PANIC_SEQ, {}, {});", msg, site));
+                    if let Some(d) = dest {
+                        self.emit(format!("{} = false;", d));
+                    }
+                    self.emit("break;");
+                    self.ind -= 1;
+                    self.emit("}");
+                }
+            }
+        }
+        self.emit("}");
     }
 
     pub(super) fn lower_match(&mut self, scrut: &Expr, arms: &[(Pattern, ArmBody)], dest: Option<&str>, _sp: Span) {

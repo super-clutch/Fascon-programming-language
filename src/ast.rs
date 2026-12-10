@@ -27,6 +27,49 @@ pub struct Program {
     /// `#[fast_math]` を付けたループ（for / while / loop）の式と属性の位置 / loops (for / while / loop) written with
     /// `#[fast_math]`, and where the attribute is
     pub fast_math_loops: std::collections::HashMap<ExprId, Span>,
+    /// `seq` の関数（2026-12、構文解析の終わりにふつうの関数へ脱糖衣した。厳格形・regions・C の switch が使う）
+    /// `seq` functions (December 2026; desugared into ordinary functions at the end of parsing; used by the strict form,
+    /// regions and the C switch)
+    pub seqs: Vec<SeqInfo>,
+    /// seq の本体の match（C では switch の飛び先の表になる） → seqs の番号 / the body match of a seq (a switch jump table in
+    /// C) → index into seqs
+    pub seq_matches: std::collections::HashMap<ExprId, usize>,
+    /// `next(K)` / `done()` から作ったブロックの式 → (seqs の番号, 行き先: Some(K) / None = done) / the blocks made from
+    /// `next(K)` / `done()` → (index into seqs, target: Some(K) / None = done)
+    pub seq_jumps: std::collections::HashMap<ExprId, (usize, Option<u128>)>,
+}
+
+/// `seq` の関数の情報 / what is known about a `seq` function
+#[derive(Clone, Debug)]
+pub struct SeqInfo {
+    pub name: String,
+    pub name_span: Span,
+    pub span: Span,
+    /// 状態の場所（報告用の文字列: `j.step`・`*st`・`jobs[id].step`） / the state place (text for reports)
+    pub state_text: String,
+    /// 状態の型（u8 / u16 / u32） / the type of the state
+    pub state_ty: IntTy,
+    /// 完了の状態の値（型の最大値） / the value of the done state (the largest value of the type)
+    pub done: u128,
+    /// ステップの番号と位置（書いた順） / step numbers and where they are (in source order)
+    pub steps: Vec<(u128, Span)>,
+    /// `next(K)` の遷移（元, 先） / the transitions of `next(K)` (from, to)
+    pub edges: Vec<(u128, u128)>,
+    /// `done()` を呼ぶステップ / the steps that call `done()`
+    pub done_from: Vec<u128>,
+    /// ステップ 0 から届かないステップ（F2913） / steps step 0 never reaches (F2913)
+    pub unreachable: Vec<u128>,
+    /// 本体の match の式 / the body match expression
+    pub match_id: ExprId,
+    /// ステップの番号・next の行き先に書いた static（脱糖衣で値になるので、C では使われないことがある）
+    /// statics written as step numbers or next targets (they become values when desugared, so C may not use them)
+    pub statics: Vec<String>,
+    /// static の名前で書いたステップの番号（厳格形はその名前で書き戻す） / step numbers written as a static (the strict
+    /// form writes the name back)
+    pub label_names: Vec<(u128, String)>,
+    /// static の名前で書いた next の行き先（脱糖衣したブロックの式 → 名前） / next targets written as a static (the
+    /// desugared block → the name)
+    pub target_names: Vec<(ExprId, String)>,
 }
 
 #[derive(Clone, Debug)]

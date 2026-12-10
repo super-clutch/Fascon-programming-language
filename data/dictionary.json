@@ -2213,6 +2213,182 @@
   }
  },
  {
+  "name": "seq / next / done / #[seq_state]",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "コンパイル時の番号のステップで実行の順序を書く順次構文。async / await の決定論的でオーバーヘッドのない代わり（ヒープ・ライフタイム・ジェネリクス・クロージャなし）",
+   "en": "a sequential construct whose order is written with compile-time step numbers; a deterministic, zero-overhead alternative to async / await (no heap, lifetimes, generics or closures)"
+  },
+  "detail": {
+   "ja": "`seq 名前(状態, ..) -> bool { 0 => { .. } 1 => { .. } }`。最初の引数が状態を持つ: `st: &mut u8`（u16 / u32 も。状態は *st）、構造体への `&mut`（`#[seq_state(名前)]` で指定したフィールド、なければ `step`、なければ先頭のフィールド。u8 / u16 / u32）、その構造体の表の `Id<表>`（状態は `表[id].step`）。呼ぶたびに今のステップの本体を 1 回走らせる: `next(K)` は状態を K にして false で戻り、`done()` は完了の状態（型の最大値: u8 なら 255）にして true で戻る。どちらも呼ばずにステップの終わりまで来たら、同じステップのまま false（待ちの見回り）。完了したあとに呼んでも true、状態を 0 に戻すとやり直せる。構文解析の終わりにふつうの関数（状態の match）へ脱糖衣するので、効果は全ステップの和（Sleep のステップがあれば irq・critical から呼ぶと F2603）、出口の後始末・ラッチ・コミット点・第二級参照（F0515: ステップをまたいで参照は持ち越せない）・`fascon stack` の証明は今までの規則のまま。C では `switch (状態)` の飛び先の表になり、どのステップでも完了でもない値（ビットの反転・初期化忘れ）は default でパニック 0x0017。`Id<表>` の形では状態は表のフィールドなので、`for id in 表 { if 表[id].step == 1 { .. } }` のような絞り込みは 1 スロット 1 ビットの絞り込みのビット列で走査する（u32 の状態を集計すれば完全列化の列にもなる）。`fascon regions` は状態・ステップ・遷移・届かないステップを、厳格形は seq の形のまま型付きの番号（`0u8 => { .. }`・`next(1u8);`）で書く。",
+   "en": "`seq name(state, ..) -> bool { 0 => { .. } 1 => { .. } }`. The first parameter holds the state: `st: &mut u8` (or u16 / u32; the state is *st), `&mut` of a struct (the field named by `#[seq_state(name)]`, else `step`, else the first field; u8 / u16 / u32), or `Id<table>` of a table of such structs (the state is `table[id].step`). Each call runs the body of the current step once: `next(K)` sets the state to K and returns false, and `done()` sets the done state (the largest value of the type: 255 for u8) and returns true. Reaching the end of a step without either stays in that step and returns false (a polling step). Calling a finished seq gives true again, and setting the state back to 0 starts over. It is desugared into an ordinary function (a match on the state) at the end of parsing, so its effect is the union of all steps (a step with the Sleep effect makes calls from irq or critical F2603), and the clean-up at exits, the latch, commit points, second-class references (F0515: no reference is carried from one step to the next) and the `fascon stack` proof keep their rules. In C it becomes a `switch (state)` jump table, and a value that is neither a step nor done (a flipped bit, a missing initialization) stops in default with panic 0x0017. In the `Id<table>` form the state is a field of the table, so a filter such as `for id in table { if table[id].step == 1 { .. } }` scans a filter bit column of one bit per slot (a u32 state that is summed can also become a True-SoA column). `fascon regions` shows the state, steps, transitions and unreachable steps, and the strict form keeps the seq form with typed numbers (`0u8 => { .. }`, `next(1u8);`)."
+  },
+  "constraints": {
+   "ja": "ステップの番号と next の行き先はコンパイル時の 0 以上の整数（リテラルか整数の static）で、ステップ 0 が要る（F2910）。同じ番号は 2 つ書けない（F2911）。next の行き先はあるステップ（F2912）。ステップ 0 から届かないステップは警告（F2913）、done() のステップへ届かなければエラー（F2914）。",
+   "en": "Step numbers and next targets are compile-time non-negative integers (literals or integer statics), and step 0 is required (F2910). A number cannot appear twice (F2911). A next target is an existing step (F2912). A step not reached from step 0 is a warning (F2913), and a seq that never reaches a step calling done() is an error (F2914)."
+  },
+  "remedy": {
+   "ja": "",
+   "en": ""
+  },
+  "aliases": [
+   "seq",
+   "next",
+   "done",
+   "seq_state",
+   "async の代わり",
+   "async alternative",
+   "ステップ",
+   "state machine",
+   "状態機械",
+   "panic 0x0017"
+  ]
+ },
+ {
+  "name": "F2910",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "seq の形が違う（状態の引数・戻り値・ステップの番号・ステップ 0・done の引数）",
+   "en": "the shape of a seq is wrong (the state parameter, the result, step numbers, step 0, arguments of done)"
+  },
+  "detail": {
+   "ja": "seq の最初の引数は状態で、`&mut u8` / `&mut u16` / `&mut u32`、u8 / u16 / u32 の状態のフィールド（`#[seq_state(名前)]`・`step`・先頭のフィールドの順に探す）を持つ構造体への `&mut`、その構造体の表の `Id<表>` のどれか（next が書き換えるので値では受けられない）。戻り値は bool（true = 完了）で、省いてもよい。ステップの番号はコンパイル時の 0 以上の整数（リテラルか整数の static）で、状態の型の最大値（完了の状態: u8 なら 255）より小さい。状態は 0 から始まるのでステップ 0 が要る。`done()` は引数を取らない。",
+   "en": "The first parameter of a seq is its state: `&mut u8` / `&mut u16` / `&mut u32`, `&mut` of a struct with a u8 / u16 / u32 state field (looked up as `#[seq_state(name)]`, then `step`, then the first field), or `Id<table>` of a table of such structs (not by value: next writes it). The result is bool (true = done) and may be left out. A step number is a compile-time non-negative integer (a literal or an integer static) below the largest value of the state type (the done state: 255 for u8). The state starts at 0, so step 0 is required. `done()` takes no argument."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "状態を `st: &mut u8` で受けるか、構造体に `step: u8` を足す。完了の値と重なる番号は状態を u16 にする。最初のステップを `0 => { .. }` にする。",
+   "en": "Take the state as `st: &mut u8`, or add `step: u8` to the struct. For a number that collides with the done value, make the state u16. Make the first step `0 => { .. }`."
+  },
+  "aliases": [
+   "seq state",
+   "seq の状態",
+   "step 0",
+   "seq_state"
+  ]
+ },
+ {
+  "name": "F2911",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "seq に同じ番号のステップが 2 つある",
+   "en": "a seq has two steps with the same number"
+  },
+  "detail": {
+   "ja": "ステップの番号は switch の case になるので、1 つの番号には 1 つのステップだけを書ける。どちらへ跳ぶかが決まらない。",
+   "en": "Step numbers become the cases of a switch, so one number holds one step only; otherwise the jump target is ambiguous."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "ステップの番号を付け直す（重ねたい処理は 1 つのステップにまとめる）。",
+   "en": "Renumber the steps (merge work you wanted to share into one step)."
+  },
+  "aliases": [
+   "duplicate step",
+   "同じステップ",
+   "duplicate label"
+  ]
+ },
+ {
+  "name": "F2912",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "`next(K)` の行き先がない（そのステップがない、またはコンパイル時の番号でない）",
+   "en": "`next(K)` has no target (no such step, or not a compile-time number)"
+  },
+  "detail": {
+   "ja": "`next(K)` の K は seq に書いたステップの番号で、コンパイル時の定数（リテラルか整数の static）でなければならない。行き先がコンパイル時に見えるので、ステップ 0 からの到達（F2913）と完了（F2914）を検査できる。実行時に行き先を選ぶなら、`if` で分けてそれぞれ `next(1)` / `next(2)` と書く。",
+   "en": "The K of `next(K)` is the number of a step written in the seq and must be a compile-time constant (a literal or an integer static). Since targets are visible at compile time, reachability from step 0 (F2913) and completion (F2914) are checked. To choose the target at run time, branch with `if` and write `next(1)` / `next(2)` in the branches."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "あるステップの番号にするか、そのステップを足す。変数を渡していたなら if で分ける。",
+   "en": "Use the number of an existing step or add that step; if you passed a variable, branch with if."
+  },
+  "aliases": [
+   "next target",
+   "next の行き先",
+   "undefined step"
+  ]
+ },
+ {
+  "name": "F2913",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "seq のステップにステップ 0 から届かない（警告）",
+   "en": "a step of a seq is never reached from step 0 (warning)"
+  },
+  "detail": {
+   "ja": "ステップ 0 から next の遷移を幅優先でたどって届かないステップは、どの呼び出しでも走らない（消し忘れか、つなぎ忘れ）。警告で、プログラムはそのまま動く（C の case は残る）。",
+   "en": "A step that a breadth-first walk of the next transitions from step 0 never reaches runs in no call (a leftover, or a missing transition). It is a warning and the program still works (the C case stays)."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "要らないステップなら消す。要るなら、どこかのステップから `next(番号)` でつなぐ。",
+   "en": "Remove the step if it is not needed; otherwise lead to it with `next(number)` from some step."
+  },
+  "aliases": [
+   "unreachable step",
+   "届かないステップ",
+   "dead step"
+  ]
+ },
+ {
+  "name": "F2914",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "seq がステップ 0 から done() のステップへ届かない（終わらない）",
+   "en": "a seq never reaches a step that calls done() from step 0 (it never finishes)"
+  },
+  "detail": {
+   "ja": "done() を呼ぶステップがないか、ステップ 0 から next の遷移でそこへ届かない。そのままでは何度呼んでも true にならず、完了を待つ側が無限に回る（無限ループの確定）。",
+   "en": "No step calls done(), or the next transitions from step 0 never get to one. Then no call ever returns true, and whoever waits for completion loops forever (a certain infinite loop)."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "最後のステップで `done();` を呼び、そこへ `next(番号)` でつなぐ。",
+   "en": "Call `done();` in the last step and lead there with `next(number)`."
+  },
+  "aliases": [
+   "never done",
+   "終わらない seq",
+   "infinite seq"
+  ]
+ },
+ {
   "aliases": [],
   "category": {
    "en": "Error codes",

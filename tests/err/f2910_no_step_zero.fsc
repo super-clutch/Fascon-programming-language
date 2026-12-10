@@ -1,0 +1,16 @@
+// expect: F2910
+// 状態は 0 から始まるので、ステップ 0 が要る / the state starts at 0, so step 0 is required
+struct Job {
+    step: u8,
+}
+
+seq run(j: &mut Job) -> bool {
+    1 => {
+        next(2);
+    }
+    2 => {
+        done();
+    }
+}
+
+fn main() {}

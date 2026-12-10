@@ -20,11 +20,22 @@ own_alloc(TypeName), automatic reframing of plain Rust syntax (#![reframing(rust
 functional-safety form (--emit-strict-fascon), and the Fascon virtual BIOS for x86_64 and AArch64 (one source, two -bios
 images). Existing programs compile to the same C. See docs/SPEC-1.0-EXT.md.
 
+December 2026 (same version): 32-bit targets (--target i686 | armv7 | armv7m | armv6m | riscv32), constant-time and
+post-quantum cryptography in pure Fascon (import crypto::ml_kem; and friends; #[secret] tracking), quantum programming with
+qpu_arena (move-only Qubit / QReg, the no-cloning theorem checked at compile time), Cell theory with spe_arena (per-target
+local stores, pure #[spe_kernel] functions, SpeBuf / SpeFence), photonic computing with photonic_arena (OptMode / OptBus),
+quantum_arena and automatic tiling (bind_spe) behind the common plugin ABI include/fascon_accel_abi.h, and seq: sequences of
+compile-time steps (`seq f(j: &mut Job) -> bool { 0 => { ..; next(1); } 1 => { done(); } }`), a deterministic,
+zero-overhead alternative to async / await compiled to a switch jump table. The qpu_arena codes moved to F2730-F2735.
+Existing programs compile to the same C. See docs/SPEC-1.0-ACCEL.md, docs/SPEC-1.0-SEQ.md and docs/CONTRIBUTING.md.
+
 ■ Contents
   fascon(.exe)          1.0 compiler / language server / QEMU launcher (a single file)
   fascon-core(.exe)     the 0.1.0 engine for 0.1-only files (keep it next to fascon)
   include/fascon2_rt.h  runtime header used by 1.0 generated C (fascon build also copies it into build/)
   include/fascon_rt.h   runtime header used by 0.1 generated C
+  include/fascon_accel_abi.h
+                        the public C ABI for accelerator plugins (photonic, quantum, Cell-SPE; template examples/accel_plugin_stub.c)
   bsp/qemu-virt-aarch64/
                         1.0 boot code for QEMU virt AArch64 (start.S, bsp.c, kernel.ld) and its virtual BIOS (firmware.S, firmware.ld)
   bsp/qemu-x86_64-bios/ the Fascon virtual BIOS for QEMU pc (x86_64) (bios.S, bsp.c, bios.ld): 4 cores, LAPIC timer,
@@ -37,7 +48,7 @@ images). Existing programs compile to the same C. See docs/SPEC-1.0-EXT.md.
   bsp/generic-aarch64/  the generic AArch64 BSP for real-hardware images (start.S, bsp.c; fascon build --board)
   boards/               board packages: raspberrypi3b (spin table, VideoCore mailbox), qemu-virt-generic (PSCI),
                         qemu-virt-riscv64 (own start.S / bsp.c) and device-window definitions (*.toml)
-  lib/                  the standard library in pure Fascon (sync, collections, net, fs, ipc, loader, pm, hal)
+  lib/                  the standard library in pure Fascon (sync, collections, net, fs, ipc, loader, pm, hal, crypto, quantum, photonic)
   data/                 the error dictionary, explanation rules and fix rules (JSON; override with FASCON_DATA)
   examples/             kernel_core.fsc (Mission 1), gui_desktop.fsc (Mission 2), gui_dual.fsc (one GUI, both architectures),
                         bios_dual.fsc (one BIOS source, both architectures), rust_style.rs (plain Rust syntax),
@@ -53,6 +64,8 @@ images). Existing programs compile to the same C. See docs/SPEC-1.0-EXT.md.
                         SPEC-1.0-SMP.ja.md, SPEC-1.0-UNIVERSAL.ja.md / SPEC-1.0-UNIVERSAL.md is the multi-core (SMP) extension of Fascon 1.0
                         SPEC-1.0-INTEGRATION.md / .ja.md: multi-core kernels with interrupts, tasks and user space, 4 KiB demand
                         paging, panic stop on every core, fascon-gc roots, the multi-core x86_64 virtual BIOS (November 2026)
+                        SPEC-1.0-QPU.md, SPEC-1.0-ACCEL.md, SPEC-1.0-SEQ.md (December 2026): qpu_arena; spe_arena, photonic_arena,
+                        quantum_arena and bind_spe; seq. CONTRIBUTING.md: plugins, libraries and dictionaries without compiler changes
                         (Japanese; implemented; the packages keep the version name 1.0.0)
 
 ■ First steps

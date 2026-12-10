@@ -3108,6 +3108,8 @@ impl<'p> Sema<'p> {
             } else if matches!(a.name.as_str(), "syscall" | "trap" | "asm" | "sleep" | "inline" | "cold" | "fast_math" | "allow" | "no_smt" | "spe_kernel") {
                 // ユニバーサル OS 拡張の関数の属性（種類は構文解析で決まっている） / function attributes of the universal-OS
                 // extension (the kind was decided by the parser)
+            } else if a.name == "seq_state" && self.prog.seqs.iter().any(|q| q.name_span == f.name_span) {
+                // seq の状態のフィールド（構文解析の終わりに使った） / the state field of a seq (used at the end of parsing)
             } else {
                 self.err(Diag::warning("F0001", a.span, format!("属性 `{}` は無視されます", a.name), format!("attribute `{}` is ignored", a.name)));
             }

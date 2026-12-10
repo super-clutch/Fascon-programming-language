@@ -1,0 +1,14 @@
+// expect: F2914
+// どのステップも done() を呼ばない: 0 → 1 → 0 と回り続け、決して完了しない（無限ループが確定）
+// no step calls done(): it cycles 0 → 1 → 0 forever and never finishes (an infinite loop for sure)
+seq spin(st: &mut u8, n: &mut u32) -> bool {
+    0 => {
+        *n += 1;
+        next(1);
+    }
+    1 => {
+        next(0);
+    }
+}
+
+fn main() {}

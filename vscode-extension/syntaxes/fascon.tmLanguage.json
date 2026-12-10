@@ -490,6 +490,17 @@
           }
         },
         {
+          "match": "^\\s*(seq)\\s+([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "storage.type.seq.fascon"
+            },
+            "2": {
+              "name": "entity.name.function.seq.fascon"
+            }
+          }
+        },
+        {
           "name": "keyword.control.critical.fascon",
           "match": "\\bcritical\\b(?=\\s*(\\{|fn\\b))"
         },
