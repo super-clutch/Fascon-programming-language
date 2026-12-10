@@ -572,7 +572,7 @@
       "qpu_arena @${1:qpu}: Qubit[${2:64}];",
       ""
     ],
-    "description": "量子ビットの表（容量 1〜4096: F2710。容量を省くと 4096）。Qubit・QReg は移動専用（コピー・clone なし: 複製不可能定理）/ a table of qubits (capacity 1 to 4096: F2710; 4096 when omitted); Qubit and QReg are move-only (no copy, no clone: the no-cloning theorem)"
+    "description": "量子ビットの表（容量 1〜4096: F2730。容量を省くと 4096）。Qubit・QReg は移動専用（コピー・clone なし: 複製不可能定理）/ a table of qubits (capacity 1 to 4096: F2730; 4096 when omitted); Qubit and QReg are move-only (no copy, no clone: the no-cloning theorem)"
   },
   "qpu: Bell state": {
     "prefix": "bell",
@@ -598,7 +598,7 @@
       "let ${5:bits}: u64 = @${1:qpu}.measure_reg(${2:r});",
       "$0"
     ],
-    "description": "量子レジスタ: 連続した N 本を alloc_reg で確保し、`_at` のゲートを添字で掛け、measure_reg で全体を測る（量子ビット i の結果がビット i。64 本まで）。制御と標的が同じ添字は F2715 / パニック 0x0014 / a quantum register: allocate N contiguous qubits with alloc_reg, apply `_at` gates by index and measure it whole with measure_reg (the result of qubit i in bit i; up to 64 qubits); the same index as control and target is F2715 / panic 0x0014"
+    "description": "量子レジスタ: 連続した N 本を alloc_reg で確保し、`_at` のゲートを添字で掛け、measure_reg で全体を測る（量子ビット i の結果がビット i。64 本まで）。制御と標的が同じ添字は F2735 / パニック 0x0014 / a quantum register: allocate N contiguous qubits with alloc_reg, apply `_at` gates by index and measure it whole with measure_reg (the result of qubit i in bit i; up to 64 qubits); the same index as control and target is F2735 / panic 0x0014"
   },
   "qpu: dispatch / reclaim_wait": {
     "prefix": "qdispatch",
@@ -628,6 +628,120 @@
       "uint32_t ${3:circuit_count}(uint32_t k) { return ${2:counts}[k & 3u]; }"
     ],
     "description": "<名前>.qpu.c に書く C の量子回路（1 ショットごとに |0..0> から。PC ではワーカースレッドがシミュレータで走らせる。結果は extern \"C\" の関数で Fascon へ）/ a C quantum circuit written in <name>.qpu.c (each shot starts from |0..0>; run by the worker thread on the simulator on the PC; results go to Fascon through an extern \"C\" function)"
+  },
+  "spe_arena + #[spe_kernel]": {
+    "prefix": "spe_arena",
+    "body": [
+      "#[local_store(${3:262144})]",
+      "spe_arena @${1:spe}: ${2:Chunk}[${4:8}];",
+      "",
+      "#[spe_kernel]",
+      "fn ${5:kernel}(c: &mut ${2:Chunk}, ${6:k}: u64) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Cell の SPE の形: 塊の表（1 つの塊はローカルストア以下: F2710。要素は POD: F2714）と、自分の塊と定数だけを触る純粋なカーネル（F2712）/ the shape of a Cell SPE: a table of chunks (one chunk fits the local store: F2710; elements are plain old data: F2714) and a pure kernel that touches only its chunk and constants (F2712)"
+  },
+  "spe: dispatch / reclaim_wait": {
+    "prefix": "sdispatch",
+    "body": [
+      "let ${2:h}: SpeBuf<@${1:spe}> = @${1:spe}.alloc(${3:Chunk} { $4 }).unwrap();",
+      "let ${5:f}: SpeFence<@${1:spe}> = @${1:spe}.dispatch(${6:kernel}, ${7:0}, ${2:h});",
+      "let ${8:back}: SpeBuf<@${1:spe}> = @${1:spe}.reclaim_wait(${5:f}).unwrap();",
+      "$0",
+      "@${1:spe}.free(${8:back});"
+    ],
+    "description": "塊を仮想 SPE へ貸し出し（h は移る: そのあとの使用は F0382）、reclaim_wait で取り戻す（Sleep 効果。待たないなら reclaim）/ lend a chunk to a virtual SPE (h moves: using it afterwards is F0382) and take it back with reclaim_wait (the Sleep effect; reclaim does not wait)"
+  },
+  "photonic_arena": {
+    "prefix": "photonic_arena",
+    "body": [
+      "photonic_arena @${1:opt}: ${2:256};",
+      ""
+    ],
+    "description": "光モードの表（容量 1〜4096: F2720）。OptMode・OptBus は移動専用で、検出（photon_detect・homodyne・detect_bus）か quench で消費する（忘れると自動の遮断と警告 F2724）/ a table of optical modes (capacity 1 to 4096: F2720); OptMode and OptBus are move-only and consumed by detection (photon_detect, homodyne, detect_bus) or quench (forgotten ones are quenched automatically with warning F2724)"
+  },
+  "photonic: Hong-Ou-Mandel": {
+    "prefix": "hom",
+    "body": [
+      "let ${2:a}: OptMode<@${1:opt}> = @${1:opt}.alloc().unwrap();",
+      "let ${3:b}: OptMode<@${1:opt}> = @${1:opt}.alloc().unwrap();",
+      "@${1:opt}.single_photon(&mut ${2:a});",
+      "@${1:opt}.single_photon(&mut ${3:b});",
+      "@${1:opt}.beam_splitter(&mut ${2:a}, &mut ${3:b}, 0.7853981633974483, 0.0);",
+      "let ${4:na}: u32 = @${1:opt}.photon_detect(${2:a});",
+      "let ${5:nb}: u32 = @${1:opt}.photon_detect(${3:b});",
+      "$0"
+    ],
+    "description": "Hong-Ou-Mandel: 2 つの単一光子を 50:50 のビームスプリッタで混ぜると、2 つの検出器が同時に 1 個ずつ数えることはない（0 + 2 か 2 + 0）/ Hong-Ou-Mandel: two single photons mixed on a 50:50 beam splitter never give one count on each detector (0 + 2 or 2 + 0)"
+  },
+  "photonic: bus + dispatch_mvm": {
+    "prefix": "optbus",
+    "body": [
+      "let ${2:bus}: OptBus<@${1:opt}, ${3:16}> = @${1:opt}.alloc_bus(${3:16}).unwrap();",
+      "@${1:opt}.beam_splitter_at(&mut ${2:bus}, 0, 1, 0.7853981633974483, 0.0);",
+      "let ${4:hits}: u64 = @${1:opt}.detect_bus(${2:bus});",
+      "let ${5:f}: OptFence<@${1:opt}> = @${1:opt}.dispatch_mvm(${6:1}, ${7:64});",
+      "@${1:opt}.reclaim_wait(${5:f});",
+      "$0"
+    ],
+    "description": "光バス（連続した N 本のモード、1〜64）の素子は添字で（同じ添字は F2725 / パニック 0x0015）。dispatch_mvm は <名前>.accel.c の FASCON_OPT_MESH(番号) を WDM のバッチで流す / elements on an optical bus (N contiguous modes, 1 to 64) take indices (the same index is F2725 / panic 0x0015); dispatch_mvm runs FASCON_OPT_MESH(id) of <name>.accel.c on a WDM batch"
+  },
+  "quantum_arena": {
+    "prefix": "quantum_arena",
+    "body": [
+      "quantum_arena @${1:qpu}: ${2:64};",
+      ""
+    ],
+    "description": "共通のプラグイン ABI を通る量子ビットの表（容量 1〜4096: F2730）。qpu_arena のゲートに gate1 / gate2・cnot・u3 が加わり、bind_spe でタイリングできる / a table of qubits that goes through the common plugin ABI (capacity 1 to 4096: F2730); the gates of qpu_arena plus gate1 / gate2, cnot and u3, and tiling with bind_spe"
+  },
+  "bind_spe (automatic tiling)": {
+    "prefix": "bind_spe",
+    "body": [
+      "@${1:qpu}.bind_spe(@${2:spe});"
+    ],
+    "description": "光・量子の表を spe_arena のローカルストアに結びつけ、ゲート融合・空間 / 波長の塊に分けて仮想 SPE で並列に流す（トップレベルなら初期化から。ローカルストアが小さいと F2715）/ bind a photonic or quantum table to the local store of an spe_arena: gate fusion and space / wavelength chunks run in parallel on virtual SPEs (from initialization at top level; F2715 when the local store is too small)"
+  },
+  "accel: mesh / circuit (C)": {
+    "prefix": "FASCON_QUANTUM_CIRCUIT",
+    "body": [
+      "#include \"fascon2_rt.h\"",
+      "",
+      "static uint32_t ${2:ones};",
+      "",
+      "FASCON_QUANTUM_CIRCUIT(${1:1}) {",
+      "\tfascon_accel_job_op1(job, FASCON_QUANTUM_H, 0u, 0.0, 0.0, 0.0);",
+      "\tfascon_accel_job_op2(job, FASCON_QUANTUM_CX, 0u, 1u, 0.0, 0.0, 0.0);",
+      "\t${2:ones} += (uint32_t)fascon_accel_job_read(job, FASCON_ACCEL_OP_MEASURE, 1u, 0.0);",
+      "}",
+      "",
+      "uint32_t ${3:circuit_ones}(void) { return ${2:ones}; }"
+    ],
+    "description": "<名前>.accel.c に書く quantum_arena の回路（@qpu.dispatch(番号, ショット数) で走る。光のメッシュは FASCON_OPT_MESH(番号) と fascon_accel_job_mvm）/ a quantum_arena circuit written in <name>.accel.c (run by @qpu.dispatch(id, shots); photonic meshes use FASCON_OPT_MESH(id) and fascon_accel_job_mvm)"
+  },
+  "seq (steps)": {
+    "prefix": "seq",
+    "body": [
+      "seq ${1:drive}(${2:j}: &mut ${3:Job}) -> bool {",
+      "\t0 => {",
+      "\t\t$0",
+      "\t\tnext(1);",
+      "\t}",
+      "\t1 => {",
+      "\t\tdone();",
+      "\t}",
+      "}"
+    ],
+    "description": "コンパイル時の番号のステップで順序を書く（async / await の決定論的な代わり）。最初の引数が状態（&mut u8 / &mut 構造体の step / Id<表>）。next(K) は状態を K にして false、done() は完了にして true、どちらもなければ同じステップのまま false / steps with compile-time numbers (a deterministic alternative to async / await); the first parameter is the state (&mut u8, the step of a &mut struct, or Id<table>); next(K) sets the state to K and gives false, done() finishes and gives true, neither stays in the step and gives false"
+  },
+  "seq: drive loop": {
+    "prefix": "seqloop",
+    "body": [
+      "while !${1:drive}(&mut ${2:j}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "seq が done() するまで呼び続ける（待ちの間にほかの仕事をはさめる）/ call a seq until it reaches done() (other work can run in between)"
   },
   "hpc: target + topology": {
     "prefix": "fascon-target-hpc",

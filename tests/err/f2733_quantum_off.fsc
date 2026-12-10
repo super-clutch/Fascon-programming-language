@@ -1,0 +1,14 @@
+// expect: F2733
+// env: FASCON_QUANTUM=off
+// fascon-test: warning
+// quantum_arena を --quantum=off（FASCON_QUANTUM=off）でコンパイルする: ゲートは何もせず、測定はいつも 0（警告。qpu_arena の
+// --qpu=off とは別）
+// a quantum_arena compiled with --quantum=off (FASCON_QUANTUM=off): gates do nothing and measurement always gives 0
+// (warning; separate from --qpu=off of qpu_arena)
+quantum_arena @qpu: 8;
+
+fn main() {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.x(&mut q);
+    print_int(@qpu.measure(q) as i64);
+}

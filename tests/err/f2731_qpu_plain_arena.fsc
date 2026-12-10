@@ -1,0 +1,9 @@
+// expect: F2731
+// Qubit<..> は qpu_arena のもの（ふつうの表のハンドルは Id<..>） / Qubit<..> belongs to a qpu_arena (handles of an ordinary
+// table are Id<..>)
+struct Cell { v: u32 }
+arena @cells: Cell[8];
+fn take(q: Qubit<@cells>) {
+}
+fn main() {
+}

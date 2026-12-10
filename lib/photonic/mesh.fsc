@@ -1,0 +1,112 @@
+// photonic::mesh — 光干渉計のメッシュ（Clements・Reck）と量子光学の小さな回路（photonic_arena の単純モード。spe_arena なし）
+// photonic::mesh — optical interferometer meshes (Clements, Reck) and small quantum-optics circuits (photonic_arena simple
+// mode; no spe_arena)
+//
+//   import photonic::mesh;
+//   let c = mesh::hom(100);                           // 同時計数（Hong-Ou-Mandel: いつも 0） / coincidences (HOM: always 0)
+//   let out = mesh::boson8(0x05u8, &theta, &phi, 0);  // 光子を入れたモードのビット → クリックしたモードのビット
+//                                                      // bits of the modes given photons -> bits of the modes that clicked
+//
+// メッシュの形 / mesh shapes:
+//   Clements（長方形、深さ 8）: 列 d の MZI は組 (i, i + 1)（i ≡ d (mod 2)）。列の順、組の順に 28 個
+//   Clements (rectangular, depth 8): the MZIs of column d act on pairs (i, i + 1) with i ≡ d (mod 2); 28 of them, column by
+//   column, pair by pair
+//   Reck（三角形）: k = 1..7 について、組 (i, i + 1) を i = k - 1 から 0 まで。28 個
+//   Reck (triangular): for k = 1..7, pairs (i, i + 1) from i = k - 1 down to 0; 28 of them
+// MZI(θ, φ) = PS(φ) → BS(π/4) → PS(θ) → BS(π/4)。θ = π はそのまま通し（bar）、θ = 0 は入れ替え（cross）
+// MZI(θ, φ) = PS(φ) -> BS(π/4) -> PS(θ) -> BS(π/4); θ = π passes straight through (bar), θ = 0 swaps (cross)
+//
+// 光は PC のエンジン（真空とコヒーレント光は積のまま、単一光子が混ざるときだけ Fock のセルへ結ぶ。FASCON_PHOTONIC_SEED で
+// 乱数を固定）か、FASCON_PHOTONIC_LIB のプラグインへ行く
+// light goes to the PC engine (vacuum and coherent light stay a product; only mixing single photons joins modes into a
+// Fock cell; FASCON_PHOTONIC_SEED fixes the randomness) or to the plugin of FASCON_PHOTONIC_LIB
+
+photonic_arena pm: 64;
+
+static QUARTER: f64 = 0.7853981633974483;
+
+// Clements メッシュ（8 モード） / a Clements mesh (8 modes)
+fn clements8(bus: &mut OptBus<pm, 8>, theta: &[f64; 28], phi: &[f64; 28]) {
+    let mut k = 0usize;
+    let mut d = 0u32;
+    while d < 8u32 {
+        let mut i = d % 2u32;
+        while i + 1u32 < 8u32 {
+            pm.mzi_at(bus, i, i + 1u32, theta[k], phi[k]);
+            k += 1usize;
+            i += 2u32;
+        }
+        d += 1u32;
+    }
+}
+
+// Reck メッシュ（8 モード） / a Reck mesh (8 modes)
+fn reck8(bus: &mut OptBus<pm, 8>, theta: &[f64; 28], phi: &[f64; 28]) {
+    let mut k = 0usize;
+    let mut top = 1u32;
+    while top < 8u32 {
+        let mut i = top;
+        while i > 0u32 {
+            i -= 1u32;
+            pm.mzi_at(bus, i, i + 1u32, theta[k], phi[k]);
+            k += 1usize;
+        }
+        top += 1u32;
+    }
+}
+
+// ボソンサンプリング（8 モード）: mask のビットのモードへ単一光子を入れ、メッシュ（shape 0 = Clements、1 = Reck）を通し、
+// 光子を数えたモードのビットを返す / boson sampling (8 modes): single photons go into the modes of the bits of mask, pass
+// the mesh (shape 0 = Clements, 1 = Reck), and the bits of the modes that counted photons come back
+fn boson8(mask: u8, theta: &[f64; 28], phi: &[f64; 28], shape: u32) -> u64 {
+    let mut bus: OptBus<pm, 8> = pm.alloc_bus(8).unwrap();
+    let mut i = 0u32;
+    while i < 8u32 {
+        if ((mask as u32) >> i) & 1u32 == 1u32 {
+            pm.single_photon_at(&mut bus, i);
+        }
+        i += 1u32;
+    }
+    if shape == 0u32 {
+        clements8(&mut bus, theta, phi);
+    } else {
+        reck8(&mut bus, theta, phi);
+    }
+    pm.detect_bus(bus)
+}
+
+// Hong-Ou-Mandel: 2 つの単一光子を 50:50 のビームスプリッタへ。同時計数（両方の出口に 1 個ずつ）の回数を返す（いつも 0）
+// Hong-Ou-Mandel: two single photons into a 50:50 beam splitter; returns the number of coincidences (one photon at each
+// output; always 0)
+fn hom(shots: u32) -> u32 {
+    let mut coinc = 0u32;
+    let mut s = 0u32;
+    while s < shots {
+        let a: OptMode<pm> = pm.alloc().unwrap();
+        let b: OptMode<pm> = pm.alloc().unwrap();
+        pm.single_photon(&mut a);
+        pm.single_photon(&mut b);
+        pm.beam_splitter(&mut a, &mut b, QUARTER, 0.0);
+        let na = pm.photon_detect(a);
+        let nb = pm.photon_detect(b);
+        if na == 1u32 && nb == 1u32 {
+            coinc += 1u32;
+        }
+        s += 1u32;
+    }
+    coinc
+}
+
+// コヒーレント光（振幅 r）を位相 φ だけ回してホモダインで測る（平均は √2 r cos φ） / rotate coherent light (amplitude r)
+// by φ and measure it with homodyne detection (the mean is √2 r cos φ)
+fn coherent_homodyne(r: f64, phi: f64) -> f64 {
+    let m: OptMode<pm> = pm.alloc().unwrap();
+    pm.displace(&mut m, r, 0.0);
+    pm.phase_shift(&mut m, phi);
+    pm.homodyne(m, 0.0)
+}
+
+// 使用中のモードの数（漏れの確かめに） / modes in use (to check for leaks)
+fn in_use() -> u32 {
+    pm.len() as u32
+}

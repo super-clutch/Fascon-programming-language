@@ -1685,6 +1685,92 @@
   "aliases": []
  },
  {
+  "name": "seq / next / done / #[seq_state]",
+  "category": "seq (sequences of steps, 1.0, 2026-12)",
+  "summary": "a sequential construct whose order is written with compile-time step numbers; a deterministic, zero-overhead alternative to async / await (no heap, lifetimes, generics or closures)",
+  "detail": "`seq name(state, ..) -> bool { 0 => { .. } 1 => { .. } }`. The first parameter holds the state: `st: &mut u8` (or u16 / u32; the state is *st), `&mut` of a struct (the field named by `#[seq_state(name)]`, else `step`, else the first field; u8 / u16 / u32), or `Id<table>` of a table of such structs (the state is `table[id].step`). Each call runs the body of the current step once: `next(K)` sets the state to K and returns false, and `done()` sets the done state (the largest value of the type: 255 for u8) and returns true. Reaching the end of a step without either stays in that step and returns false (a polling step). Calling a finished seq gives true again, and setting the state back to 0 starts over. It is desugared into an ordinary function (a match on the state) at the end of parsing, so its effect is the union of all steps (a step with the Sleep effect makes calls from irq or critical F2603), and the clean-up at exits, the latch, commit points, second-class references (F0515: no reference is carried from one step to the next) and the `fascon stack` proof keep their rules. In C it becomes a `switch (state)` jump table, and a value that is neither a step nor done (a flipped bit, a missing initialization) stops in default with panic 0x0017. In the `Id<table>` form the state is a field of the table, so a filter such as `for id in table { if table[id].step == 1 { .. } }` scans a filter bit column of one bit per slot (a u32 state that is summed can also become a True-SoA column). `fascon regions` shows the state, steps, transitions and unreachable steps, and the strict form keeps the seq form with typed numbers (`0u8 => { .. }`, `next(1u8);`).",
+  "constraints": "Step numbers and next targets are compile-time non-negative integers (literals or integer statics), and step 0 is required (F2910). A number cannot appear twice (F2911). A next target is an existing step (F2912). A step not reached from step 0 is a warning (F2913), and a seq that never reaches a step calling done() is an error (F2914).",
+  "remedy": "",
+  "aliases": [
+   "seq",
+   "next",
+   "done",
+   "seq_state",
+   "async の代わり",
+   "async alternative",
+   "ステップ",
+   "state machine",
+   "状態機械",
+   "panic 0x0017"
+  ]
+ },
+ {
+  "name": "F2910",
+  "category": "seq (sequences of steps, 1.0, 2026-12)",
+  "summary": "the shape of a seq is wrong (the state parameter, the result, step numbers, step 0, arguments of done)",
+  "detail": "The first parameter of a seq is its state: `&mut u8` / `&mut u16` / `&mut u32`, `&mut` of a struct with a u8 / u16 / u32 state field (looked up as `#[seq_state(name)]`, then `step`, then the first field), or `Id<table>` of a table of such structs (not by value: next writes it). The result is bool (true = done) and may be left out. A step number is a compile-time non-negative integer (a literal or an integer static) below the largest value of the state type (the done state: 255 for u8). The state starts at 0, so step 0 is required. `done()` takes no argument.",
+  "constraints": "",
+  "remedy": "Take the state as `st: &mut u8`, or add `step: u8` to the struct. For a number that collides with the done value, make the state u16. Make the first step `0 => { .. }`.",
+  "aliases": [
+   "seq state",
+   "seq の状態",
+   "step 0",
+   "seq_state"
+  ]
+ },
+ {
+  "name": "F2911",
+  "category": "seq (sequences of steps, 1.0, 2026-12)",
+  "summary": "a seq has two steps with the same number",
+  "detail": "Step numbers become the cases of a switch, so one number holds one step only; otherwise the jump target is ambiguous.",
+  "constraints": "",
+  "remedy": "Renumber the steps (merge work you wanted to share into one step).",
+  "aliases": [
+   "duplicate step",
+   "同じステップ",
+   "duplicate label"
+  ]
+ },
+ {
+  "name": "F2912",
+  "category": "seq (sequences of steps, 1.0, 2026-12)",
+  "summary": "`next(K)` has no target (no such step, or not a compile-time number)",
+  "detail": "The K of `next(K)` is the number of a step written in the seq and must be a compile-time constant (a literal or an integer static). Since targets are visible at compile time, reachability from step 0 (F2913) and completion (F2914) are checked. To choose the target at run time, branch with `if` and write `next(1)` / `next(2)` in the branches.",
+  "constraints": "",
+  "remedy": "Use the number of an existing step or add that step; if you passed a variable, branch with if.",
+  "aliases": [
+   "next target",
+   "next の行き先",
+   "undefined step"
+  ]
+ },
+ {
+  "name": "F2913",
+  "category": "seq (sequences of steps, 1.0, 2026-12)",
+  "summary": "a step of a seq is never reached from step 0 (warning)",
+  "detail": "A step that a breadth-first walk of the next transitions from step 0 never reaches runs in no call (a leftover, or a missing transition). It is a warning and the program still works (the C case stays).",
+  "constraints": "",
+  "remedy": "Remove the step if it is not needed; otherwise lead to it with `next(number)` from some step.",
+  "aliases": [
+   "unreachable step",
+   "届かないステップ",
+   "dead step"
+  ]
+ },
+ {
+  "name": "F2914",
+  "category": "seq (sequences of steps, 1.0, 2026-12)",
+  "summary": "a seq never reaches a step that calls done() from step 0 (it never finishes)",
+  "detail": "No step calls done(), or the next transitions from step 0 never get to one. Then no call ever returns true, and whoever waits for completion loops forever (a certain infinite loop).",
+  "constraints": "",
+  "remedy": "Call `done();` in the last step and lead there with `next(number)`.",
+  "aliases": [
+   "never done",
+   "終わらない seq",
+   "infinite seq"
+  ]
+ },
+ {
   "name": "F2030",
   "category": "Error codes",
   "summary": "an infinitely sized struct (contains itself by value)",
@@ -3348,8 +3434,8 @@
   "name": "qpu_arena / Qubit<@q> / QReg<@q, N> / QpuFence<@q>",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "a table of qubits; qubit and register handles are move-only (the no-cloning theorem enforced at compile time), gates are sent in batches from a command queue, and batch circuit runs are checked with tickets",
-  "detail": "`qpu_arena @q: Qubit[N];` (N is 1 to 4096; `qpu_arena @q:;` holds the maximum, 4096). `@q.alloc()` returns a qubit in |0> as `Option<Qubit<@q>>`, and `@q.alloc_reg(N)` a register of N contiguous qubits as `Option<QReg<@q, N>>` (None when the device has no room). Gates borrow qubits with `&mut`: one-qubit h x y z s sdg t tdg, rx ry rz p with an angle (f64), two-qubit cx cy cz swap (`&mut control, &mut target`) and cp crz with an angle. On a register, each gate gets `_at` and picks qubits by index (`@q.h_at(&mut r, i)`, `@q.cx_at(&mut r, control, target)`; out of range is panic 0x000C). Borrowing one qubit twice, `@q.cx(&mut a, &mut a)`, is F0499; on a register, control and target given as the same constant or the same variable are F2715 (equal at run time: panic 0x0014). `@q.measure(q)` takes the qubit by value, consumes it and returns a classical bit u8 (0 / 1); `@q.measure_reg(r)` consumes the register and returns a u64 with the result of qubit i in bit i (at most 64 qubits). `@q.reset(q)` and `@q.reset_reg(r)` return the qubits to |0> without reading them and give them up. Using a consumed qubit is F0382, and there is no `.clone()` (the no-cloning theorem). Qubits and registers that leave their scope without measure or reset are reset to |0> and returned, with warning F2714. Gates do not reach the device at once: they go into the command queue of the runtime and are sent together at measure, measure_reg and reclaim_wait, and when the queue is full. `@q.dispatch(circuit, shots)` queues a run of the circuit registered with FASCON_QPU_CIRCUIT(id) and returns a ticket `QpuFence<@q>` ([number 32 | index 32]); `@q.reclaim(f)` is true once it is done (no waiting) and `@q.reclaim_wait(f)` waits for it (the Sleep effect: F2603 in critical and irq, F3203 in rcu_read). The generated C calls only fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait. On the PC a state-vector simulator runs (up to 16 qubits, 1 MiB allocated at the first alloc; FASCON_QPU_SEED fixes the randomness), and with the environment variable FASCON_QPU_LIB naming a shared library the work goes to that library.",
-  "constraints": "A Qubit or QReg cannot be stored (structs, arena elements, own, channels and statics are F2712). A qpu_arena cannot be iterated with for or read as `@q[h]` (F2711). The N of a QReg is 1 to 4096 and at most the table capacity (F2710). With --qpu=off it runs on a stub (F2713).",
+  "detail": "`qpu_arena @q: Qubit[N];` (N is 1 to 4096; `qpu_arena @q:;` holds the maximum, 4096). `@q.alloc()` returns a qubit in |0> as `Option<Qubit<@q>>`, and `@q.alloc_reg(N)` a register of N contiguous qubits as `Option<QReg<@q, N>>` (None when the device has no room). Gates borrow qubits with `&mut`: one-qubit h x y z s sdg t tdg, rx ry rz p with an angle (f64), two-qubit cx cy cz swap (`&mut control, &mut target`) and cp crz with an angle. On a register, each gate gets `_at` and picks qubits by index (`@q.h_at(&mut r, i)`, `@q.cx_at(&mut r, control, target)`; out of range is panic 0x000C). Borrowing one qubit twice, `@q.cx(&mut a, &mut a)`, is F0499; on a register, control and target given as the same constant or the same variable are F2735 (equal at run time: panic 0x0014). `@q.measure(q)` takes the qubit by value, consumes it and returns a classical bit u8 (0 / 1); `@q.measure_reg(r)` consumes the register and returns a u64 with the result of qubit i in bit i (at most 64 qubits). `@q.reset(q)` and `@q.reset_reg(r)` return the qubits to |0> without reading them and give them up. Using a consumed qubit is F0382, and there is no `.clone()` (the no-cloning theorem). Qubits and registers that leave their scope without measure or reset are reset to |0> and returned, with warning F2734. Gates do not reach the device at once: they go into the command queue of the runtime and are sent together at measure, measure_reg and reclaim_wait, and when the queue is full. `@q.dispatch(circuit, shots)` queues a run of the circuit registered with FASCON_QPU_CIRCUIT(id) and returns a ticket `QpuFence<@q>` ([number 32 | index 32]); `@q.reclaim(f)` is true once it is done (no waiting) and `@q.reclaim_wait(f)` waits for it (the Sleep effect: F2603 in critical and irq, F3203 in rcu_read). The generated C calls only fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait. On the PC a state-vector simulator runs (up to 16 qubits, 1 MiB allocated at the first alloc; FASCON_QPU_SEED fixes the randomness), and with the environment variable FASCON_QPU_LIB naming a shared library the work goes to that library.",
+  "constraints": "A Qubit or QReg cannot be stored (structs, arena elements, own, channels and statics are F2732). A qpu_arena cannot be iterated with for or read as `@q[h]` (F2731). The N of a QReg is 1 to 4096 and at most the table capacity (F2730). With --qpu=off it runs on a stub (F2733).",
   "remedy": "",
   "aliases": [
    "qpu_arena",
@@ -3377,23 +3463,24 @@
   ]
  },
  {
-  "name": "F2710",
+  "name": "F2730",
   "category": "Quantum computing & QPU (1.0)",
-  "summary": "a qubit count of a qpu_arena or a register outside 1 to 4096 (or past the table capacity), or a quantum gate or operation that does not exist",
-  "detail": "The capacity of a qpu_arena (the number of logical qubits) and the N of a register `QReg<@q, N>` are 1 to 4096; a register cannot exceed the table capacity (its allocation would always give None), and measure_reg returns a u64, so it takes at most 64 qubits. The operations of a qpu_arena are alloc, alloc_reg, measure, measure_reg, reset, reset_reg, dispatch, reclaim, reclaim_wait, len and capacity, plus the gates h x y z s sdg t tdg rx ry rz p cx cy cz swap cp crz (with `_at` for a register); other names (cnot, hadamard, free, ...) do not exist.",
+  "summary": "a qubit count of a qpu_arena, quantum_arena or register out of range (or past the table capacity), or a quantum gate or operation that does not exist",
+  "detail": "The capacity of a qpu_arena (the number of logical qubits) and the N of a register `QReg<@q, N>` are 1 to 4096; a register cannot exceed the table capacity (its allocation would always give None), and measure_reg returns a u64, so it takes at most 64 qubits. The operations of a qpu_arena are alloc, alloc_reg, measure, measure_reg, reset, reset_reg, dispatch, reclaim, reclaim_wait, len and capacity, plus the gates h x y z s sdg t tdg rx ry rz p cx cy cz swap cp crz (with `_at` for a register); other names (cnot, hadamard, free, ...) do not exist. quantum_arena (the quantum table of the common plugin ABI) uses the same code: its capacity is 1 to 4096 and registers hold 1 to 64 qubits; it also has cnot, u3 and the generic gate1 / gate2 (`_at`), whose constant numbers must be built-in ones (1 to 13, 32 to 37). Giving a qpu_arena to bind_spe is this code too (automatic tiling is for quantum_arena / photonic_arena only).",
   "constraints": "",
   "remedy": "Use a capacity and an N of 1 to 4096 (the PC simulator holds 16 qubits at a time, and allocations past that give None; an engine loaded with FASCON_QPU_LIB can hold more). Measure registers of more than 64 qubits in parts. The controlled NOT is `cx`, Hadamard is `h`, phase is `p` / `cp`, and a qubit is given up with `reset` (or `measure`).",
   "aliases": [
    "qpu_arena capacity",
    "unknown gate",
-   "存在しないゲート"
+   "存在しないゲート",
+   "quantum_arena capacity"
   ]
  },
  {
-  "name": "F2711",
+  "name": "F2731",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "misuse of qpu_arena qubits, registers and tickets (another table, the wrong type, a table that is not a qpu_arena, for, indexing)",
-  "detail": "`Qubit<@q>`, `QReg<@q, N>` and `QpuFence<@q>` work only with the qpu_arena they came from. One of: a qubit or register of another qpu_arena passed to a gate, measure or reset (qubits of different QPUs cannot be entangled), a register passed to an operation for one qubit (or one qubit to an operation for a register), an integer or another value passed to reclaim instead of a ticket, a table that is not a qpu_arena named in `Qubit<..>`, a qpu_arena iterated with for, or `@q[h]` used to read or write (a qubit state comes out only through measurement).",
+  "detail": "`Qubit<@q>`, `QReg<@q, N>` and `QpuFence<@q>` work only with the qpu_arena they came from. One of: a qubit or register of another qpu_arena passed to a gate, measure or reset (qubits of different QPUs cannot be entangled), a register passed to an operation for one qubit (or one qubit to an operation for a register), an integer or another value passed to reclaim instead of a ticket, a table that is not a qpu_arena named in `Qubit<..>`, a qpu_arena iterated with for, or `@q[h]` used to read or write (a qubit state comes out only through measurement). quantum_arena (the quantum table of the common plugin ABI) follows the same rule with the same code.",
   "constraints": "",
   "remedy": "Qubits come from alloc, registers from alloc_reg and tickets from dispatch. Apply two-qubit gates to qubits of the same qpu_arena. Use the `_at` gates on qubits of a register and measure_reg / reset_reg on a whole register. Write `Id<@a>` for the handle of an ordinary table. Keep qubits in locals (or an array of Options) and read results as the u8 of measure.",
   "aliases": [
@@ -3403,10 +3490,10 @@
   ]
  },
  {
-  "name": "F2712",
+  "name": "F2732",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "a Qubit or QReg stored in a struct, an arena element, an own, a channel or a static (the second-class and move restrictions)",
-  "detail": "A qubit or register handle is a second-class move-only value that may live only in locals, parameters, return values and Options / arrays of them. In a struct field (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena included), an own (the heap), a channel element or a static, a wire format, an ABI, a shared table or the GC would let two places reach the same qubit, and the move checker could no longer follow the no-cloning theorem (one owner per qubit).",
+  "detail": "A qubit or register handle is a second-class move-only value that may live only in locals, parameters, return values and Options / arrays of them. In a struct field (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena included), an own (the heap), a channel element or a static, a wire format, an ABI, a shared table or the GC would let two places reach the same qubit, and the move checker could no longer follow the no-cloning theorem (one owner per qubit). quantum_arena (the quantum table of the common plugin ABI) follows the same rule with the same code.",
   "constraints": "",
   "remedy": "Keep qubits in locals and store the measured classical bits (u8, or u64 for a register). Lend a qubit to a function as a `&mut Qubit<@q>` (`&mut QReg<@q, N>`) parameter, and hand it over for good as a `Qubit<@q>` (`QReg<@q, N>`) parameter.",
   "aliases": [
@@ -3415,22 +3502,24 @@
   ]
  },
  {
-  "name": "F2713",
+  "name": "F2733",
   "category": "Quantum computing & QPU (1.0)",
-  "summary": "a qpu_arena is used with `--qpu=off` (warning)",
-  "detail": "With `--qpu=off` (FASCON_QPU=off) nothing goes to a QPU or to the simulator. A stub runs: alloc uses the slot number as the device number, gates do nothing, measure always gives 0, and dispatch runs the circuit registered with FASCON_QPU_CIRCUIT(id) in place on the calling core, on the stub, and completes at once. The generated C calls no fascon_plat_qpu_* hook and the simulator is not linked.",
+  "summary": "a qpu_arena is used with `--qpu=off`, or a quantum_arena with `--quantum=off` (warning)",
+  "detail": "With `--qpu=off` (FASCON_QPU=off) nothing goes to a QPU or to the simulator. A stub runs: alloc uses the slot number as the device number, gates do nothing, measure always gives 0, and dispatch runs the circuit registered with FASCON_QPU_CIRCUIT(id) in place on the calling core, on the stub, and completes at once. The generated C calls no fascon_plat_qpu_* hook and the simulator is not linked. A quantum_arena gets the same stub under `--quantum=off` (FASCON_QUANTUM=off; gates do nothing, measurements give 0, no fascon_plat_accel_* call) and is silenced with `#[allow(quantum_stub)]`.",
   "constraints": "",
   "remedy": "Drop `--qpu=off` when you need quantum results (on the PC the state-vector simulator runs); if running on the stub is intended (CI, say), put `#[allow(qpu_stub)]` on the qpu_arena.",
   "aliases": [
    "--qpu=off warning",
-   "allow(qpu_stub)"
+   "allow(qpu_stub)",
+   "--quantum=off warning",
+   "allow(quantum_stub)"
   ]
  },
  {
-  "name": "F2714",
+  "name": "F2734",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "a qubit or register left its scope without measure or reset and was reset automatically (warning)",
-  "detail": "A local or parameter holding a `Qubit<@q>` or `QReg<@q, N>` leaves its scope on some path without measure / measure_reg, reset / reset_reg or a hand-off (the end of a function or block, an early return, break, continue, the end of an if-let / match arm, an assignment to a variable that holds qubits, or a statement value thrown away). There the destructor (the clean-up at the scope exit) resets the qubits to |0> and gives the slot and the device qubits back, so nothing leaks and safety holds, but the unmeasured state is lost (an entangled partner collapses then). This is often an unintended leftover, hence the warning; it is reported at the declaration, and the exit is shown in a note.",
+  "detail": "A local or parameter holding a `Qubit<@q>` or `QReg<@q, N>` leaves its scope on some path without measure / measure_reg, reset / reset_reg or a hand-off (the end of a function or block, an early return, break, continue, the end of an if-let / match arm, an assignment to a variable that holds qubits, or a statement value thrown away). There the destructor (the clean-up at the scope exit) resets the qubits to |0> and gives the slot and the device qubits back, so nothing leaks and safety holds, but the unmeasured state is lost (an entangled partner collapses then). This is often an unintended leftover, hence the warning; it is reported at the declaration, and the exit is shown in a note. quantum_arena (the quantum table of the common plugin ABI) follows the same rule with the same code.",
   "constraints": "Not reported for Option<Qubit<..>> places (they may be None at run time) or in unreachable code.",
   "remedy": "Measure before leaving when the result is needed (measure_reg for a register); otherwise write `@q.reset(q)` (`@q.reset_reg(r)` for a register) before leaving, on early-return paths too (a quick fix inserts the reset before the exit).",
   "aliases": [
@@ -3441,16 +3530,253 @@
   ]
  },
  {
-  "name": "F2715",
+  "name": "F2735",
   "category": "Quantum computing & QPU (1.0)",
   "summary": "a two-qubit gate on a register whose control and target are the same constant or the same variable (a controlled gate on one qubit)",
-  "detail": "As in `@q.cx_at(&mut r, i, i)` or `@q.cz_at(&mut r, 2, 2)`, the control and the target of a two-qubit gate on a register (cx_at cy_at cz_at swap_at cp_at crz_at) pick the same qubit. With single qubits the same variable borrowed `&mut` twice is F0499, but a register picks qubits by index inside one `&mut`, so the same constant or the same variable is stopped here. A controlled gate on itself amounts to cloning the qubit and breaks the no-cloning theorem. When the indices are computed at run time and happen to be equal, the run stops safely with panic 0x0014 (nothing goes to the device).",
+  "detail": "As in `@q.cx_at(&mut r, i, i)` or `@q.cz_at(&mut r, 2, 2)`, the control and the target of a two-qubit gate on a register (cx_at cy_at cz_at swap_at cp_at crz_at) pick the same qubit. With single qubits the same variable borrowed `&mut` twice is F0499, but a register picks qubits by index inside one `&mut`, so the same constant or the same variable is stopped here. A controlled gate on itself amounts to cloning the qubit and breaks the no-cloning theorem. When the indices are computed at run time and happen to be equal, the run stops safely with panic 0x0014 (nothing goes to the device). quantum_arena (the quantum table of the common plugin ABI) follows the same rule with the same code.",
   "constraints": "",
   "remedy": "Pass different indices as control and target (for a chain, target the neighbour, as in `cx_at(&mut r, i, i + 1)`).",
   "aliases": [
    "self cx_at",
    "register self control",
    "同じ量子ビットの制御ゲート"
+  ]
+ },
+ {
+  "name": "spe_arena / SpeBuf<@s> / SpeFence<@s> / #[local_store] / #[spe_kernel]",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "the shape of the Cell SPE (compute cores that read and write only their own local store): a table of chunks; handles are move-only values that move to an SPE at dispatch and come back with reclaim; kernels touch only their chunk and constants",
+  "detail": "`#[local_store(bytes)] spe_arena @s: T[N];` (a local store of 1,024 bytes to 16 MiB, by default 262,144 = the 256 KiB of a Cell SPE; N is the number of chunks, 1 to 4096, by default 16). `@s.alloc(T { .. })` returns `Option<SpeBuf<@s>>`, and the PPE (the calling core) reads and writes a chunk with `@s[h].field`. `@s.dispatch(kernel, arg, h)` consumes h, moves it to an SPE and returns a ticket `SpeFence<@s>` (using h afterwards is F0382). `@s.reclaim(f)` gives `Some(h)` when it is done (no wait), and `@s.reclaim_wait(f)` waits until it is (the Sleep effect). `@s.free(h)` gives a chunk back and `@s.local_store()` reads the byte count. A kernel is `#[spe_kernel] fn k(chunk: &mut T, arg: u64)` (the argument is an integer or a float and may be left out; no result): it is checked as a pure computation that touches only its chunk and constants (F2712), its chunk pointer is restrict and its loops are vectorized. The generated C has a DMA trampoline per kernel: it copies the chunk into a static local-store lane (min(64 MiB / local store, 8) lanes, .bss on a 128-byte boundary; get), runs the kernel and writes it back (put). The device is reached through fascon_plat_spe_dispatch / poll / wait only, and the generated C neither calls malloc nor creates threads. On the PC a pool of virtual SPEs (FASCON_SPE_WORKERS, by default the logical CPUs, at most 8) runs them, and FASCON_SPE_LIB loads an external engine (an FPGA, a distributed engine). `fascon regions` shows the ratio of chunk to local store (e.g. chunk = 65,536 B / 262,144 B local_store (25.0% — fits in L2 cache)) and the result of the kernel checks.",
+  "constraints": "Elements are plain old data only (integers, floats and arrays / structs of them; F2714). One slot fits the local store (F2710). It cannot be iterated with for (F2711). Kernels touch no heap, other arena, I/O or syscall (F2712). --spe=off runs a stub (F2713).",
+  "remedy": "",
+  "aliases": [
+   "spe_arena",
+   "SpeBuf",
+   "SpeFence",
+   "local_store",
+   "spe_kernel",
+   "Cell",
+   "SPE",
+   "ローカルストア",
+   "Cell 理論"
+  ]
+ },
+ {
+  "name": "photonic_arena / OptMode<@o> / OptBus<@o, N> / OptFence<@o>",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "a table of optical modes (photonic computing); optical mode and bus handles are move-only and are consumed by detection or quench; elements are sent in batches from a command queue through the common plugin ABI",
+  "detail": "`photonic_arena @o: capacity;` (1 to 4096; `photonic_arena @o:;` holds 4096). `@o.alloc()` returns an optical mode in the vacuum, `Option<OptMode<@o>>`, and `@o.alloc_bus(N)` an optical bus of N contiguous modes (1 to 64), `Option<OptBus<@o, N>>`. Elements borrow with `&mut`: phase_shift(m, φ), displace(m, r, φ), single_photon(m), beam_splitter(a, b, θ, φ), mzi(a, b, θ, φ); on a bus each gets `_at` and picks modes by index (`@o.beam_splitter_at(&mut bus, 0, 1, θ, φ)`). The generic forms are `@o.elem1(&mut m, id, p0, p1)` and `@o.elem2(&mut a, &mut b, id, p0, p1)` (ids are FASCON_OPT_* of include/fascon_accel_abi.h). Reads consume the handle: `@o.photon_detect(m)` gives the photon count as u32, `@o.homodyne(m, θ)` the quadrature as f64, and `@o.detect_bus(bus)` a u64 with bit i set when mode i counted photons. `@o.quench(m)` and `@o.quench_bus(bus)` give modes back in the vacuum without reading them. `@o.dispatch_mvm(mesh, wavelengths)` starts a batch run of a mesh registered in C with FASCON_OPT_MESH(id) (in `<name>.accel.c`) and returns `OptFence<@o>`, waited for with reclaim / reclaim_wait. Elements are queued (256) and sent together to fascon_plat_accel_flush_batch at reads, waits and when the queue is full. Optical modes that leave their scope without detection or quench are quenched automatically (F2724). The PC engine keeps vacuum and coherent light as a product and joins modes into a Fock cell only when non-classical light such as single photons mixes (FASCON_PHOTONIC_CUTOFF levels, 4 by default; FASCON_ACCEL_MAX_CELL_BITS; FASCON_PHOTONIC_SEED fixes the randomness). FASCON_PHOTONIC_LIB loads a plugin.",
+  "constraints": "Optical modes and buses cannot be stored in structs (#[wire] and the like), special tables or statics (F2722). A two-input element borrowing one mode twice is F0499; the same index on a bus is F2725.",
+  "remedy": "",
+  "aliases": [
+   "photonic_arena",
+   "OptMode",
+   "OptBus",
+   "OptFence",
+   "光コンピューティング",
+   "光モード",
+   "photonic"
+  ]
+ },
+ {
+  "name": "quantum_arena / gate1 / gate2",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "a table of qubits that goes through the common plugin ABI: the handles and gate sugar of qpu_arena plus the generic gate1 / gate2, cnot and u3",
+  "detail": "`quantum_arena @q: capacity;` (1 to 4096). `Qubit<@q>`, `QReg<@q, N>` (N is 1 to 64), `QpuFence<@q>` and the gates h x y z s sdg t tdg rx ry rz p u3 and cx (= cnot) cy cz swap cp crz (`_at` on registers) are as in qpu_arena. The generic forms `@q.gate1(&mut q, id, p0, p1, p2)`, `@q.gate2(&mut a, &mut b, id, p0, p1, p2)`, `gate1_at` and `gate2_at` take FASCON_QUANTUM_* ids of include/fascon_accel_abi.h (1 to 13 for one qubit, 13 = U3(θ, φ, λ); 32 to 37 for two qubits). It goes through fascon_plat_accel_* like the photonic table, not through fascon_plat_qpu_* of qpu_arena. The PC engine partitions cells dynamically: every qubit starts as an independent cell of two amplitudes, cells are joined by a tensor product only when a two-qubit gate connects them, and measure / reset project and take the qubit out again (one cell holds at most FASCON_ACCEL_MAX_CELL_BITS, 20 bits by default, so 64 qubits run when entanglement stays local). FASCON_QPU_SEED fixes the randomness and FASCON_QPU_LIB loads a plugin. Batch circuit runs use FASCON_QUANTUM_CIRCUIT(id) in `<name>.accel.c` through `@q.dispatch(id, shots)`. The diagnostics are F2730 to F2735 as for qpu_arena (--quantum=off is F2733, the automatic reset F2734).",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "quantum_arena",
+   "gate1",
+   "gate2",
+   "cnot",
+   "u3",
+   "動的なセル分割",
+   "cell partitioning"
+  ]
+ },
+ {
+  "name": "bind_spe",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "binds a photonic or quantum table to the local store of an spe_arena and runs its work split into tiles on virtual SPEs in parallel (automatic tiling)",
+  "detail": "Written at top level, `@o.bind_spe(@s);` / `@q.bind_spe(@s);` binds from initialization on (static); as a statement inside a function it binds at run time. Quantum: a tile is local store / 16 bytes of amplitudes (the low log2(local store / 16) qubits of a cell); consecutive gates on those bits are fused (gate fusion) and the chunks of the high bits run in parallel on the pool of virtual SPEs with double buffering (256 KiB gives 2^14 amplitudes; QReg<@q, 16> makes 4 chunks). Photonic: dispatch_mvm meshes are split into spatial mode blocks (overlapped by the light cone on both sides) x mesh-depth tiles x wavelength (WDM) chunks and run in parallel. `fascon regions` shows the split, and `--emit-strict-fascon` writes bind_spe as a statement.",
+  "constraints": "Only photonic_arena / quantum_arena can be bound, to an spe_arena (qpu_arena is F2730, others F2721 / F2731). The local store must be at least 32,768 bytes for quantum and 16,384 bytes for photonic tables (F2715).",
+  "remedy": "",
+  "aliases": [
+   "bind_spe",
+   "自動タイリング",
+   "automatic tiling",
+   "gate fusion",
+   "ゲートフュージョン",
+   "WDM"
+  ]
+ },
+ {
+  "name": "fascon_accel_abi.h",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "the common plugin ABI of photonic, quantum and Cell-SPE (a C header); connects device SDKs, simulators, FPGAs and distributed engines without changing the compiler",
+  "detail": "include/fascon_accel_abi.h fixes the 32-byte command f20_accel_cmd_t (domain = 1 photonic / 2 quantum / 3 Cell-SPE, op = kind | number, ch0 / ch1, param0 to 2) and fascon_accel_plugin_abi_version, fascon_plat_accel_init / flush_batch / release_range / dispatch / poll / wait and fascon_plat_spe_dispatch / poll / wait (version FASCON_ACCEL_ABI_VERSION = 1). The PC implementation of fascon run loads the shared libraries (.so / .dylib / .dll) named by FASCON_PHOTONIC_LIB, FASCON_QPU_LIB and FASCON_SPE_LIB at run time and stops with the reason when the version differs or functions are missing. The template is examples/accel_plugin_stub.c, the guide docs/CONTRIBUTING.md.",
+  "constraints": "",
+  "remedy": "",
+  "aliases": [
+   "plugin ABI",
+   "プラグイン ABI",
+   "FASCON_PHOTONIC_LIB",
+   "FASCON_QPU_LIB",
+   "FASCON_SPE_LIB",
+   "f20_accel_cmd_t"
+  ]
+ },
+ {
+  "name": "F2710",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "one slot of an spe_arena exceeds #[local_store], the local store or capacity is out of range, or an operation does not exist",
+  "detail": "One element (one chunk) of an spe_arena is copied whole into the local store of an SPE for the computation, so it must be at most `#[local_store(bytes)]` (262,144 when left out). The local store is 1,024 to 16 MiB (16,777,216) bytes, and the capacity (the number of chunks) 1 to 4096. The operations of an spe_arena are alloc, free, dispatch, reclaim, reclaim_wait, local_store, len and capacity only.",
+  "constraints": "",
+  "remedy": "Split the chunk smaller (halve the arrays and double the chunk count) or raise `#[local_store(..)]` (a real Cell SPE has 256 KiB). Check the chunk / local-store ratio with `fascon regions`.",
+  "aliases": [
+   "local_store overflow",
+   "ローカルストアの超過",
+   "spe_arena capacity"
+  ]
+ },
+ {
+  "name": "F2711",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "misuse of SpeBuf / SpeFence (another table, the wrong type, a table that is not an spe_arena, iteration with for)",
+  "detail": "`SpeBuf<@s>` and `SpeFence<@s>` work only with the spe_arena they came from. One of: a handle or ticket of another spe_arena was passed, the chunk type of the kernel differs from the element of the spe_arena, a table that is not an spe_arena was named in `SpeBuf<..>` (a gpu_arena takes `GpuBuf<..>`), or `for id in @s` was written (some chunks may be lent to an SPE, and slots are reached only through move-only handles).",
+  "constraints": "",
+  "remedy": "Take handles from alloc / reclaim of the same spe_arena and tickets from its dispatch. To visit every chunk, keep the handles in an array of Options (an arena element is fine) and dispatch them one by one.",
+  "aliases": [
+   "SpeBuf misuse",
+   "SpeFence misuse",
+   "spe_arena for"
+  ]
+ },
+ {
+  "name": "F2712",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "an #[spe_kernel] kernel touches something outside its local store (heap, other arenas, I/O, syscalls) or has the wrong shape",
+  "detail": "An SPE reads and writes only its own local store, so a kernel must have the shape `fn k(chunk: &mut Element, arg: integer or float)` (arg may be left out; no result) and be a pure computation that uses only the chunk, the argument and constants. Arenas, own, own_alloc, the heap, I/O, volatile, critical / atomic / rcu_read, catch_fault, non-constant statics, function values, extern \"C\", calls to impure functions and impure builtins are not allowed. The same code covers a first argument of dispatch that is not a function marked #[spe_kernel].",
+  "constraints": "",
+  "remedy": "Put the values a kernel needs into the chunk (struct fields) or the argument. Do I/O, allocation and work on other tables on the PPE (the calling core) before or after dispatch.",
+  "aliases": [
+   "spe_kernel purity",
+   "カーネルの純粋さ",
+   "spe_kernel shape"
+  ]
+ },
+ {
+  "name": "F2713",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "an spe_arena is used with `--spe=off` (warning)",
+  "detail": "With `--spe=off` (FASCON_SPE=off) nothing goes to an SPE or to the pool of virtual SPEs. A stub runs: dispatch runs the kernel in place in main memory on the calling core and completes at once. The generated C calls no fascon_plat_spe_* hook.",
+  "constraints": "",
+  "remedy": "Drop `--spe=off` to run in parallel on SPEs; if running on the stub is intended (CI, say), put `#[allow(spe_stub)]` on the spe_arena.",
+  "aliases": [
+   "--spe=off warning",
+   "allow(spe_stub)"
+  ]
+ },
+ {
+  "name": "F2714",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "the element of an spe_arena is not plain old data (it holds own, Id, references, handles, Option and the like)",
+  "detail": "A chunk is copied bit for bit into a local store (DMA), so the element must consist of integers, floats, bools and arrays / structs of them only. own (heap), Id (generation-tagged numbers), references, handles such as GpuBuf / SpeBuf / Qubit, Option and Str would lose their meaning in the copy or create two owners.",
+  "constraints": "",
+  "remedy": "Keep links to other tables as integer indices and resolve them again on the PPE.",
+  "aliases": [
+   "spe_arena POD",
+   "spe_arena element"
+  ]
+ },
+ {
+  "name": "F2715",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "the local store of the spe_arena given to bind_spe is too small for the minimum tile",
+  "detail": "Automatic tiling copies one tile into a local store for the computation. The minimum tile is 2,048 amplitudes for quantum (32,768 bytes = the low 11 qubits) and 1,024 amplitudes for photonic tables (16,384 bytes); an spe_arena with a smaller `#[local_store(..)]` cannot be given to bind_spe.",
+  "constraints": "",
+  "remedy": "Raise `#[local_store(..)]` to at least 32,768 (16,384 for photonic tables); 262,144, as on a Cell SPE, is recommended.",
+  "aliases": [
+   "bind_spe tile",
+   "minimum tile",
+   "最小タイル"
+  ]
+ },
+ {
+  "name": "F2720",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "a capacity or width of a photonic_arena or optical bus out of range, or an optical operation or element that does not exist",
+  "detail": "The capacity of a photonic_arena (the number of optical modes) is 1 to 4096, and the N of an optical bus `OptBus<@o, N>` is 1 to 64 (detect_bus returns a u64) and at most the table capacity. The optical operations are alloc, alloc_bus, photon_detect, homodyne, detect_bus, quench, quench_bus, dispatch_mvm, reclaim, reclaim_wait, bind_spe, len and capacity, plus the elements phase_shift, displace, single_photon, beam_splitter, mzi, elem1 and elem2 (`_at` on a bus). A constant elem1 / elem2 number must be a built-in one (1 to 3 for elem1, 1 to 2 for elem2; 128 to 255 belong to plugins).",
+  "constraints": "",
+  "remedy": "Keep capacities and widths in range, detect buses of more than 64 modes in parts, and pick element names from the list above.",
+  "aliases": [
+   "photonic_arena capacity",
+   "OptBus width",
+   "unknown optical element"
+  ]
+ },
+ {
+  "name": "F2721",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "misuse of optical modes, buses and tickets (another table, the wrong type, a table that is not a photonic_arena, for, indexing)",
+  "detail": "`OptMode<@o>`, `OptBus<@o, N>` and `OptFence<@o>` work only with the photonic_arena they came from. One of: a handle of another photonic_arena passed to an element or a detection, a bus passed to an operation for one mode (or one mode to a bus operation), an ordinary table named in `OptMode<..>`, `Qubit<..>` written for a photonic_arena, iteration with for, `@o[h]` used to read or write (the state of light comes out only through detection), or bind_spe given something other than an spe_arena or bound twice.",
+  "constraints": "",
+  "remedy": "Optical modes come from alloc, buses from alloc_bus and tickets from dispatch_mvm; use the `_at` elements on the modes of a bus.",
+  "aliases": [
+   "OptMode misuse",
+   "OptBus misuse",
+   "photonic_arena for"
+  ]
+ },
+ {
+  "name": "F2722",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "an optical mode or bus stored in #[wire] / #[stable_abi] / #[secret], a shared table, gc_arena, bump_arena or a static",
+  "detail": "An optical-mode handle is move-only and must have exactly one owner (the quantum state of light cannot be copied). Wire formats, the stable ABI, secret values, tables shared by every core, the GC, bump tables and statics would let two places reach the same mode, and the move checker could no longer follow it.",
+  "constraints": "",
+  "remedy": "Keep optical modes in locals, parameters and return values (and Options / arrays of them), and store the detected numbers (u32 / u64 / f64).",
+  "aliases": [
+   "OptMode stored",
+   "optical mode field"
+  ]
+ },
+ {
+  "name": "F2723",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "a photonic_arena is used with `--photonic=off` (warning)",
+  "detail": "With `--photonic=off` (FASCON_PHOTONIC=off) nothing goes to a photonic device or the simulator. A stub runs: elements do nothing, detections always give 0, and dispatch_mvm runs the registered mesh in place on the calling core, on the stub. The generated C calls no fascon_plat_accel_* hook.",
+  "constraints": "",
+  "remedy": "Drop `--photonic=off` when you need optical results; if the stub is intended (CI, say), put `#[allow(photonic_stub)]` on the photonic_arena.",
+  "aliases": [
+   "--photonic=off warning",
+   "allow(photonic_stub)"
+  ]
+ },
+ {
+  "name": "F2724",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "an optical mode or bus left its scope without detection or quench and was quenched automatically (warning)",
+  "detail": "A local or parameter holding an `OptMode<@o>` or `OptBus<@o, N>` leaves its scope on some path without photon_detect / homodyne / detect_bus, quench / quench_bus or a hand-off (the end of a function or block, an early return, break, continue, detection in only one branch of an if, replacement by assignment, or a statement value thrown away). Flow analysis finds the paths that may still hold it (the union at joins) and quenches the modes at the exit, returning the channels (no leak), but the unread state of light is lost. The warning is reported at the declaration and the exit in a note.",
+  "constraints": "Not reported for Option<OptMode<..>> places or in unreachable code.",
+  "remedy": "Detect before leaving when the result is needed; otherwise write `@o.quench(m)` (`@o.quench_bus(b)` for a bus) before leaving (a quick fix inserts it).",
+  "aliases": [
+   "optical mode dropped",
+   "auto quench",
+   "自動の遮断"
+  ]
+ },
+ {
+  "name": "F2725",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "a two-input element on an optical bus whose two indices are the same constant or the same variable",
+  "detail": "As in `@o.beam_splitter_at(&mut bus, i, i, θ, φ)`, a two-input element on a bus (beam_splitter_at, mzi_at, elem2_at) picks one mode twice. With single modes the same variable borrowed `&mut` twice is F0499, but a bus picks modes by index inside one `&mut`, so this stops it. Interference with itself is no two-in, two-out element. When the indices happen to be equal at run time, the run stops safely with panic 0x0015 (nothing goes to the device).",
+  "constraints": "",
+  "remedy": "Use two different indices (`i, i + 1` for neighbours).",
+  "aliases": [
+   "same optical mode",
+   "bus self element",
+   "同じ光モード"
   ]
  },
  {
@@ -3487,6 +3813,30 @@
   "aliases": [
    "topology",
    "no_smt violation"
+  ]
+ },
+ {
+  "name": "F3910",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "--target hpc: a function reachable from a compute core works on a photonic or quantum table (warning)",
+  "detail": "Under --target hpc compute cores only compute and leave talking to devices (I/O) to the management core. Operations of a photonic_arena / quantum_arena send commands to the device layer (fascon_plat_accel_*), so they are reported when they sit in a function reachable from a compute root (the same idea as F3901 for I/O). When compute cores are meant to drive the photonic / quantum device directly, put `#[allow(hpc_io)]` on that function.",
+  "constraints": "",
+  "remedy": "Move photonic / quantum work to the management core (main and what it spawns there), or put `#[allow(hpc_io)]` on the function when it is intended.",
+  "aliases": [
+   "hpc accel",
+   "compute core accel"
+  ]
+ },
+ {
+  "name": "F3911",
+  "category": "Cell, photonic and quantum extensions (1.0, 2026-12)",
+  "summary": "a batch flush or reclaim_wait inside critical, irq, rcu_read or atomic (photonic, quantum, Cell-SPE)",
+  "detail": "measure, measure_reg, reset_reg, photon_detect, homodyne, detect_bus, dispatch, dispatch_mvm and reclaim_wait (the dispatch and reclaim_wait of an spe_arena too) send the command queue to a device or wait for it. Inside sections that mask interrupts (critical, irq bodies and the functions they reach), rcu_read or atomic, they would hold everything else for the time the device takes, and a wait may sleep (the Sleep effect). Rejected on every target.",
+  "constraints": "",
+  "remedy": "Keep only elements and gates inside the section (they are just queued) and do reads and waits outside it.",
+  "aliases": [
+   "accel flush in critical",
+   "reclaim_wait in irq"
   ]
  }
 ]

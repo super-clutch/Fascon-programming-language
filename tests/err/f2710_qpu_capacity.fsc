@@ -1,5 +1,0 @@
-// expect: F2710
-// qpu_arena の容量（論理量子ビットの数）は 1〜4096 / the capacity of a qpu_arena (logical qubits) is 1 to 4096
-qpu_arena @qpu: Qubit[5000];
-fn main() {
-}

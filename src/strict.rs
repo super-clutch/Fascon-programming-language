@@ -19,11 +19,20 @@
 //!   - I/O ports become `p.read()` / `p.write(v)` / `p.read_at(i)` / `p.write_at(i, v)`
 //!   - no `@`; type aliases (`type X<..> = ..;`) are expanded and array lengths are written as numbers
 //!   - code written in Rust style (reframing) comes out in Fascon's own forms (the header notes what was rewritten)
+//!   - 光・量子（photonic_arena / quantum_arena）: 素子とゲートの糖衣は汎用の elem1 / elem2 / gate1 / gate2（`_at`）へ展開し、
+//!     有効範囲の出口の自動の遮断・リセットは、そのブロックで一度も手放さない光モード・量子ビットについて明示の文
+//!     （`quench` / `quench_bus` / `reset` / `reset_reg`、宣言の逆順）で書く。経路によって残る場合は注釈で示す。
+//!     トップレベルの bind_spe は文のまま、spe_arena は `#[local_store(バイト数)]` を必ず書く
+//!     photonic / quantum (photonic_arena / quantum_arena): element and gate sugar expands to the generic elem1 / elem2 /
+//!     gate1 / gate2 (`_at`), and the automatic quench / reset at a scope exit is written as explicit statements (`quench` /
+//!     `quench_bus` / `reset` / `reset_reg`, in reverse declaration order) for optical modes and qubits the block never
+//!     gives up; where only some paths leave one behind, a comment says so. A top-level bind_spe stays a statement, and an
+//!     spe_arena always carries `#[local_store(bytes)]`
 
 use crate::ast::*;
 use crate::diag::Lang;
 use crate::reframe;
-use crate::sema::{Res, Sema};
+use crate::sema::{MethodKind, Res, Sema};
 use crate::span::SourceFile;
 use crate::types::{RegionRef, Ty};
 use std::fmt::Write;
@@ -35,6 +44,9 @@ struct P<'a, 'p> {
     /// いま見えているローカル変数の名前（同じ名前のローカルがリージョンを隠す場所では `@名前` と書く）
     /// the local names in scope (where a local hides a region of the same name, the region is written `@name`)
     scopes: std::cell::RefCell<Vec<std::collections::HashSet<String>>>,
+    /// 流れの解析が自動の遮断・リセット（F2724 / F2734）を知らせた宣言の位置 / declaration spans for which flow analysis
+    /// reported an automatic quench / reset (F2724 / F2734)
+    auto: std::collections::HashSet<crate::span::Span>,
 }
 
 /// 優先順位（構文解析と同じ。大きいほど強く結びつく） / precedence (as in the parser; higher binds tighter)
@@ -148,11 +160,14 @@ impl<'a, 'p> P<'a, 'p> {
             Ty::IntVar(_) | Ty::Var(_) => "i32".to_string(),
             Ty::Float(f) => f.name().to_string(),
             Ty::FloatVar(_) => "f64".to_string(),
-            Ty::GpuBuf(a) => format!("GpuBuf<{}>", self.s.t.arenas[*a].name),
-            Ty::GpuFence(a) => format!("GpuFence<{}>", self.s.t.arenas[*a].name),
-            Ty::Qubit(a) => format!("Qubit<{}>", self.s.t.arenas[*a].name),
-            Ty::QReg(a, n) => format!("QReg<{}, {}>", self.s.t.arenas[*a].name, n),
-            Ty::QpuFence(a) => format!("QpuFence<{}>", self.s.t.arenas[*a].name),
+            // spe_arena のハンドル・引換券は SpeBuf / SpeFence、photonic_arena の光モード・光バス・引換券は OptMode / OptBus /
+            // OptFence / the handles and tickets of an spe_arena are SpeBuf / SpeFence; the modes, buses and tickets of a
+            // photonic_arena are OptMode / OptBus / OptFence
+            Ty::GpuBuf(a) => format!("{}<{}>", if self.s.t.arenas[*a].spe { "SpeBuf" } else { "GpuBuf" }, self.s.t.arenas[*a].name),
+            Ty::GpuFence(a) => format!("{}<{}>", if self.s.t.arenas[*a].spe { "SpeFence" } else { "GpuFence" }, self.s.t.arenas[*a].name),
+            Ty::Qubit(a) => format!("{}<{}>", if self.s.t.arenas[*a].photonic { "OptMode" } else { "Qubit" }, self.s.t.arenas[*a].name),
+            Ty::QReg(a, n) => format!("{}<{}, {}>", if self.s.t.arenas[*a].photonic { "OptBus" } else { "QReg" }, self.s.t.arenas[*a].name, n),
+            Ty::QpuFence(a) => format!("{}<{}>", if self.s.t.arenas[*a].photonic { "OptFence" } else { "QpuFence" }, self.s.t.arenas[*a].name),
             Ty::Bool => "bool".to_string(),
             Ty::Unit => "()".to_string(),
             Ty::Str => "Str".to_string(),
@@ -305,6 +320,18 @@ impl<'a, 'p> P<'a, 'p> {
     }
 
     fn expr_raw(&self, e: &Expr, write: bool, ns: bool, ind: usize) -> String {
+        // seq の `next(K)` / `done()`（脱糖衣したブロックを元の形で書く） / `next(K)` / `done()` of a seq (the desugared block
+        // written back in its own form)
+        if let Some(&(si, tgt)) = self.s.prog.seq_jumps.get(&e.id) {
+            let q = &self.s.prog.seqs[si];
+            return match tgt {
+                // static の名前で書いた行き先はその名前で（もう一度コンパイルしても同じ C） / a target written as a static
+                // keeps its name (compiling again gives the same C)
+                Some(_) if q.target_names.iter().any(|(id, _)| *id == e.id) => format!("next({})", q.target_names.iter().find(|(id, _)| *id == e.id).map(|x| x.1.clone()).unwrap_or_default()),
+                Some(k) => format!("next({}{})", k, seq_ty_text(q.state_ty)),
+                None => "done()".to_string(),
+            };
+        }
         match &e.kind {
             ExprKind::Int(v, _) => {
                 let lit = self.int_lit(e, *v);
@@ -347,6 +374,9 @@ impl<'a, 'p> P<'a, 'p> {
                 format!("({})({})", self.expr(callee, false, false, ind), a.join(", "))
             }
             ExprKind::MethodCall { recv, method, args, .. } => {
+                if let Some(t) = self.accel_desugar(e, recv, args, ns, ind) {
+                    return t;
+                }
                 let w = method == "take";
                 let r = self.sub(recv, PREC_POSTFIX, w, ns, ind);
                 let a: Vec<String> = args.iter().map(|x| self.expr(x, false, false, ind)).collect();
@@ -359,8 +389,13 @@ impl<'a, 'p> P<'a, 'p> {
             ExprKind::Index(b, i) => {
                 let idx = self.expr(i, false, false, ind);
                 if let Some(&a) = self.s.arena_index.get(&e.id) {
-                    // 世代タグで検証するルックアップ（R[i] と同じ式） / a generation-verified lookup (the same expression as R[i])
                     let n = self.rname(&self.s.t.arenas[a].name);
+                    // spe_arena のスロットは `名前[h]` だけ（h は SpeBuf。PPE からの読み書き） / an spe_arena slot is only
+                    // `name[h]` (h is a SpeBuf; reads and writes from the PPE)
+                    if self.s.t.arenas[a].spe {
+                        return format!("{}[{}]", n, idx);
+                    }
+                    // 世代タグで検証するルックアップ（R[i] と同じ式） / a generation-verified lookup (the same expression as R[i])
                     return format!("{}.{}({}).unwrap()", n, if write { "get_mut" } else { "get" }, idx);
                 }
                 if self.s.port_index.contains_key(&e.id) {
@@ -578,7 +613,7 @@ impl<'a, 'p> P<'a, 'p> {
                 }
                 Stmt::Expr(e) => {
                     let t = self.expr(e, false, false, ind + 1);
-                    if e.kind.is_block_like() {
+                    if e.kind.is_block_like() && !self.s.prog.seq_jumps.contains_key(&e.id) {
                         let _ = writeln!(o, "{}{}", pad, t);
                     } else {
                         let _ = writeln!(o, "{}{};", pad, t);
@@ -589,9 +624,124 @@ impl<'a, 'p> P<'a, 'p> {
         if let Some(t) = &b.tail {
             let _ = writeln!(o, "{}{}", pad, self.expr(t, false, false, ind + 1));
         }
+        self.accel_releases(b, &pad, &mut o);
         self.pop_scope();
         let _ = write!(o, "{}}}", "    ".repeat(ind));
         o
+    }
+
+    /// 光・量子: 有効範囲の出口の自動の遮断・リセットを明示する。そのブロックの let の光モード・光バス・量子ビット・レジスタで、
+    /// ブロックのどこでも値として使わない（= 手放さない）ものは、末尾に返却の文を宣言の逆順に書く（コンパイラはそれを出口の
+    /// 自動の返却と同じ C にする）。経路によって残るもの・値を返すブロックは注釈で示す
+    /// photonic / quantum: make the automatic quench / reset at a scope exit explicit. The block's own optical modes, buses,
+    /// qubits and registers that are never used by value anywhere in the block (= never given up) get give-back statements at
+    /// the end, in reverse declaration order (the compiler turns them into the same C as the automatic give-back at the
+    /// exit); ones left behind on some paths only, and blocks that produce a value, get a comment
+    fn accel_releases(&self, b: &Block, pad: &str, o: &mut String) {
+        let mut held: Vec<(BindId, usize, bool, String, crate::span::Span)> = Vec::new();
+        for st in &b.stmts {
+            if let Stmt::Let(l) = st {
+                let Some(Some(info)) = self.s.locals.get(l.bind as usize) else { continue };
+                let (a, reg) = match info.ty {
+                    Ty::Qubit(a) => (a, false),
+                    Ty::QReg(a, _) => (a, true),
+                    _ => continue,
+                };
+                if !self.s.t.arenas[a].accel() {
+                    continue;
+                }
+                held.push((l.bind, a, reg, l.name.clone(), l.name_span));
+            }
+        }
+        if held.is_empty() {
+            return;
+        }
+        // 値としての使用（`&` / `&mut` の中でない参照）を数える / count uses by value (references not under `&` / `&mut`)
+        let mut by_value: std::collections::HashSet<BindId> = std::collections::HashSet::new();
+        let mut borrowed: std::collections::HashSet<ExprId> = std::collections::HashSet::new();
+        crate::sema::walk_block(b, &mut |e: &Expr| {
+            if let ExprKind::Ref { inner, .. } = &e.kind {
+                borrowed.insert(inner.id);
+            }
+        });
+        crate::sema::walk_block(b, &mut |e: &Expr| {
+            if let ExprKind::Path(_) = &e.kind {
+                if let Some(Res::Local(x)) = self.s.res.get(&e.id) {
+                    if !borrowed.contains(&e.id) {
+                        by_value.insert(*x);
+                    }
+                }
+            }
+        });
+        let diverges = b.stmts.last().map_or(false, |st| matches!(st, Stmt::Expr(e) if self.ety(e) == Ty::Never));
+        let explicit = b.tail.is_none() && !diverges;
+        let mut notes: Vec<String> = Vec::new();
+        for (bind, a, reg, name, nsp) in held.iter().rev() {
+            let an = self.rname(&self.s.t.arenas[*a].name);
+            let photonic = self.s.t.arenas[*a].photonic;
+            let m = match (photonic, *reg) {
+                (true, false) => "quench",
+                (true, true) => "quench_bus",
+                (false, false) => "reset",
+                (false, true) => "reset_reg",
+            };
+            if !by_value.contains(bind) && explicit {
+                let note = if photonic {
+                    self.c(&format!("自動の遮断（F2724）: `{}` は一度も検出されずにここで有効範囲を出る", name), &format!("automatic quench (F2724): `{}` leaves its scope here, never detected", name))
+                } else {
+                    self.c(&format!("自動のリセット（F2734）: `{}` は一度も測定されずにここで有効範囲を出る", name), &format!("automatic reset (F2734): `{}` leaves its scope here, never measured", name))
+                };
+                let _ = writeln!(o, "{}{}.{}({}); // {}", pad, an, m, name, note);
+            } else if self.auto.contains(nsp) {
+                // どれかの道（早い return・片方の枝）で残る: 出口で自動で返す / left behind on some path (an early return, one
+                // branch): given back automatically at the exit
+                notes.push(format!("{}.{}({})", an, m, name));
+            }
+        }
+        if !notes.is_empty() {
+            let _ = writeln!(
+                o,
+                "{}// {}: {}",
+                pad,
+                self.c("有効範囲の出口（早い return・片方の枝などの道）: まだ持っていれば自動で返す（F2724 / F2734）", "at the scope exit (on paths such as an early return or one branch): given back automatically if still held (F2724 / F2734)"),
+                notes.join(", ")
+            );
+        }
+    }
+
+    /// 光・量子の素子とゲートの糖衣を汎用の形へ展開する（同じ C: 番号は定数、実数の引数は 0.0 で埋める）。qpu_arena は
+    /// そのまま / expand photonic / quantum element and gate sugar into the generic form (the same C: the number is a
+    /// constant, real parameters are padded with 0.0); qpu_arena is left as it is
+    fn accel_desugar(&self, e: &Expr, recv: &Expr, args: &[Expr], ns: bool, ind: usize) -> Option<String> {
+        let k = self.s.methods.get(&e.id).copied()?;
+        let arg = |x: &Expr| self.expr(x, false, false, ind);
+        let zero = || "0.0f64".to_string();
+        let (a, name, parts) = match k {
+            MethodKind::QpuGate(a, op) | MethodKind::QpuGateAt(a, op, _) if self.s.t.arenas[a].quantum => {
+                let (nq, angle) = crate::sema::qpu_gate(op).map_or((1u8, false), |g| (g.1, g.2));
+                let at = matches!(k, MethodKind::QpuGateAt(..));
+                let chans = nq as usize + usize::from(at);
+                let mut parts: Vec<String> = args.iter().take(chans).map(arg).collect();
+                parts.push(format!("{}u32", op));
+                parts.push(if angle { args.get(chans).map(arg).unwrap_or_else(zero) } else { zero() });
+                parts.push(zero());
+                parts.push(zero());
+                (a, format!("gate{}{}", nq, if at { "_at" } else { "" }), parts)
+            }
+            MethodKind::AccelElem(a, op) if !op.generic && self.s.t.arenas[a].photonic => {
+                let (chans, _, first) = op.layout();
+                let mut parts: Vec<String> = args.iter().take(chans).map(arg).collect();
+                parts.push(format!("{}u32", op.id.unwrap_or(0)));
+                for j in 0..2usize {
+                    parts.push(if j < op.nparams as usize { args.get(first + j).map(arg).unwrap_or_else(zero) } else { zero() });
+                }
+                (a, format!("elem{}{}", op.modes, if op.at { "_at" } else { "" }), parts)
+            }
+            _ => return None,
+        };
+        let _ = a;
+        let r = self.sub(recv, PREC_POSTFIX, false, ns, ind);
+        Some(format!("{}.{}({})", r, name, parts.join(", ")))
     }
 
     fn let_stmt(&self, l: &LetStmt, ind: usize) -> String {
@@ -707,6 +857,38 @@ impl<'a, 'p> P<'a, 'p> {
                     let Some(ai) = t.arena_of_name(&ad.name) else { continue };
                     let a = &t.arenas[ai];
                     let kind = if a.gc && a.shared { "shared gc_arena" } else if a.gc { "gc_arena" } else if a.dma { "dma_arena" } else if a.gpu { "gpu_arena" } else if a.qpu { "qpu_arena" } else if a.task_stack.is_some() { "task_arena" } else if a.bump { "bump_arena" } else if a.shared { "shared arena" } else { "arena" };
+                    // spe_arena（2026-12）: ローカルストアの大きさをいつも書く（チャンクとの比較も注釈に） / spe_arena (December
+                    // 2026): the local store is always written (with the chunk comparison in the comment)
+                    if a.spe {
+                        if ad.accel.allow_stub {
+                            let _ = writeln!(out, "#[allow(spe_stub)]");
+                        }
+                        let _ = writeln!(out, "#[local_store({})]", a.local_store);
+                        let bytes = crate::driver::size_align(t, &a.elem, (t.ptr_bits / 8) as u64).0;
+                        let pct = if a.local_store == 0 { 0.0 } else { bytes as f64 * 100.0 / a.local_store as f64 };
+                        let note = self.c(
+                            &format!("チャンク = {} B / ローカルストア {} B（{:.1}%）。ハンドル SpeBuf は dispatch で SPE へ移り、reclaim / reclaim_wait で戻る", bytes, a.local_store, pct),
+                            &format!("chunk = {} B / local store {} B ({:.1}%); a SpeBuf handle moves to an SPE at dispatch and comes back with reclaim / reclaim_wait", bytes, a.local_store, pct),
+                        );
+                        let _ = writeln!(out, "spe_arena {}: {}[{}]; // {}", a.name, self.ty(&a.elem), a.cap, note);
+                        any = true;
+                        continue;
+                    }
+                    // photonic_arena / quantum_arena（2026-12）: 要素は書かない（容量 = チャネルの数） / no element type (the
+                    // capacity = the number of channels)
+                    if a.accel() {
+                        if ad.accel.allow_stub {
+                            let _ = writeln!(out, "#[allow({})]", if a.photonic { "photonic_stub" } else { "quantum_stub" });
+                        }
+                        let note = if a.photonic {
+                            self.c("光モード（OptMode・OptBus は移動専用: 検出・遮断で消える。素子は &mut で借りる）", "optical modes (OptMode / OptBus are move-only: consumed by detection / quench; elements borrow them with &mut)")
+                        } else {
+                            self.c("量子ビット（共通プラグイン ABI。Qubit・QReg は移動専用: 測定・リセットで消える。ゲートは &mut で借りる）", "qubits (the common plugin ABI; Qubit / QReg are move-only: consumed by measure / reset; gates borrow them with &mut)")
+                        };
+                        let _ = writeln!(out, "{} {}: {}; // {}", a.kind_kw(), a.name, a.cap, note);
+                        any = true;
+                        continue;
+                    }
                     // qpu_arena: 要素は書かない（いつも量子ビット） / qpu_arena: no element type (always qubits)
                     if a.qpu {
                         if ad.allow_qpu_stub {
@@ -785,6 +967,19 @@ impl<'a, 'p> P<'a, 'p> {
                 _ => {}
             }
         }
+        // トップレベルの bind_spe（静的な結び付け: 初期化の時から自動タイリング） / top-level bind_spe (a static binding:
+        // automatic tiling from initialization on)
+        for it in &prog.items {
+            if let Item::BindSpe(bd) = it {
+                let (Some(ai), Some(si)) = (t.arena_of_name(&bd.arena), t.arena_of_name(&bd.spe)) else { continue };
+                let note = self.c(
+                    &format!("自動タイリング: {} の操作を spe_arena {} のローカルストア（{} B）に収まるタイルへ分けて仮想 SPE で並列に流す", t.arenas[ai].name, t.arenas[si].name, t.arenas[si].local_store),
+                    &format!("automatic tiling: the operations of {} are split into tiles that fit the local store of the spe_arena {} ({} B) and run on virtual SPEs in parallel", t.arenas[ai].name, t.arenas[si].name, t.arenas[si].local_store),
+                );
+                let _ = writeln!(out, "{}.bind_spe({}); // {}", t.arenas[ai].name, t.arenas[si].name, note);
+                any = true;
+            }
+        }
         if any {
             out.push('\n');
         }
@@ -829,6 +1024,44 @@ impl<'a, 'p> P<'a, 'p> {
                     continue;
                 }
                 let pnames: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+                // seq（2026-12）: ステップの形のまま書く（状態は最初の引数、next / done はそのまま） / a seq is written in its
+                // step form (the state is the first parameter; next / done stay as written)
+                if let Some(info) = self.s.prog.seqs.iter().find(|x| x.name == fd.name) {
+                    let tn = seq_ty_text(info.state_ty);
+                    let steps: Vec<String> = info.steps.iter().map(|(v, _)| v.to_string()).collect();
+                    let mut tr: Vec<String> = info.edges.iter().map(|(a, b)| format!("{} -> {}", a, b)).collect();
+                    tr.extend(info.done_from.iter().map(|a| format!("{} -> done", a)));
+                    let _ = writeln!(
+                        out,
+                        "// {}",
+                        self.c(
+                            &format!("seq: 状態 {}（{}、完了 = {}）、ステップ {}、遷移 {}。C では switch の飛び先の表（壊れた状態はパニック 0x0017）", info.state_text, tn, info.done, steps.join(", "), if tr.is_empty() { "なし".to_string() } else { tr.join(", ") }),
+                            &format!("seq: state {} ({}, done = {}), steps {}, transitions {}; a switch jump table in C (a corrupted state is panic 0x0017)", info.state_text, tn, info.done, steps.join(", "), if tr.is_empty() { "none".to_string() } else { tr.join(", ") })
+                        )
+                    );
+                    self.push_scope(&pnames);
+                    let mut body = String::from("{\n");
+                    if let Some(ExprKind::Match { arms, .. }) = fd.body.tail.as_ref().map(|m| &m.kind) {
+                        for a in arms {
+                            let (Pattern::Int(k, _), ExprKind::Block(b)) = (&a.pat, &a.body.kind) else { continue };
+                            if *k as u128 == info.done {
+                                continue;
+                            }
+                            // 末尾の false は脱糖衣で足したもの / the trailing false was added by the desugaring
+                            let mut b2 = b.clone();
+                            b2.tail = None;
+                            let label = match info.label_names.iter().find(|(v, _)| *v == *k as u128) {
+                                Some((_, n)) => n.clone(),
+                                None => format!("{}{}", k, tn),
+                            };
+                            let _ = writeln!(body, "    {} => {}", label, self.block(&b2, 1));
+                        }
+                    }
+                    body.push('}');
+                    self.pop_scope();
+                    let _ = writeln!(out, "seq {}({}) -> bool {}\n", f.name, ps.join(", "), body);
+                    continue;
+                }
                 self.push_scope(&pnames);
                 let body = self.block(&fd.body, 0);
                 self.pop_scope();
@@ -856,9 +1089,18 @@ impl<'a, 'p> P<'a, 'p> {
     }
 }
 
+/// seq の状態の型の名前 / the name of a seq state type
+fn seq_ty_text(t: crate::lexer::IntTy) -> &'static str {
+    match t {
+        crate::lexer::IntTy::U8 => "u8",
+        crate::lexer::IntTy::U16 => "u16",
+        _ => "u32",
+    }
+}
+
 /// 厳格形の全文 / the whole strict text
-pub fn print(s: &Sema, src: &SourceFile, reframed: bool, rep: &reframe::Report, marks: usize, lang: Lang) -> String {
-    let p = P { s, src, lang, scopes: std::cell::RefCell::new(Vec::new()) };
+pub fn print(s: &Sema, src: &SourceFile, reframed: bool, rep: &reframe::Report, marks: usize, lang: Lang, auto: &[crate::span::Span]) -> String {
+    let p = P { s, src, lang, scopes: std::cell::RefCell::new(Vec::new()), auto: auto.iter().copied().collect() };
     let mut out = String::new();
     let file = std::path::Path::new(&src.path).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| src.path.clone());
     let _ = writeln!(out, "#![fascon(1)]");

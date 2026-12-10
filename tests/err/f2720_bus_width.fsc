@@ -1,0 +1,8 @@
+// expect: F2720
+// 光バスの幅は 1〜64 / an optical bus holds 1 to 64 modes
+photonic_arena @opt: 256;
+
+fn main() {
+    let bus: OptBus<@opt, 65> = @opt.alloc_bus(65).unwrap();
+    print_int(@opt.detect_bus(bus) as i64);
+}

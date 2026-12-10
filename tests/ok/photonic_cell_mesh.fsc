@@ -1,0 +1,66 @@
+// テスト: 64 チャネルの光バス（OptBus<@opt, 64>）と @opt.bind_spe(@spe) の Clements メッシュ干渉計・WDM のバッチ並列実行
+//   - 64 モードの Clements メッシュ（深さ 64 列、2016 個の MZI）にコヒーレント光（振幅 6）を 3 本: θ = π（bar）はそのまま、
+//     θ = 0（cross）はモード i を 63 - i へ運ぶ（光子の数の平均 36 なので、検出は決まって 1 本ずつクリックする）
+//   - dispatch_mvm: C で登録した 64 モードのメッシュ（photonic_cell_mesh.accel.c）を 64 波長の WDM バッチで。bind_spe で
+//     空間モードの区画 × 深さのタイル × 波長のチャンクに分けて並列に流し、分けないで計算した参照と比べる（誤差 0 ppb、
+//     光の強さの和が保たれる）
+// test: a 64-channel optical bus (OptBus<@opt, 64>) and a Clements mesh interferometer with @opt.bind_spe(@spe), run as a
+// parallel WDM batch
+//   - a 64-mode Clements mesh (depth 64 columns, 2016 MZIs) with coherent light (amplitude 6) in 3 modes: θ = π (bar)
+//     keeps them, θ = 0 (cross) carries mode i to 63 - i (a mean of 36 photons, so each mode clicks for certain)
+//   - dispatch_mvm: a 64-mode mesh registered in C (photonic_cell_mesh.accel.c) on a WDM batch of 64 wavelengths, split by
+//     bind_spe into spatial blocks x depth tiles x wavelength chunks run in parallel, compared with a reference computed
+//     without the split (0 ppb error, the total power is conserved)
+
+#[wire(le)]
+struct Tile {
+    re: [f64; 4096],
+    im: [f64; 4096],
+}
+#[local_store(262144)]
+spe_arena @spe: Tile[4];
+photonic_arena @opt: 128;
+@opt.bind_spe(@spe);
+
+static PI: f64 = 3.141592653589793;
+
+extern "C" fn mesh_err_ppb() -> u32;
+extern "C" fn mesh_norm_ok() -> u32;
+
+// すべての MZI が同じ θ の Clements メッシュ（64 モード） / a Clements mesh (64 modes) with every MZI at the same θ
+fn clements64(bus: &mut OptBus<@opt, 64>, theta: f64) {
+    let mut d = 0u32;
+    while d < 64u32 {
+        let mut i = d % 2u32;
+        while i + 1u32 < 64u32 {
+            @opt.mzi_at(bus, i, i + 1u32, theta, 0.0);
+            i += 2u32;
+        }
+        d += 1u32;
+    }
+}
+
+fn route(theta: f64) -> u64 {
+    let mut bus: OptBus<@opt, 64> = @opt.alloc_bus(64).unwrap();
+    @opt.displace_at(&mut bus, 0, 6.0, 0.0);
+    @opt.displace_at(&mut bus, 5, 6.0, 0.0);
+    @opt.displace_at(&mut bus, 62, 6.0, 0.0);
+    clements64(&mut bus, theta);
+    @opt.detect_bus(bus)
+}
+
+fn show(bits: u64) {
+    put((bits >> 32u64) as i64);
+    put(" ");
+    print_int((bits & 4294967295u64) as i64);
+}
+
+fn main() {
+    show(route(PI));
+    show(route(0.0));
+    let f: OptFence<@opt> = @opt.dispatch_mvm(1, 64);
+    @opt.reclaim_wait(f);
+    print_int(mesh_err_ppb() as i64);
+    print_int(mesh_norm_ok() as i64);
+    print_int(@opt.len() as i64);
+}

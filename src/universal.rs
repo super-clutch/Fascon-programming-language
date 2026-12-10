@@ -98,10 +98,17 @@ pub static FAST_MATH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// run gpu_arena dispatches synchronously on the CPU stub (no fascon_plat_gpu_* call; the F2707 warning)
 pub static GPU_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--qpu=off`: qpu_arena を状態ベクトルのシミュレータ・QPU へ出さず、スタブで動かす（fascon_plat_qpu_* を呼ばない。ゲートは
-/// 何もせず、測定はいつも 0、dispatch は登録した回路をスタブの上でその場で走らせる。F2713 の警告）
+/// 何もせず、測定はいつも 0、dispatch は登録した回路をスタブの上でその場で走らせる。F2733 の警告）
 /// run qpu_arena on a stub instead of the state-vector simulator or a QPU (no fascon_plat_qpu_* call; gates do nothing,
-/// measurements always give 0, dispatch runs the registered circuit in place on the stub; the F2713 warning)
+/// measurements always give 0, dispatch runs the registered circuit in place on the stub; the F2733 warning)
 pub static QPU_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--spe=off`（FASCON_SPE=off）: spe_arena の dispatch を SPE へ出さず、メインメモリの上で呼んだコアが逐次に走らせる（F2713）
+/// `--spe=off` (FASCON_SPE=off): spe_arena dispatches go to no SPE; the calling core runs them in main memory, one by one
+pub static SPE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--photonic=off`（FASCON_PHOTONIC=off）: photonic_arena をスタブで動かす（F2723） / run photonic_arena on a stub (F2723)
+pub static PHOTONIC_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--quantum=off`（FASCON_QUANTUM=off）: quantum_arena をスタブで動かす（F2733） / run quantum_arena on a stub (F2733)
+pub static QUANTUM_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 型が（構造体・配列・Option・own・Result を通して）条件に合う型を含むか / whether a type contains (through structs,
 /// arrays, Option, own and Result) a type matching the predicate
@@ -207,7 +214,7 @@ fn direct_sleep(s: &Sema, e: &Expr) -> (bool, bool) {
         _ => {}
     }
     if let Some(k) = s.methods.get(&e.id) {
-        if matches!(k, MethodKind::TaskYield(_) | MethodKind::TaskExit(_) | MethodKind::ChanSend(_) | MethodKind::ChanRecvWait(_) | MethodKind::GpuReclaimWait(_) | MethodKind::QpuReclaimWait(_)) {
+        if matches!(k, MethodKind::TaskYield(_) | MethodKind::TaskExit(_) | MethodKind::ChanSend(_) | MethodKind::ChanRecvWait(_) | MethodKind::GpuReclaimWait(_) | MethodKind::QpuReclaimWait(_) | MethodKind::SpeReclaimWait(_)) {
             return (true, false);
         }
     }
@@ -373,7 +380,7 @@ fn struct_rules(s: &Sema, diags: &mut Vec<Diag>) {
                 }
                 id_in(&f.ty, 0)
             };
-            // 量子ビットを含むフィールドは F2712 だけを出す / a field holding a qubit gets F2712 only
+            // 量子ビットを含むフィールドは F2732 だけを出す / a field holding a qubit gets F2732 only
             let qubit = s.has_qubit(&f.ty);
             if info.stable_abi && has_id && !qubit {
                 let d = s.t.display(&f.ty);
@@ -873,6 +880,14 @@ impl<'a, 'p> Walk<'a, 'p> {
                 return;
             }
         }
+        // Cell・光・量子の拡張: rcu_read / atomic の中のバッチフラッシュ・完了待ちは F3911（Sleep 効果の F3203 より先に）
+        // the Cell, photonic and quantum extensions: a batch flush or completion wait inside rcu_read / atomic is F3911
+        // (before the F3203 of the Sleep effect)
+        if self.s.accel_flush_op(&k).is_some() && (!self.rcu.is_empty() || !self.atomic.is_empty()) {
+            let d = if self.rcu.is_empty() { crate::context::f3911(e.span, "`atomic { .. }` の中", "inside `atomic { .. }`") } else { crate::context::f3911(e.span, "`rcu_read { .. }` の中（プリエンプション禁止の読み手）", "inside `rcu_read { .. }` (a reader with preemption disabled)") };
+            self.err(d);
+            return;
+        }
         let (ds, dn) = direct_sleep(self.s, e);
         if ds {
             let mname = match &e.kind {
@@ -889,6 +904,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 MethodKind::DmaLend(_) | MethodKind::DmaReclaim(_) => Some(("DMA の貸し出し・回収", "a DMA lend / reclaim")),
                 MethodKind::GpuDispatch(_) | MethodKind::GpuReclaim(_) => Some(("GPU への貸し出し・回収", "a GPU dispatch / reclaim")),
                 MethodKind::QpuAlloc(_) | MethodKind::QpuGate(..) | MethodKind::QpuMeasure(_) | MethodKind::QpuReset(_) | MethodKind::QpuDispatch(_) | MethodKind::QpuReclaim(_) | MethodKind::QpuAllocReg(..) | MethodKind::QpuGateAt(..) | MethodKind::QpuMeasureReg(..) | MethodKind::QpuResetReg(..) => Some(("QPU の操作（量子ビットの確保・ゲート・測定・回路の実行）", "a QPU operation (qubit allocation, a gate, a measurement or a circuit run)")),
+                MethodKind::AccelElem(..) | MethodKind::AccelBindSpe(..) | MethodKind::SpeReclaim(_) => Some(("光・量子・SPE の操作（素子・ゲート・結び付け・回収）", "a photonic / quantum / SPE operation (an element, a gate, a binding or a reclaim)")),
                 MethodKind::ChanSend(_) | MethodKind::ChanRecv(_) | MethodKind::ChanRecvWait(_) => Some(("チャネルの操作", "a channel operation")),
                 _ => None,
             };

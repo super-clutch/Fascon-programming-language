@@ -1,0 +1,18 @@
+// self_index_photonic.fsc — 光バスの 2 入力の素子で、実行時に 2 つの添字が同じになるとパニック 0x0015 で止まる（定数・同じ
+// 変数なら F2725 でコンパイル時に止まる）。装置へは何も送らない。tests/run_tests.py が終了コードとパニックの番号を確かめる
+// a two-input element on an optical bus whose indices turn out equal at run time stops with panic 0x0015 (the same constant
+// or variable stops at F2725 at compile time); nothing reaches the device. tests/run_tests.py checks the exit code and panic
+photonic_arena @opt: 16;
+
+fn pick(n: u32) -> u32 {
+    n / 2u32
+}
+
+fn main() {
+    let mut bus: OptBus<@opt, 4> = @opt.alloc_bus(4).unwrap();
+    @opt.single_photon_at(&mut bus, 0);
+    print_str("before");
+    @opt.beam_splitter_at(&mut bus, pick(2), pick(3), 0.7853981633974483, 0.0);
+    print_str("not reached");
+    @opt.quench_bus(bus);
+}

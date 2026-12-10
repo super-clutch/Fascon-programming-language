@@ -19,11 +19,22 @@ port_io（x86_64 では out dx, al、AArch64 では MMIO へ写す）、own_allo
 （#![reframing(rust)] / --reframing=rust）、機能安全証明形態の厳格な Fascon（--emit-strict-fascon）、x86_64 と AArch64 の
 Fascon 仮想 BIOS（1 つのソースから 2 つの -bios の像）。既存のプログラムの生成 C は同じです。詳しくは docs/SPEC-1.0-EXT.ja.md。
 
+2026-12（版は同じ）: 32 ビットのターゲット（--target i686 | armv7 | armv7m | armv6m | riscv32）、純粋な Fascon の定数時間の
+暗号とポスト量子暗号（import crypto::ml_kem; など。#[secret] の追跡）、qpu_arena の量子プログラミング（移動専用の Qubit / QReg、
+複製不可能定理をコンパイル時に検査）、spe_arena の Cell 理論（ターゲットごとのローカルストア・純粋な #[spe_kernel]・SpeBuf /
+SpeFence）、photonic_arena の光コンピューティング（OptMode / OptBus）、共通のプラグイン ABI include/fascon_accel_abi.h の後ろの
+quantum_arena と自動タイリング（bind_spe）、そして seq: コンパイル時の番号のステップの順次構文
+（`seq f(j: &mut Job) -> bool { 0 => { ..; next(1); } 1 => { done(); } }`）。async / await の決定論的でオーバーヘッドのない
+代わりで、switch の飛び先の表になります。qpu_arena の番号は F2730〜F2735 へ移りました。既存のプログラムの生成 C は同じです。
+詳しくは docs/SPEC-1.0-ACCEL.ja.md・docs/SPEC-1.0-SEQ.ja.md・docs/CONTRIBUTING.md。
+
 ■ 中身
   fascon(.exe)          1.0 のコンパイラ・言語サーバー・QEMU 起動ツール（1 ファイル）
   fascon-core(.exe)     0.1 だけの構文のファイル用の 0.1.0 エンジン（fascon と同じフォルダに置く）
   include/fascon2_rt.h  1.0 の生成 C が使うランタイムのヘッダ（fascon build が build/ にも書き出す）
   include/fascon_rt.h   0.1 の生成 C が使うランタイムのヘッダ
+  include/fascon_accel_abi.h
+                        加速器のプラグインの公開の C の ABI（光・量子・Cell-SPE。雛形は examples/accel_plugin_stub.c）
   bsp/qemu-virt-aarch64/
                         QEMU virt AArch64 の 1.0 の起動コード（start.S・bsp.c・kernel.ld）と仮想 BIOS（firmware.S・firmware.ld）
   bsp/qemu-x86_64-bios/ QEMU pc（x86_64）の Fascon 仮想 BIOS（bios.S・bsp.c・bios.ld）: 4 コア・LAPIC タイマー・
@@ -36,7 +47,7 @@ Fascon 仮想 BIOS（1 つのソースから 2 つの -bios の像）。既存�
   bsp/generic-aarch64/  実機の像のための汎用 AArch64 BSP（start.S・bsp.c。fascon build --board）
   boards/               ボードのパッケージ: raspberrypi3b（スピンテーブル・VideoCore のメールボックス）、qemu-virt-generic（PSCI）、
                         qemu-virt-riscv64（自前の start.S / bsp.c）と、装置の窓の定義（*.toml）
-  lib/                  純粋な Fascon の標準ライブラリ（sync・collections・net・fs・ipc・loader・pm・hal）
+  lib/                  純粋な Fascon の標準ライブラリ（sync・collections・net・fs・ipc・loader・pm・hal・crypto・quantum・photonic）
   data/                 エラー辞書・解説の規則・修正規則（JSON。FASCON_DATA で上書き）
   examples/             kernel_core.fsc（ミッション1）、gui_desktop.fsc（ミッション2）、gui_dual.fsc（両アーキテクチャの GUI）、
                         bios_dual.fsc（両アーキテクチャの BIOS）、rust_style.rs（ふつうの Rust 構文）、app_wordfreq.fsc（一般アプリ）、
@@ -49,6 +60,8 @@ Fascon 仮想 BIOS（1 つのソースから 2 つの -bios の像）。既存�
                         SPEC-1.0-SMP.ja.md・SPEC-1.0-UNIVERSAL.ja.md は マルチコア（SMP）拡張（Fascon 1.0）（実装済み。配布物の版の表記は 1.0.0 のまま）
                         SPEC-1.0-INTEGRATION.ja.md / .md: 割り込み・タスク・ユーザー空間つきのマルチコアのカーネル、4 KiB の要求時ページング、
                         パニック時の全コア停止、fascon-gc の根、マルチコアの x86_64 仮想 BIOS（2026-11）
+                        SPEC-1.0-QPU.ja.md・SPEC-1.0-ACCEL.ja.md・SPEC-1.0-SEQ.ja.md（2026-12）: qpu_arena、spe_arena・photonic_arena・
+                        quantum_arena・bind_spe、seq。CONTRIBUTING.md: コンパイラを変えずに足すプラグイン・ライブラリ・辞書
 
 ■ はじめの一歩
   fascon doctor                                       入っているもの・足りないものを表示

@@ -32,13 +32,20 @@ pub struct Parser<'a> {
     pub question_marks: Vec<(ExprId, Span)>,
     /// `#[fast_math]` を付けたループ / loops written with `#[fast_math]`
     fast_math_loops: std::collections::HashMap<ExprId, Span>,
+    /// 読んだ `seq` の項目（構文解析の終わりに脱糖衣する） / the `seq` items read (desugared at the end of parsing)
+    seq_raw: Vec<seq::SeqRaw>,
 }
+
+// `seq`（コンパイル時の番号のステップで順序を書く順次構文、2026-12） / `seq` (sequences with compile-time step numbers,
+// December 2026)
+#[path = "seq.rs"]
+mod seq;
 
 type PResult<T> = Result<T, ()>;
 
 impl<'a> Parser<'a> {
     pub fn new(toks: &'a [Token], syms: &'a SymTab) -> Parser<'a> {
-        Parser { toks, pos: 0, diags: Vec::new(), next_expr: 0, next_bind: 0, no_struct: false, pending_gt: false, syms, alias_params: Vec::new(), reframe: false, derefs: std::collections::HashSet::new(), par_fors: Vec::new(), question_marks: Vec::new(), fast_math_loops: std::collections::HashMap::new() }
+        Parser { toks, pos: 0, diags: Vec::new(), next_expr: 0, next_bind: 0, no_struct: false, pending_gt: false, syms, alias_params: Vec::new(), reframe: false, derefs: std::collections::HashSet::new(), par_fors: Vec::new(), question_marks: Vec::new(), fast_math_loops: std::collections::HashMap::new(), seq_raw: Vec::new() }
     }
 
     /// リージョンの名前（`名前` か、古い書き方の `@名前`）。`@` は要らない（書いても同じ意味）
@@ -186,8 +193,11 @@ impl<'a> Parser<'a> {
                 Err(()) => self.recover_item(),
             }
         }
+        // seq をふつうの関数へ（構造体・アリーナ・static がそろってから。宣言の順序に縛られない）
+        // seq into ordinary functions (once every struct, arena and static is known; declaration order does not matter)
+        let (seqs, seq_matches, seq_jumps) = self.lower_seqs(&mut items);
         let question_marks = self.question_marks.iter().map(|(e, _)| *e).collect();
-        Program { items, n_exprs: self.next_expr, n_binds: self.next_bind, v2_attr, reframing_attr, par_fors: std::mem::take(&mut self.par_fors), derefs: std::mem::take(&mut self.derefs), question_marks, fast_math_loops: std::mem::take(&mut self.fast_math_loops) }
+        Program { items, n_exprs: self.next_expr, n_binds: self.next_bind, v2_attr, reframing_attr, par_fors: std::mem::take(&mut self.par_fors), derefs: std::mem::take(&mut self.derefs), question_marks, fast_math_loops: std::mem::take(&mut self.fast_math_loops), seqs, seq_matches, seq_jumps }
     }
 
     fn parse_attrs(&mut self) -> PResult<Vec<Attr>> {
@@ -361,17 +371,32 @@ impl<'a> Parser<'a> {
         // アリーナの `#[numa_node(n)]`（--target hpc で使う。ほかのプロファイルでは C を変えない） / `#[numa_node(n)]` on
         // arenas (used by --target hpc; other profiles leave the C unchanged)
         let numa = attrs.iter().find(|a| a.name == "numa_node").map(|a| (a.int_arg.map_or(u128::MAX, |x| x.0), a.span));
-        // qpu_arena の `#[allow(qpu_stub)]`（--qpu=off のスタブは意図どおり: F2713 を出さない） / `#[allow(qpu_stub)]` on a
-        // qpu_arena (the --qpu=off stub is intended: no F2713)
+        // qpu_arena の `#[allow(qpu_stub)]`（--qpu=off のスタブは意図どおり: F2733 を出さない） / `#[allow(qpu_stub)]` on a
+        // qpu_arena (the --qpu=off stub is intended: no F2733)
         let stub_ok = attrs.iter().any(|a| a.name == "allow" && a.ident_arg.as_deref() == Some("qpu_stub"));
+        // Cell・光・量子の拡張（2026-12）: spe_arena の `#[local_store(BYTES)]` と、スタブを意図どおりにする
+        // `#[allow(spe_stub | photonic_stub | quantum_stub)]` / the Cell, photonic and quantum extensions (December 2026):
+        // `#[local_store(BYTES)]` on an spe_arena, and `#[allow(spe_stub | photonic_stub | quantum_stub)]` marking a stub as
+        // intended
+        let local_store = attrs.iter().find(|a| a.name == "local_store").map(|a| (a.int_arg.map_or(u128::MAX, |x| x.0), a.span));
+        let accel_stub = |k: &str| attrs.iter().any(|a| a.name == "allow" && a.ident_arg.as_deref() == Some(k));
+        let (spe_stub, opt_stub, quantum_stub) = (accel_stub("spe_stub"), accel_stub("photonic_stub"), accel_stub("quantum_stub"));
         let it = self.parse_item_inner(attrs)?;
         Ok(match it {
-            Item::Arena(mut a) if numa.is_some() || stub_ok => {
+            Item::Arena(mut a) if numa.is_some() || stub_ok || local_store.is_some() || spe_stub || opt_stub || quantum_stub => {
                 if numa.is_some() {
                     a.numa_node = numa;
                 }
-                if stub_ok && a.qpu {
+                if stub_ok && a.qpu && !a.accel.quantum && !a.accel.photonic {
                     a.allow_qpu_stub = true;
+                }
+                if a.accel.spe {
+                    a.accel.local_store = local_store;
+                    a.accel.allow_stub = spe_stub;
+                } else if a.accel.photonic {
+                    a.accel.allow_stub = opt_stub;
+                } else if a.accel.quantum {
+                    a.accel.allow_stub = quantum_stub;
                 }
                 Item::Arena(a)
             }
@@ -406,6 +431,10 @@ impl<'a> Parser<'a> {
         if self.ident_at(0, "trap") && matches!(self.peek_at(1), Tok::Ident(_)) && self.peek_at(2) == &Tok::LParen {
             return self.parse_trap(attrs);
         }
+        // `seq 名前(状態, ..) -> bool { 0 => { .. } .. }`（文脈依存キーワード） / a contextual keyword
+        if self.ident_at(0, "seq") && matches!(self.peek_at(1), Tok::Ident(_)) && self.peek_at(2) == &Tok::LParen {
+            return self.parse_seq(attrs);
+        }
         if self.ident_at(0, "user_mem") && matches!(self.peek_at(1), Tok::ArenaName(_) | Tok::Ident(_)) && self.peek_at(2) == &Tok::For {
             return self.parse_user_mem();
         }
@@ -436,6 +465,22 @@ impl<'a> Parser<'a> {
         // `qpu_arena qpu: Qubit[N];`: 量子ビットの表（文脈依存キーワード） / a table of qubits (a contextual keyword)
         if self.ident_at(0, "qpu_arena") && matches!(self.peek_at(1), Tok::ArenaName(_) | Tok::Ident(_)) && self.peek_at(2) == &Tok::Colon {
             return self.parse_qpu_arena();
+        }
+        // Cell 理論の再現（2026-12）: `spe_arena spe: QChunk;` / `spe_arena spe: QChunk[16];`（文脈依存キーワード）
+        // the Cell-theory reproduction (December 2026): a contextual keyword
+        if self.ident_at(0, "spe_arena") && matches!(self.peek_at(1), Tok::ArenaName(_) | Tok::Ident(_)) && self.peek_at(2) == &Tok::Colon {
+            return self.parse_spe_arena();
+        }
+        // 光・量子の拡張（2026-12）: `photonic_arena opt: 256;`・`quantum_arena qpu: 1024;`（文脈依存キーワード。容量を省くと
+        // 上限の 4096） / the photonic and quantum extensions (December 2026): contextual keywords (the capacity defaults to
+        // the maximum, 4096)
+        if (self.ident_at(0, "photonic_arena") || self.ident_at(0, "quantum_arena")) && matches!(self.peek_at(1), Tok::ArenaName(_) | Tok::Ident(_)) && self.peek_at(2) == &Tok::Colon {
+            let photonic = self.ident_at(0, "photonic_arena");
+            return self.parse_channel_arena(photonic);
+        }
+        // トップレベルの `@opt.bind_spe(@spe);`（静的な結び付け） / a top-level `@opt.bind_spe(@spe);` (a static binding)
+        if matches!(self.peek_at(0), Tok::ArenaName(_) | Tok::Ident(_)) && self.peek_at(1) == &Tok::Dot && self.ident_at(2, "bind_spe") && self.peek_at(3) == &Tok::LParen {
+            return self.parse_bind_spe();
         }
         // `gc_arena nodes: Node[N];`・`shared gc_arena g: T[N];`: fascon-gc が回収するアリーナ / arenas reclaimed by fascon-gc
         if self.ident_at(0, "gc_arena") || (self.ident_at(0, "shared") && self.ident_at(1, "gc_arena")) {
@@ -760,7 +805,7 @@ impl<'a> Parser<'a> {
             task_stack = Some(self.parse_expr()?);
         }
         let end = self.expect(Tok::Semi, "`;` が必要です", "`;` expected")?;
-        Ok(Item::Arena(ArenaDef { name, name_span, elem, cap, span: start.to(end), bump, task_stack, dma, gc: false, shared, gpu: false, qpu: false, allow_qpu_stub: false, numa_node: None }))
+        Ok(Item::Arena(ArenaDef { name, name_span, elem, cap, span: start.to(end), bump, task_stack, dma, gc: false, shared, gpu: false, qpu: false, allow_qpu_stub: false, numa_node: None, accel: AccelDecl::default() }))
     }
 
     /// `qpu_arena q: Qubit[64];`（`qpu_arena q: [64];` も。容量を省いた `qpu_arena q:;` は上限の 4096 本）。要素は書かない:
@@ -789,7 +834,70 @@ impl<'a> Parser<'a> {
         };
         let end = self.expect(Tok::Semi, "`;` が必要です", "`;` expected")?;
         let elem = TypeExpr::Path { name: "u64".to_string(), args: Vec::new(), span: name_span };
-        Ok(Item::Arena(ArenaDef { name, name_span, elem, cap, span: start.to(end), bump: false, task_stack: None, dma: false, gc: false, shared: false, gpu: false, qpu: true, allow_qpu_stub: false, numa_node: None }))
+        Ok(Item::Arena(ArenaDef { name, name_span, elem, cap, span: start.to(end), bump: false, task_stack: None, dma: false, gc: false, shared: false, gpu: false, qpu: true, allow_qpu_stub: false, numa_node: None, accel: AccelDecl::default() }))
+    }
+
+    /// `spe_arena spe: QChunk;`（容量の既定は 16 スロット）/ `spe_arena spe: QChunk[N];`: Cell の SPE へ DMA で貸し出す
+    /// チャンクの表。要素の大きさは `#[local_store(BYTES)]`（既定 262,144）以下（F2710）
+    /// `spe_arena spe: QChunk;` (16 slots by default) / `spe_arena spe: QChunk[N];`: a table of chunks lent to Cell SPEs by
+    /// DMA; the element must fit in `#[local_store(BYTES)]` (262,144 by default; F2710)
+    fn parse_spe_arena(&mut self) -> PResult<Item> {
+        let start = self.bump().span;
+        let (name, name_span) = self.region_name("spe_arena の名前が必要です（例: `spe_arena spe: QChunk;`）", "an spe_arena name is expected (e.g. `spe_arena spe: QChunk;`)")?;
+        self.expect(Tok::Colon, "`:` が必要です（`spe_arena 名前: 要素の型;`）", "`:` expected (`spe_arena name: ElementType;`)")?;
+        let elem = self.parse_type_no_array_suffix()?;
+        let cap = if self.eat(&Tok::LBracket) {
+            let cap = self.parse_expr()?;
+            self.expect(Tok::RBracket, "`]` が必要です", "`]` expected")?;
+            cap
+        } else {
+            let sp = self.prev_span();
+            self.new_expr(ExprKind::Int(crate::sema::SPE_CAP_DEFAULT as u128, None), sp)
+        };
+        let end = self.expect(Tok::Semi, "`;` が必要です", "`;` expected")?;
+        let accel = AccelDecl { spe: true, ..AccelDecl::default() };
+        Ok(Item::Arena(ArenaDef { name, name_span, elem, cap, span: start.to(end), bump: false, task_stack: None, dma: false, gc: false, shared: false, gpu: false, qpu: false, allow_qpu_stub: false, numa_node: None, accel }))
+    }
+
+    /// `photonic_arena opt: 256;` / `quantum_arena qpu: 1024;`（容量を省いた `photonic_arena opt:;` は上限の 4096）。要素は
+    /// 書かない: スロットには実行層が割り当てたチャネルの番号と本数（u64）が入る
+    /// `photonic_arena opt: 256;` / `quantum_arena qpu: 1024;` (`photonic_arena opt:;` without a capacity has the maximum,
+    /// 4096). No element type is written: a slot holds the channel number and count assigned by the runtime (u64)
+    fn parse_channel_arena(&mut self, photonic: bool) -> PResult<Item> {
+        let kw = if photonic { "photonic_arena" } else { "quantum_arena" };
+        let start = self.bump().span;
+        let (name, name_span) = self.region_name(&format!("{} の名前が必要です（例: `{} {}: 256;`）", kw, kw, if photonic { "opt" } else { "qpu" }), &format!("a {} name is expected (e.g. `{} {}: 256;`)", kw, kw, if photonic { "opt" } else { "qpu" }))?;
+        self.expect(Tok::Colon, &format!("`:` が必要です（`{} 名前: 容量;`）", kw), &format!("`:` expected (`{} name: capacity;`)", kw))?;
+        let cap = if self.peek() == &Tok::Semi {
+            let sp = self.prev_span();
+            self.new_expr(ExprKind::Int(crate::sema::QPU_CAP_MAX as u128, None), sp)
+        } else {
+            // `[N]` の形も受け付ける（qpu_arena と同じ書き方） / the `[N]` form is accepted too (as for qpu_arena)
+            if self.eat(&Tok::LBracket) {
+                let cap = self.parse_expr()?;
+                self.expect(Tok::RBracket, "`]` が必要です", "`]` expected")?;
+                cap
+            } else {
+                self.parse_expr()?
+            }
+        };
+        let end = self.expect(Tok::Semi, "`;` が必要です", "`;` expected")?;
+        let elem = TypeExpr::Path { name: "u64".to_string(), args: Vec::new(), span: name_span };
+        let accel = AccelDecl { photonic, quantum: !photonic, ..AccelDecl::default() };
+        Ok(Item::Arena(ArenaDef { name, name_span, elem, cap, span: start.to(end), bump: false, task_stack: None, dma: false, gc: false, shared: false, gpu: false, qpu: true, allow_qpu_stub: false, numa_node: None, accel }))
+    }
+
+    /// トップレベルの `@opt.bind_spe(@spe);` / a top-level `@opt.bind_spe(@spe);`
+    fn parse_bind_spe(&mut self) -> PResult<Item> {
+        let start = self.span();
+        let (arena, arena_span) = self.region_name("アリーナの名前が必要です（`@opt.bind_spe(@spe);`）", "an arena name is expected (`@opt.bind_spe(@spe);`)")?;
+        self.bump(); // .
+        self.bump(); // bind_spe
+        self.bump(); // (
+        let (spe, spe_span) = self.region_name("spe_arena の名前が必要です（`@opt.bind_spe(@spe);`）", "an spe_arena name is expected (`@opt.bind_spe(@spe);`)")?;
+        self.expect(Tok::RParen, "`)` が必要です", "`)` expected")?;
+        let end = self.expect(Tok::Semi, "`;` が必要です", "`;` expected")?;
+        Ok(Item::BindSpe(BindSpeDef { arena, arena_span, spe, spe_span, span: start.to(end) }))
     }
 
     /// `port_io com1 at_port 0x3f8;` / `port_io com1: [u8; 8] at_port 0x3f8;`

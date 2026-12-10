@@ -1,0 +1,9 @@
+// expect: F2730
+// quantum_arena の gate1 の番号は組み込みのもの（1〜13）でなければならない / a constant gate1 number of a quantum_arena must be built in (1 to 13)
+quantum_arena @qpu: 8;
+
+fn main() {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.gate1(&mut q, 99, 0.0, 0.0, 0.0);
+    print_int(@qpu.measure(q) as i64);
+}

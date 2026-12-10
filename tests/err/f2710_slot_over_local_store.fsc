@@ -1,0 +1,13 @@
+// expect: F2710
+// 1 つの塊（64 KiB × 2 = 128 KiB）がローカルストア 65,536 バイトを超える / one chunk (2 x 64 KiB = 128 KiB) exceeds a 65,536-byte local store
+#[wire(le)]
+struct Big {
+    re: [f64; 8192],
+    im: [f64; 8192],
+}
+#[local_store(65536)]
+spe_arena @spe: Big[4];
+
+fn main() {
+    print_int(@spe.capacity() as i64);
+}

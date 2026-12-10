@@ -1,0 +1,199 @@
+// seq_basic.fsc — seq（2026-12）: コンパイル時の番号のステップで順序を書く順次構文（async / await の決定論的な代わり）
+//   - drive_job: `&mut` の構造体の `step` が状態。DMA の表へ貸し出し（ステップ 0）、取り戻し（ステップ 1）、解放して完了（2）
+//   - gpu_job: 装置へ出し（ステップ 0）、待たない reclaim で取り戻すまで同じステップに留まる（1）
+//   - blink: 状態を `st: &mut u16` で明示的に渡す形。2 つのステップを行き来して 3 回目で完了
+//   - advance: `Id<tasks>` が状態の表を指す形。`tasks[id].step` は完全列化の列になり、`step == 1` の数え上げは列の走査
+//   - 完了したあとに呼ぶと true のまま。状態を 0 に戻すとやり直せる
+// seq_basic.fsc — seq (December 2026): sequences written with compile-time step numbers (a deterministic alternative to
+// async / await)
+//   - drive_job: `step` of a `&mut` struct is the state; lend to a DMA table (step 0), take it back (step 1), free and
+//     finish (2)
+//   - gpu_job: send to the device (step 0) and stay in step 1 until the non-blocking reclaim gives the slot back
+//   - blink: the state passed explicitly as `st: &mut u16`; two steps alternate and the third visit finishes
+//   - advance: `Id<tasks>` points at the state in a table; `tasks[id].step` becomes a True-SoA column, and counting
+//     `step == 1` is a column scan
+//   - calling a finished seq keeps giving true; setting the state back to 0 starts over
+
+#[wire(le)]
+struct Pkt {
+    len: u32,
+    data: [u8; 16],
+}
+dma_arena @net: Pkt[4];
+
+struct Particle {
+    x: f32,
+    steps: u32,
+}
+gpu_arena @gpu: Particle[8];
+
+struct Job {
+    step: u8,
+    buf: Option<Dma<@net>>,
+    slot: u32,
+    got: u32,
+}
+
+seq drive_job(j: &mut Job) -> bool {
+    0 => {
+        if let Some(b) = j.buf.take() {
+            j.slot = b.index();
+            @net.lend(b);
+            next(1);
+        }
+    }
+    1 => {
+        if let Some(b) = @net.reclaim(j.slot) {
+            j.got = @net[b].len + @net[b].data[2] as u32;
+            j.buf = Some(b);
+            next(2);
+        }
+    }
+    2 => {
+        if let Some(b) = j.buf.take() {
+            @net.free(b);
+        }
+        done();
+    }
+}
+
+struct GJob {
+    step: u8,
+    h: Option<GpuBuf<@gpu>>,
+    f: Option<GpuFence<@gpu>>,
+    out: u32,
+}
+
+seq gpu_job(g: &mut GJob) -> bool {
+    0 => {
+        if let Some(h) = g.h.take() {
+            g.f = Some(@gpu.dispatch(1, 2, 3, h));
+            next(1);
+        }
+    }
+    1 => {
+        if let Some(f) = g.f {
+            if let Some(h) = @gpu.reclaim(f) {
+                g.f = None;
+                g.out = @gpu[h].steps;
+                @gpu.free(h);
+                next(2);
+            }
+        }
+    }
+    2 => {
+        done();
+    }
+}
+
+seq blink(st: &mut u16, count: &mut u32) -> bool {
+    0 => {
+        *count += 1;
+        next(1);
+    }
+    1 => {
+        if *count >= 3 {
+            done();
+        }
+        next(0);
+    }
+}
+
+struct Task {
+    step: u8,
+    n: u32,
+}
+arena @tasks: Task[64];
+
+static FINISH: u8 = 2;
+
+seq advance(id: Id<@tasks>) -> bool {
+    0 => {
+        @tasks[id].n += 1;
+        if @tasks[id].n >= 3 {
+            next(1);
+        }
+    }
+    1 => {
+        if @tasks[id].n % 2 == 0 {
+            next(FINISH);
+        } else {
+            @tasks[id].n += 1;
+        }
+    }
+    FINISH => {
+        done();
+    }
+}
+
+fn main() {
+    // DMA
+    let mut j = Job { step: 0, buf: None, slot: 0, got: 0 };
+    j.buf = @net.alloc(Pkt { len: 40, data: [7; 16] });
+    let mut calls = 0u32;
+    while !drive_job(&mut j) {
+        calls += 1;
+    }
+    print_int(calls as i64);
+    print_int(j.got as i64);
+    print_int(@net.len() as i64);
+    print_int(drive_job(&mut j) as i64);
+    // GPU
+    let mut g = GJob { step: 0, h: None, f: None, out: 0 };
+    g.h = @gpu.alloc(Particle { x: 1.0, steps: 0 });
+    while !gpu_job(&mut g) {
+    }
+    print_int(g.out as i64);
+    print_int(@gpu.len() as i64);
+    // 明示の状態 / an explicit state
+    let mut s = 0u16;
+    let mut c = 0u32;
+    let mut k = 0u32;
+    while !blink(&mut s, &mut c) {
+        k += 1;
+    }
+    print_int(k as i64);
+    print_int(c as i64);
+    s = 0;
+    c = 10;
+    print_int(blink(&mut s, &mut c) as i64);
+    print_int(blink(&mut s, &mut c) as i64);
+    // 表の中の状態（完全列化の列） / states in a table (a True-SoA column)
+    let mut i = 0u32;
+    while i < 48u32 {
+        if @tasks.alloc(Task { step: 0, n: i % 4 }).is_none() {
+            panic("tasks full");
+        }
+        i += 1;
+    }
+    let mut rounds = 0u32;
+    let mut left = 48u32;
+    let mut at1_first = 0u32;
+    while left > 0u32 {
+        left = 0u32;
+        for id in @tasks {
+            if @tasks[id].step != 255 {
+                if !advance(id) {
+                    left += 1u32;
+                }
+            }
+        }
+        if rounds == 0u32 {
+            for id in @tasks {
+                if @tasks[id].step == 1 {
+                    at1_first += 1u32;
+                }
+            }
+        }
+        rounds += 1u32;
+    }
+    print_int(rounds as i64);
+    print_int(at1_first as i64);
+    let mut finished = 0u32;
+    for id in @tasks {
+        if @tasks[id].step == 255 {
+            finished += 1u32;
+        }
+    }
+    print_int(finished as i64);
+}

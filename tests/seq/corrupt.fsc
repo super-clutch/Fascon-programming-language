@@ -1,0 +1,27 @@
+// seq の状態が壊れたとき（どのステップでも完了でもない値: ビットの反転・初期化忘れ）: switch の default がパニック 0x0017 で
+// その場で止める。run_tests が終了コード 70 とパニックの番号を確かめる
+// a corrupted seq state (a value that is neither a step nor done: a flipped bit, a missing initialization): the default of
+// the switch stops on the spot with panic 0x0017. run_tests checks exit code 70 and the panic number
+struct Job {
+    step: u8,
+    n: u32,
+}
+
+seq work(j: &mut Job) -> bool {
+    0 => {
+        j.n += 1;
+        next(1);
+    }
+    1 => {
+        done();
+    }
+}
+
+fn main() {
+    let mut j = Job { step: 0, n: 0 };
+    print_int(work(&mut j) as i64);
+    j.step = 200;
+    print_str("before");
+    print_int(work(&mut j) as i64);
+    print_str("after");
+}

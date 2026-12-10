@@ -1,0 +1,18 @@
+// expect: F2911
+// 同じ番号のステップが 2 つ: どちらへ跳ぶか決まらない / two steps with the same number: the jump target is ambiguous
+seq twice(st: &mut u8) -> bool {
+    0 => {
+        next(1);
+    }
+    1 => {
+        next(2);
+    }
+    1 => {
+        done();
+    }
+    2 => {
+        done();
+    }
+}
+
+fn main() {}

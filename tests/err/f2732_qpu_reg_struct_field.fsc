@@ -1,0 +1,11 @@
+// expect: F2732
+// 量子レジスタは構造体に保存できない（量子ビットのハンドルはローカル・引数・戻り値だけ）
+// a register cannot be stored in a struct (qubit handles live in locals, parameters and return values only)
+qpu_arena @qpu: Qubit[8];
+struct Pair {
+    reg: QReg<@qpu, 2>,
+    tag: u32,
+}
+fn main() {
+    print_int(1);
+}

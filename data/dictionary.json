@@ -2213,6 +2213,182 @@
   }
  },
  {
+  "name": "seq / next / done / #[seq_state]",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "コンパイル時の番号のステップで実行の順序を書く順次構文。async / await の決定論的でオーバーヘッドのない代わり（ヒープ・ライフタイム・ジェネリクス・クロージャなし）",
+   "en": "a sequential construct whose order is written with compile-time step numbers; a deterministic, zero-overhead alternative to async / await (no heap, lifetimes, generics or closures)"
+  },
+  "detail": {
+   "ja": "`seq 名前(状態, ..) -> bool { 0 => { .. } 1 => { .. } }`。最初の引数が状態を持つ: `st: &mut u8`（u16 / u32 も。状態は *st）、構造体への `&mut`（`#[seq_state(名前)]` で指定したフィールド、なければ `step`、なければ先頭のフィールド。u8 / u16 / u32）、その構造体の表の `Id<表>`（状態は `表[id].step`）。呼ぶたびに今のステップの本体を 1 回走らせる: `next(K)` は状態を K にして false で戻り、`done()` は完了の状態（型の最大値: u8 なら 255）にして true で戻る。どちらも呼ばずにステップの終わりまで来たら、同じステップのまま false（待ちの見回り）。完了したあとに呼んでも true、状態を 0 に戻すとやり直せる。構文解析の終わりにふつうの関数（状態の match）へ脱糖衣するので、効果は全ステップの和（Sleep のステップがあれば irq・critical から呼ぶと F2603）、出口の後始末・ラッチ・コミット点・第二級参照（F0515: ステップをまたいで参照は持ち越せない）・`fascon stack` の証明は今までの規則のまま。C では `switch (状態)` の飛び先の表になり、どのステップでも完了でもない値（ビットの反転・初期化忘れ）は default でパニック 0x0017。`Id<表>` の形では状態は表のフィールドなので、`for id in 表 { if 表[id].step == 1 { .. } }` のような絞り込みは 1 スロット 1 ビットの絞り込みのビット列で走査する（u32 の状態を集計すれば完全列化の列にもなる）。`fascon regions` は状態・ステップ・遷移・届かないステップを、厳格形は seq の形のまま型付きの番号（`0u8 => { .. }`・`next(1u8);`）で書く。",
+   "en": "`seq name(state, ..) -> bool { 0 => { .. } 1 => { .. } }`. The first parameter holds the state: `st: &mut u8` (or u16 / u32; the state is *st), `&mut` of a struct (the field named by `#[seq_state(name)]`, else `step`, else the first field; u8 / u16 / u32), or `Id<table>` of a table of such structs (the state is `table[id].step`). Each call runs the body of the current step once: `next(K)` sets the state to K and returns false, and `done()` sets the done state (the largest value of the type: 255 for u8) and returns true. Reaching the end of a step without either stays in that step and returns false (a polling step). Calling a finished seq gives true again, and setting the state back to 0 starts over. It is desugared into an ordinary function (a match on the state) at the end of parsing, so its effect is the union of all steps (a step with the Sleep effect makes calls from irq or critical F2603), and the clean-up at exits, the latch, commit points, second-class references (F0515: no reference is carried from one step to the next) and the `fascon stack` proof keep their rules. In C it becomes a `switch (state)` jump table, and a value that is neither a step nor done (a flipped bit, a missing initialization) stops in default with panic 0x0017. In the `Id<table>` form the state is a field of the table, so a filter such as `for id in table { if table[id].step == 1 { .. } }` scans a filter bit column of one bit per slot (a u32 state that is summed can also become a True-SoA column). `fascon regions` shows the state, steps, transitions and unreachable steps, and the strict form keeps the seq form with typed numbers (`0u8 => { .. }`, `next(1u8);`)."
+  },
+  "constraints": {
+   "ja": "ステップの番号と next の行き先はコンパイル時の 0 以上の整数（リテラルか整数の static）で、ステップ 0 が要る（F2910）。同じ番号は 2 つ書けない（F2911）。next の行き先はあるステップ（F2912）。ステップ 0 から届かないステップは警告（F2913）、done() のステップへ届かなければエラー（F2914）。",
+   "en": "Step numbers and next targets are compile-time non-negative integers (literals or integer statics), and step 0 is required (F2910). A number cannot appear twice (F2911). A next target is an existing step (F2912). A step not reached from step 0 is a warning (F2913), and a seq that never reaches a step calling done() is an error (F2914)."
+  },
+  "remedy": {
+   "ja": "",
+   "en": ""
+  },
+  "aliases": [
+   "seq",
+   "next",
+   "done",
+   "seq_state",
+   "async の代わり",
+   "async alternative",
+   "ステップ",
+   "state machine",
+   "状態機械",
+   "panic 0x0017"
+  ]
+ },
+ {
+  "name": "F2910",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "seq の形が違う（状態の引数・戻り値・ステップの番号・ステップ 0・done の引数）",
+   "en": "the shape of a seq is wrong (the state parameter, the result, step numbers, step 0, arguments of done)"
+  },
+  "detail": {
+   "ja": "seq の最初の引数は状態で、`&mut u8` / `&mut u16` / `&mut u32`、u8 / u16 / u32 の状態のフィールド（`#[seq_state(名前)]`・`step`・先頭のフィールドの順に探す）を持つ構造体への `&mut`、その構造体の表の `Id<表>` のどれか（next が書き換えるので値では受けられない）。戻り値は bool（true = 完了）で、省いてもよい。ステップの番号はコンパイル時の 0 以上の整数（リテラルか整数の static）で、状態の型の最大値（完了の状態: u8 なら 255）より小さい。状態は 0 から始まるのでステップ 0 が要る。`done()` は引数を取らない。",
+   "en": "The first parameter of a seq is its state: `&mut u8` / `&mut u16` / `&mut u32`, `&mut` of a struct with a u8 / u16 / u32 state field (looked up as `#[seq_state(name)]`, then `step`, then the first field), or `Id<table>` of a table of such structs (not by value: next writes it). The result is bool (true = done) and may be left out. A step number is a compile-time non-negative integer (a literal or an integer static) below the largest value of the state type (the done state: 255 for u8). The state starts at 0, so step 0 is required. `done()` takes no argument."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "状態を `st: &mut u8` で受けるか、構造体に `step: u8` を足す。完了の値と重なる番号は状態を u16 にする。最初のステップを `0 => { .. }` にする。",
+   "en": "Take the state as `st: &mut u8`, or add `step: u8` to the struct. For a number that collides with the done value, make the state u16. Make the first step `0 => { .. }`."
+  },
+  "aliases": [
+   "seq state",
+   "seq の状態",
+   "step 0",
+   "seq_state"
+  ]
+ },
+ {
+  "name": "F2911",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "seq に同じ番号のステップが 2 つある",
+   "en": "a seq has two steps with the same number"
+  },
+  "detail": {
+   "ja": "ステップの番号は switch の case になるので、1 つの番号には 1 つのステップだけを書ける。どちらへ跳ぶかが決まらない。",
+   "en": "Step numbers become the cases of a switch, so one number holds one step only; otherwise the jump target is ambiguous."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "ステップの番号を付け直す（重ねたい処理は 1 つのステップにまとめる）。",
+   "en": "Renumber the steps (merge work you wanted to share into one step)."
+  },
+  "aliases": [
+   "duplicate step",
+   "同じステップ",
+   "duplicate label"
+  ]
+ },
+ {
+  "name": "F2912",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "`next(K)` の行き先がない（そのステップがない、またはコンパイル時の番号でない）",
+   "en": "`next(K)` has no target (no such step, or not a compile-time number)"
+  },
+  "detail": {
+   "ja": "`next(K)` の K は seq に書いたステップの番号で、コンパイル時の定数（リテラルか整数の static）でなければならない。行き先がコンパイル時に見えるので、ステップ 0 からの到達（F2913）と完了（F2914）を検査できる。実行時に行き先を選ぶなら、`if` で分けてそれぞれ `next(1)` / `next(2)` と書く。",
+   "en": "The K of `next(K)` is the number of a step written in the seq and must be a compile-time constant (a literal or an integer static). Since targets are visible at compile time, reachability from step 0 (F2913) and completion (F2914) are checked. To choose the target at run time, branch with `if` and write `next(1)` / `next(2)` in the branches."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "あるステップの番号にするか、そのステップを足す。変数を渡していたなら if で分ける。",
+   "en": "Use the number of an existing step or add that step; if you passed a variable, branch with if."
+  },
+  "aliases": [
+   "next target",
+   "next の行き先",
+   "undefined step"
+  ]
+ },
+ {
+  "name": "F2913",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "seq のステップにステップ 0 から届かない（警告）",
+   "en": "a step of a seq is never reached from step 0 (warning)"
+  },
+  "detail": {
+   "ja": "ステップ 0 から next の遷移を幅優先でたどって届かないステップは、どの呼び出しでも走らない（消し忘れか、つなぎ忘れ）。警告で、プログラムはそのまま動く（C の case は残る）。",
+   "en": "A step that a breadth-first walk of the next transitions from step 0 never reaches runs in no call (a leftover, or a missing transition). It is a warning and the program still works (the C case stays)."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "要らないステップなら消す。要るなら、どこかのステップから `next(番号)` でつなぐ。",
+   "en": "Remove the step if it is not needed; otherwise lead to it with `next(number)` from some step."
+  },
+  "aliases": [
+   "unreachable step",
+   "届かないステップ",
+   "dead step"
+  ]
+ },
+ {
+  "name": "F2914",
+  "category": {
+   "ja": "seq（ステップの順次構文、1.0・2026-12）",
+   "en": "seq (sequences of steps, 1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "seq がステップ 0 から done() のステップへ届かない（終わらない）",
+   "en": "a seq never reaches a step that calls done() from step 0 (it never finishes)"
+  },
+  "detail": {
+   "ja": "done() を呼ぶステップがないか、ステップ 0 から next の遷移でそこへ届かない。そのままでは何度呼んでも true にならず、完了を待つ側が無限に回る（無限ループの確定）。",
+   "en": "No step calls done(), or the next transitions from step 0 never get to one. Then no call ever returns true, and whoever waits for completion loops forever (a certain infinite loop)."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "最後のステップで `done();` を呼び、そこへ `next(番号)` でつなぐ。",
+   "en": "Call `done();` in the last step and lead there with `next(number)`."
+  },
+  "aliases": [
+   "never done",
+   "終わらない seq",
+   "infinite seq"
+  ]
+ },
+ {
   "aliases": [],
   "category": {
    "en": "Error codes",
@@ -5331,12 +5507,12 @@
    "en": "a table of qubits; qubit and register handles are move-only (the no-cloning theorem enforced at compile time), gates are sent in batches from a command queue, and batch circuit runs are checked with tickets"
   },
   "detail": {
-   "ja": "`qpu_arena @q: Qubit[N];`（N は 1〜4096。`qpu_arena @q:;` は上限の 4096 本）。`@q.alloc()` が |0> の量子ビット `Option<Qubit<@q>>` を、`@q.alloc_reg(N)` が連続した N 本のレジスタ `Option<QReg<@q, N>>` を返す（装置に空きが無ければ None）。ゲートは量子ビットを `&mut` で借りる: 1 量子ビットの h x y z s sdg t tdg、角度（f64）を取る rx ry rz p、2 量子ビットの cx cy cz swap（`&mut 制御, &mut 標的`）と角度を取る cp crz。レジスタには各ゲートに `_at` を付け、添字で指す（`@q.h_at(&mut r, i)`・`@q.cx_at(&mut r, 制御, 標的)`。範囲外はパニック 0x000C）。同じ量子ビットを 2 回借りる `@q.cx(&mut a, &mut a)` は F0499、レジスタで制御と標的が同じ定数・同じ変数なら F2715（実行時に同じならパニック 0x0014）。`@q.measure(q)` は量子ビットを値で受け取って消し、古典ビット u8（0 / 1）を返す。`@q.measure_reg(r)` はレジスタを消して、量子ビット i の結果をビット i に並べた u64 を返す（64 本まで）。`@q.reset(q)`・`@q.reset_reg(r)` は測らずに |0> へ戻して手放す。消えた量子ビットを使うと F0382、`.clone()` は無い（複製不可能定理）。測定もリセットもされずに有効範囲を出た量子ビット・レジスタは |0> へリセットして返し、警告 F2714 を出す。ゲートはすぐには装置へ出ず、実行層のコマンドの列に積まれ、measure・measure_reg・reclaim_wait・列が満杯のときにまとめて送られる。`@q.dispatch(回路, ショット数)` は FASCON_QPU_CIRCUIT(番号) の回路の実行を出して引換券 `QpuFence<@q>`（[番号 32 | 添字 32]）を返し、`@q.reclaim(f)` は終わっていれば true（待たない）、`@q.reclaim_wait(f)` は終わるまで待つ（Sleep 効果: critical・irq では F2603、rcu_read では F3203）。生成 C は fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait だけを呼ぶ。PC では状態ベクトルのシミュレータ（最大 16 量子ビット、最初の alloc で 1 MiB を確保。FASCON_QPU_SEED で乱数を固定）が動き、環境変数 FASCON_QPU_LIB に共有ライブラリを指すと、計算をそちらへ任せる。",
-   "en": "`qpu_arena @q: Qubit[N];` (N is 1 to 4096; `qpu_arena @q:;` holds the maximum, 4096). `@q.alloc()` returns a qubit in |0> as `Option<Qubit<@q>>`, and `@q.alloc_reg(N)` a register of N contiguous qubits as `Option<QReg<@q, N>>` (None when the device has no room). Gates borrow qubits with `&mut`: one-qubit h x y z s sdg t tdg, rx ry rz p with an angle (f64), two-qubit cx cy cz swap (`&mut control, &mut target`) and cp crz with an angle. On a register, each gate gets `_at` and picks qubits by index (`@q.h_at(&mut r, i)`, `@q.cx_at(&mut r, control, target)`; out of range is panic 0x000C). Borrowing one qubit twice, `@q.cx(&mut a, &mut a)`, is F0499; on a register, control and target given as the same constant or the same variable are F2715 (equal at run time: panic 0x0014). `@q.measure(q)` takes the qubit by value, consumes it and returns a classical bit u8 (0 / 1); `@q.measure_reg(r)` consumes the register and returns a u64 with the result of qubit i in bit i (at most 64 qubits). `@q.reset(q)` and `@q.reset_reg(r)` return the qubits to |0> without reading them and give them up. Using a consumed qubit is F0382, and there is no `.clone()` (the no-cloning theorem). Qubits and registers that leave their scope without measure or reset are reset to |0> and returned, with warning F2714. Gates do not reach the device at once: they go into the command queue of the runtime and are sent together at measure, measure_reg and reclaim_wait, and when the queue is full. `@q.dispatch(circuit, shots)` queues a run of the circuit registered with FASCON_QPU_CIRCUIT(id) and returns a ticket `QpuFence<@q>` ([number 32 | index 32]); `@q.reclaim(f)` is true once it is done (no waiting) and `@q.reclaim_wait(f)` waits for it (the Sleep effect: F2603 in critical and irq, F3203 in rcu_read). The generated C calls only fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait. On the PC a state-vector simulator runs (up to 16 qubits, 1 MiB allocated at the first alloc; FASCON_QPU_SEED fixes the randomness), and with the environment variable FASCON_QPU_LIB naming a shared library the work goes to that library."
+   "ja": "`qpu_arena @q: Qubit[N];`（N は 1〜4096。`qpu_arena @q:;` は上限の 4096 本）。`@q.alloc()` が |0> の量子ビット `Option<Qubit<@q>>` を、`@q.alloc_reg(N)` が連続した N 本のレジスタ `Option<QReg<@q, N>>` を返す（装置に空きが無ければ None）。ゲートは量子ビットを `&mut` で借りる: 1 量子ビットの h x y z s sdg t tdg、角度（f64）を取る rx ry rz p、2 量子ビットの cx cy cz swap（`&mut 制御, &mut 標的`）と角度を取る cp crz。レジスタには各ゲートに `_at` を付け、添字で指す（`@q.h_at(&mut r, i)`・`@q.cx_at(&mut r, 制御, 標的)`。範囲外はパニック 0x000C）。同じ量子ビットを 2 回借りる `@q.cx(&mut a, &mut a)` は F0499、レジスタで制御と標的が同じ定数・同じ変数なら F2735（実行時に同じならパニック 0x0014）。`@q.measure(q)` は量子ビットを値で受け取って消し、古典ビット u8（0 / 1）を返す。`@q.measure_reg(r)` はレジスタを消して、量子ビット i の結果をビット i に並べた u64 を返す（64 本まで）。`@q.reset(q)`・`@q.reset_reg(r)` は測らずに |0> へ戻して手放す。消えた量子ビットを使うと F0382、`.clone()` は無い（複製不可能定理）。測定もリセットもされずに有効範囲を出た量子ビット・レジスタは |0> へリセットして返し、警告 F2734 を出す。ゲートはすぐには装置へ出ず、実行層のコマンドの列に積まれ、measure・measure_reg・reclaim_wait・列が満杯のときにまとめて送られる。`@q.dispatch(回路, ショット数)` は FASCON_QPU_CIRCUIT(番号) の回路の実行を出して引換券 `QpuFence<@q>`（[番号 32 | 添字 32]）を返し、`@q.reclaim(f)` は終わっていれば true（待たない）、`@q.reclaim_wait(f)` は終わるまで待つ（Sleep 効果: critical・irq では F2603、rcu_read では F3203）。生成 C は fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait だけを呼ぶ。PC では状態ベクトルのシミュレータ（最大 16 量子ビット、最初の alloc で 1 MiB を確保。FASCON_QPU_SEED で乱数を固定）が動き、環境変数 FASCON_QPU_LIB に共有ライブラリを指すと、計算をそちらへ任せる。",
+   "en": "`qpu_arena @q: Qubit[N];` (N is 1 to 4096; `qpu_arena @q:;` holds the maximum, 4096). `@q.alloc()` returns a qubit in |0> as `Option<Qubit<@q>>`, and `@q.alloc_reg(N)` a register of N contiguous qubits as `Option<QReg<@q, N>>` (None when the device has no room). Gates borrow qubits with `&mut`: one-qubit h x y z s sdg t tdg, rx ry rz p with an angle (f64), two-qubit cx cy cz swap (`&mut control, &mut target`) and cp crz with an angle. On a register, each gate gets `_at` and picks qubits by index (`@q.h_at(&mut r, i)`, `@q.cx_at(&mut r, control, target)`; out of range is panic 0x000C). Borrowing one qubit twice, `@q.cx(&mut a, &mut a)`, is F0499; on a register, control and target given as the same constant or the same variable are F2735 (equal at run time: panic 0x0014). `@q.measure(q)` takes the qubit by value, consumes it and returns a classical bit u8 (0 / 1); `@q.measure_reg(r)` consumes the register and returns a u64 with the result of qubit i in bit i (at most 64 qubits). `@q.reset(q)` and `@q.reset_reg(r)` return the qubits to |0> without reading them and give them up. Using a consumed qubit is F0382, and there is no `.clone()` (the no-cloning theorem). Qubits and registers that leave their scope without measure or reset are reset to |0> and returned, with warning F2734. Gates do not reach the device at once: they go into the command queue of the runtime and are sent together at measure, measure_reg and reclaim_wait, and when the queue is full. `@q.dispatch(circuit, shots)` queues a run of the circuit registered with FASCON_QPU_CIRCUIT(id) and returns a ticket `QpuFence<@q>` ([number 32 | index 32]); `@q.reclaim(f)` is true once it is done (no waiting) and `@q.reclaim_wait(f)` waits for it (the Sleep effect: F2603 in critical and irq, F3203 in rcu_read). The generated C calls only fascon_plat_qpu_alloc / flush_batch / reset_range / dispatch / poll / wait. On the PC a state-vector simulator runs (up to 16 qubits, 1 MiB allocated at the first alloc; FASCON_QPU_SEED fixes the randomness), and with the environment variable FASCON_QPU_LIB naming a shared library the work goes to that library."
   },
   "constraints": {
-   "ja": "Qubit・QReg は保存できない（構造体・アリーナの要素・own・チャネル・static は F2712）。qpu_arena は for で回せず、`@q[h]` で読めない（F2711）。QReg の N は 1〜4096 で表の容量以下（F2710）。--qpu=off ではスタブで動く（F2713）。",
-   "en": "A Qubit or QReg cannot be stored (structs, arena elements, own, channels and statics are F2712). A qpu_arena cannot be iterated with for or read as `@q[h]` (F2711). The N of a QReg is 1 to 4096 and at most the table capacity (F2710). With --qpu=off it runs on a stub (F2713)."
+   "ja": "Qubit・QReg は保存できない（構造体・アリーナの要素・own・チャネル・static は F2732）。qpu_arena は for で回せず、`@q[h]` で読めない（F2731）。QReg の N は 1〜4096 で表の容量以下（F2730）。--qpu=off ではスタブで動く（F2733）。",
+   "en": "A Qubit or QReg cannot be stored (structs, arena elements, own, channels and statics are F2732). A qpu_arena cannot be iterated with for or read as `@q[h]` (F2731). The N of a QReg is 1 to 4096 and at most the table capacity (F2730). With --qpu=off it runs on a stub (F2733)."
   },
   "aliases": [
    "qpu_arena",
@@ -5364,18 +5540,18 @@
   ]
  },
  {
-  "name": "F2710",
+  "name": "F2730",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
   },
   "summary": {
-   "ja": "qpu_arena・量子レジスタの量子ビットの数が 1〜4096 の外（か表の容量を超える）、または存在しない量子ゲート・操作",
-   "en": "a qubit count of a qpu_arena or a register outside 1 to 4096 (or past the table capacity), or a quantum gate or operation that does not exist"
+   "ja": "qpu_arena・quantum_arena・量子レジスタの量子ビットの数が範囲外（か表の容量を超える）、または存在しない量子ゲート・操作",
+   "en": "a qubit count of a qpu_arena, quantum_arena or register out of range (or past the table capacity), or a quantum gate or operation that does not exist"
   },
   "detail": {
-   "ja": "qpu_arena の容量（論理量子ビットの数）と量子レジスタ `QReg<@q, N>` の N は 1〜4096。レジスタは表の容量を超えられない（確保がいつも None になる）。measure_reg は結果を u64 で返すので 64 本まで。qpu_arena の操作は alloc・alloc_reg・measure・measure_reg・reset・reset_reg・dispatch・reclaim・reclaim_wait・len・capacity と、ゲート h x y z s sdg t tdg rx ry rz p cx cy cz swap cp crz（レジスタには `_at` を付けたもの）だけで、それ以外の名前（cnot・hadamard・free など）は無い。",
-   "en": "The capacity of a qpu_arena (the number of logical qubits) and the N of a register `QReg<@q, N>` are 1 to 4096; a register cannot exceed the table capacity (its allocation would always give None), and measure_reg returns a u64, so it takes at most 64 qubits. The operations of a qpu_arena are alloc, alloc_reg, measure, measure_reg, reset, reset_reg, dispatch, reclaim, reclaim_wait, len and capacity, plus the gates h x y z s sdg t tdg rx ry rz p cx cy cz swap cp crz (with `_at` for a register); other names (cnot, hadamard, free, ...) do not exist."
+   "ja": "qpu_arena の容量（論理量子ビットの数）と量子レジスタ `QReg<@q, N>` の N は 1〜4096。レジスタは表の容量を超えられない（確保がいつも None になる）。measure_reg は結果を u64 で返すので 64 本まで。qpu_arena の操作は alloc・alloc_reg・measure・measure_reg・reset・reset_reg・dispatch・reclaim・reclaim_wait・len・capacity と、ゲート h x y z s sdg t tdg rx ry rz p cx cy cz swap cp crz（レジスタには `_at` を付けたもの）だけで、それ以外の名前（cnot・hadamard・free など）は無い。 quantum_arena（共通プラグイン ABI の量子の表）も同じ番号: 容量は 1〜4096、レジスタは 1〜64 本。こちらには cnot・u3・汎用の gate1 / gate2（`_at`）もあり、定数の番号は組み込みのもの（1〜13、32〜37）でなければならない。qpu_arena を bind_spe に渡したときもこの番号（自動タイリングは quantum_arena / photonic_arena だけ）。",
+   "en": "The capacity of a qpu_arena (the number of logical qubits) and the N of a register `QReg<@q, N>` are 1 to 4096; a register cannot exceed the table capacity (its allocation would always give None), and measure_reg returns a u64, so it takes at most 64 qubits. The operations of a qpu_arena are alloc, alloc_reg, measure, measure_reg, reset, reset_reg, dispatch, reclaim, reclaim_wait, len and capacity, plus the gates h x y z s sdg t tdg rx ry rz p cx cy cz swap cp crz (with `_at` for a register); other names (cnot, hadamard, free, ...) do not exist. quantum_arena (the quantum table of the common plugin ABI) uses the same code: its capacity is 1 to 4096 and registers hold 1 to 64 qubits; it also has cnot, u3 and the generic gate1 / gate2 (`_at`), whose constant numbers must be built-in ones (1 to 13, 32 to 37). Giving a qpu_arena to bind_spe is this code too (automatic tiling is for quantum_arena / photonic_arena only)."
   },
   "constraints": {
    "ja": "",
@@ -5388,11 +5564,12 @@
   "aliases": [
    "qpu_arena capacity",
    "unknown gate",
-   "存在しないゲート"
+   "存在しないゲート",
+   "quantum_arena capacity"
   ]
  },
  {
-  "name": "F2711",
+  "name": "F2731",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
@@ -5402,8 +5579,8 @@
    "en": "misuse of qpu_arena qubits, registers and tickets (another table, the wrong type, a table that is not a qpu_arena, for, indexing)"
   },
   "detail": {
-   "ja": "`Qubit<@q>`・`QReg<@q, N>`・`QpuFence<@q>` は、出てきた qpu_arena にだけ使える。別の qpu_arena の量子ビット・レジスタをゲート・measure・reset に渡した（別の QPU の量子ビットどうしはもつれさせられない）、1 本の量子ビットの操作にレジスタを（レジスタの操作に 1 本の量子ビットを）渡した、引換券の代わりに整数などを reclaim に渡した、qpu_arena でない表を `Qubit<..>` に書いた、qpu_arena を for で回した、`@q[h]` で読み書きしようとした（量子ビットの状態は測定でしか取り出せない）、のどれか。",
-   "en": "`Qubit<@q>`, `QReg<@q, N>` and `QpuFence<@q>` work only with the qpu_arena they came from. One of: a qubit or register of another qpu_arena passed to a gate, measure or reset (qubits of different QPUs cannot be entangled), a register passed to an operation for one qubit (or one qubit to an operation for a register), an integer or another value passed to reclaim instead of a ticket, a table that is not a qpu_arena named in `Qubit<..>`, a qpu_arena iterated with for, or `@q[h]` used to read or write (a qubit state comes out only through measurement)."
+   "ja": "`Qubit<@q>`・`QReg<@q, N>`・`QpuFence<@q>` は、出てきた qpu_arena にだけ使える。別の qpu_arena の量子ビット・レジスタをゲート・measure・reset に渡した（別の QPU の量子ビットどうしはもつれさせられない）、1 本の量子ビットの操作にレジスタを（レジスタの操作に 1 本の量子ビットを）渡した、引換券の代わりに整数などを reclaim に渡した、qpu_arena でない表を `Qubit<..>` に書いた、qpu_arena を for で回した、`@q[h]` で読み書きしようとした（量子ビットの状態は測定でしか取り出せない）、のどれか。 quantum_arena（共通プラグイン ABI の量子の表）も同じ規則・同じ番号。",
+   "en": "`Qubit<@q>`, `QReg<@q, N>` and `QpuFence<@q>` work only with the qpu_arena they came from. One of: a qubit or register of another qpu_arena passed to a gate, measure or reset (qubits of different QPUs cannot be entangled), a register passed to an operation for one qubit (or one qubit to an operation for a register), an integer or another value passed to reclaim instead of a ticket, a table that is not a qpu_arena named in `Qubit<..>`, a qpu_arena iterated with for, or `@q[h]` used to read or write (a qubit state comes out only through measurement). quantum_arena (the quantum table of the common plugin ABI) follows the same rule with the same code."
   },
   "constraints": {
    "ja": "",
@@ -5420,7 +5597,7 @@
   ]
  },
  {
-  "name": "F2712",
+  "name": "F2732",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
@@ -5430,8 +5607,8 @@
    "en": "a Qubit or QReg stored in a struct, an arena element, an own, a channel or a static (the second-class and move restrictions)"
   },
   "detail": {
-   "ja": "量子ビット・レジスタのハンドルは第二級の移動専用の値で、ローカル・引数・戻り値と、その Option・配列にだけ置ける。構造体のフィールド（`#[wire]`・`#[stable_abi]` を含む）、アリーナの要素（shared arena・gc_arena を含む）、own（ヒープ）、チャネルの要素、static に置くと、ワイヤ・ABI・共有の表・GC を通して同じ量子ビットに 2 か所から届き、複製不可能定理（量子ビットの持ち主は 1 つ）を移動検査が追えなくなる。",
-   "en": "A qubit or register handle is a second-class move-only value that may live only in locals, parameters, return values and Options / arrays of them. In a struct field (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena included), an own (the heap), a channel element or a static, a wire format, an ABI, a shared table or the GC would let two places reach the same qubit, and the move checker could no longer follow the no-cloning theorem (one owner per qubit)."
+   "ja": "量子ビット・レジスタのハンドルは第二級の移動専用の値で、ローカル・引数・戻り値と、その Option・配列にだけ置ける。構造体のフィールド（`#[wire]`・`#[stable_abi]` を含む）、アリーナの要素（shared arena・gc_arena を含む）、own（ヒープ）、チャネルの要素、static に置くと、ワイヤ・ABI・共有の表・GC を通して同じ量子ビットに 2 か所から届き、複製不可能定理（量子ビットの持ち主は 1 つ）を移動検査が追えなくなる。 quantum_arena（共通プラグイン ABI の量子の表）も同じ規則・同じ番号。",
+   "en": "A qubit or register handle is a second-class move-only value that may live only in locals, parameters, return values and Options / arrays of them. In a struct field (`#[wire]` and `#[stable_abi]` included), an arena element (shared arena and gc_arena included), an own (the heap), a channel element or a static, a wire format, an ABI, a shared table or the GC would let two places reach the same qubit, and the move checker could no longer follow the no-cloning theorem (one owner per qubit). quantum_arena (the quantum table of the common plugin ABI) follows the same rule with the same code."
   },
   "constraints": {
    "ja": "",
@@ -5447,18 +5624,18 @@
   ]
  },
  {
-  "name": "F2713",
+  "name": "F2733",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
   },
   "summary": {
-   "ja": "`--qpu=off` なのに qpu_arena を使っている（警告）",
-   "en": "a qpu_arena is used with `--qpu=off` (warning)"
+   "ja": "`--qpu=off` で qpu_arena を、`--quantum=off` で quantum_arena を使っている（警告）",
+   "en": "a qpu_arena is used with `--qpu=off`, or a quantum_arena with `--quantum=off` (warning)"
   },
   "detail": {
-   "ja": "`--qpu=off`（FASCON_QPU=off）では QPU にもシミュレータにも出さない。スタブ: alloc はスロットの番号を装置の番号にし、ゲートは何もせず、measure はいつも 0、dispatch は FASCON_QPU_CIRCUIT(番号) の回路を呼んだコアでスタブの上でその場で走らせ、すぐ完了する。生成 C は fascon_plat_qpu_* を呼ばず、シミュレータはリンクされない。",
-   "en": "With `--qpu=off` (FASCON_QPU=off) nothing goes to a QPU or to the simulator. A stub runs: alloc uses the slot number as the device number, gates do nothing, measure always gives 0, and dispatch runs the circuit registered with FASCON_QPU_CIRCUIT(id) in place on the calling core, on the stub, and completes at once. The generated C calls no fascon_plat_qpu_* hook and the simulator is not linked."
+   "ja": "`--qpu=off`（FASCON_QPU=off）では QPU にもシミュレータにも出さない。スタブ: alloc はスロットの番号を装置の番号にし、ゲートは何もせず、measure はいつも 0、dispatch は FASCON_QPU_CIRCUIT(番号) の回路を呼んだコアでスタブの上でその場で走らせ、すぐ完了する。生成 C は fascon_plat_qpu_* を呼ばず、シミュレータはリンクされない。 quantum_arena は `--quantum=off`（FASCON_QUANTUM=off）で同じスタブになり（ゲートは何もせず、測定は 0、fascon_plat_accel_* を呼ばない）、`#[allow(quantum_stub)]` で黙る。",
+   "en": "With `--qpu=off` (FASCON_QPU=off) nothing goes to a QPU or to the simulator. A stub runs: alloc uses the slot number as the device number, gates do nothing, measure always gives 0, and dispatch runs the circuit registered with FASCON_QPU_CIRCUIT(id) in place on the calling core, on the stub, and completes at once. The generated C calls no fascon_plat_qpu_* hook and the simulator is not linked. A quantum_arena gets the same stub under `--quantum=off` (FASCON_QUANTUM=off; gates do nothing, measurements give 0, no fascon_plat_accel_* call) and is silenced with `#[allow(quantum_stub)]`."
   },
   "constraints": {
    "ja": "",
@@ -5470,11 +5647,13 @@
   },
   "aliases": [
    "--qpu=off warning",
-   "allow(qpu_stub)"
+   "allow(qpu_stub)",
+   "--quantum=off warning",
+   "allow(quantum_stub)"
   ]
  },
  {
-  "name": "F2714",
+  "name": "F2734",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
@@ -5484,8 +5663,8 @@
    "en": "a qubit or register left its scope without measure or reset and was reset automatically (warning)"
   },
   "detail": {
-   "ja": "`Qubit<@q>`・`QReg<@q, N>` を持つローカル・引数が、どれかの道で measure / measure_reg・reset / reset_reg も、ほかへの受け渡しもされずに有効範囲を出る（関数の終わり・ブロックの終わり・早い return・break・continue・if let / match のアームの終わり・量子ビットを持つ変数への代入・文の値として捨てる）。そこではデストラクタ（有効範囲の出口の後始末）が量子ビットを |0> へリセットしてスロットと装置へ返すので、リークもしないし安全も崩れないが、測らずに捨てた状態は失われる（もつれた相手はそのとき崩れる）。意図しない捨て忘れのことが多いので警告にする。警告は宣言の場所に出し、出口は注記で示す。",
-   "en": "A local or parameter holding a `Qubit<@q>` or `QReg<@q, N>` leaves its scope on some path without measure / measure_reg, reset / reset_reg or a hand-off (the end of a function or block, an early return, break, continue, the end of an if-let / match arm, an assignment to a variable that holds qubits, or a statement value thrown away). There the destructor (the clean-up at the scope exit) resets the qubits to |0> and gives the slot and the device qubits back, so nothing leaks and safety holds, but the unmeasured state is lost (an entangled partner collapses then). This is often an unintended leftover, hence the warning; it is reported at the declaration, and the exit is shown in a note."
+   "ja": "`Qubit<@q>`・`QReg<@q, N>` を持つローカル・引数が、どれかの道で measure / measure_reg・reset / reset_reg も、ほかへの受け渡しもされずに有効範囲を出る（関数の終わり・ブロックの終わり・早い return・break・continue・if let / match のアームの終わり・量子ビットを持つ変数への代入・文の値として捨てる）。そこではデストラクタ（有効範囲の出口の後始末）が量子ビットを |0> へリセットしてスロットと装置へ返すので、リークもしないし安全も崩れないが、測らずに捨てた状態は失われる（もつれた相手はそのとき崩れる）。意図しない捨て忘れのことが多いので警告にする。警告は宣言の場所に出し、出口は注記で示す。 quantum_arena（共通プラグイン ABI の量子の表）も同じ規則・同じ番号。",
+   "en": "A local or parameter holding a `Qubit<@q>` or `QReg<@q, N>` leaves its scope on some path without measure / measure_reg, reset / reset_reg or a hand-off (the end of a function or block, an early return, break, continue, the end of an if-let / match arm, an assignment to a variable that holds qubits, or a statement value thrown away). There the destructor (the clean-up at the scope exit) resets the qubits to |0> and gives the slot and the device qubits back, so nothing leaks and safety holds, but the unmeasured state is lost (an entangled partner collapses then). This is often an unintended leftover, hence the warning; it is reported at the declaration, and the exit is shown in a note. quantum_arena (the quantum table of the common plugin ABI) follows the same rule with the same code."
   },
   "constraints": {
    "ja": "Option<Qubit<..>> の場所（実行時に None かもしれない）と、到達しないコードには出さない。",
@@ -5503,7 +5682,7 @@
   ]
  },
  {
-  "name": "F2715",
+  "name": "F2735",
   "category": {
    "ja": "量子計算・QPU（1.0）",
    "en": "Quantum computing & QPU (1.0)"
@@ -5513,8 +5692,8 @@
    "en": "a two-qubit gate on a register whose control and target are the same constant or the same variable (a controlled gate on one qubit)"
   },
   "detail": {
-   "ja": "`@q.cx_at(&mut r, i, i)`・`@q.cz_at(&mut r, 2, 2)` のように、レジスタの 2 量子ビットのゲート（cx_at cy_at cz_at swap_at cp_at crz_at）の制御と標的が同じ量子ビットを指す。1 本の量子ビットどうしなら同じ変数を 2 回 `&mut` で借りる F0499 になるが、レジスタは 1 つの `&mut` の中で添字で指すので、添字が同じ定数・同じ変数ならここで止める。自分自身への制御ゲートは量子ビットの複製に当たり、複製不可能定理に反する。添字が実行時に計算され、たまたま同じになったときは、パニック 0x0014 で安全に止まる（装置へは送られない）。",
-   "en": "As in `@q.cx_at(&mut r, i, i)` or `@q.cz_at(&mut r, 2, 2)`, the control and the target of a two-qubit gate on a register (cx_at cy_at cz_at swap_at cp_at crz_at) pick the same qubit. With single qubits the same variable borrowed `&mut` twice is F0499, but a register picks qubits by index inside one `&mut`, so the same constant or the same variable is stopped here. A controlled gate on itself amounts to cloning the qubit and breaks the no-cloning theorem. When the indices are computed at run time and happen to be equal, the run stops safely with panic 0x0014 (nothing goes to the device)."
+   "ja": "`@q.cx_at(&mut r, i, i)`・`@q.cz_at(&mut r, 2, 2)` のように、レジスタの 2 量子ビットのゲート（cx_at cy_at cz_at swap_at cp_at crz_at）の制御と標的が同じ量子ビットを指す。1 本の量子ビットどうしなら同じ変数を 2 回 `&mut` で借りる F0499 になるが、レジスタは 1 つの `&mut` の中で添字で指すので、添字が同じ定数・同じ変数ならここで止める。自分自身への制御ゲートは量子ビットの複製に当たり、複製不可能定理に反する。添字が実行時に計算され、たまたま同じになったときは、パニック 0x0014 で安全に止まる（装置へは送られない）。 quantum_arena（共通プラグイン ABI の量子の表）も同じ規則・同じ番号。",
+   "en": "As in `@q.cx_at(&mut r, i, i)` or `@q.cz_at(&mut r, 2, 2)`, the control and the target of a two-qubit gate on a register (cx_at cy_at cz_at swap_at cp_at crz_at) pick the same qubit. With single qubits the same variable borrowed `&mut` twice is F0499, but a register picks qubits by index inside one `&mut`, so the same constant or the same variable is stopped here. A controlled gate on itself amounts to cloning the qubit and breaks the no-cloning theorem. When the indices are computed at run time and happen to be equal, the run stops safely with panic 0x0014 (nothing goes to the device). quantum_arena (the quantum table of the common plugin ABI) follows the same rule with the same code."
   },
   "constraints": {
    "ja": "",
@@ -5528,6 +5707,498 @@
    "self cx_at",
    "register self control",
    "同じ量子ビットの制御ゲート"
+  ]
+ },
+ {
+  "name": "spe_arena / SpeBuf<@s> / SpeFence<@s> / #[local_store] / #[spe_kernel]",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "Cell の SPE（自分のローカルストアだけを読み書きする演算コア）の形: 塊（チャンク）の表。ハンドルは dispatch で SPE へ移り、reclaim で戻る移動専用の値。カーネルは自分の塊と定数だけを触る",
+   "en": "the shape of the Cell SPE (compute cores that read and write only their own local store): a table of chunks; handles are move-only values that move to an SPE at dispatch and come back with reclaim; kernels touch only their chunk and constants"
+  },
+  "detail": {
+   "ja": "`#[local_store(バイト数)] spe_arena @s: T[N];`（ローカルストアは 1,024〜16 MiB、省略すると 262,144 = Cell の SPE と同じ 256 KiB。N は塊の数で 1〜4096、省略すると 16）。`@s.alloc(T { .. })` が `Option<SpeBuf<@s>>` を返し、PPE（呼んだコア）は `@s[h].フィールド` で塊を読み書きする。`@s.dispatch(カーネル, 引数, h)` は h を消費して SPE へ移し、引換券 `SpeFence<@s>` を返す（そのあと h を使うと F0382）。`@s.reclaim(f)` は終わっていれば `Some(h)`（待たない）、`@s.reclaim_wait(f)` は終わるまで待つ（Sleep 効果）。`@s.free(h)` で返し、`@s.local_store()` でバイト数を読む。カーネルは `#[spe_kernel] fn k(chunk: &mut T, arg: u64)`（引数は整数か浮動小数点数で省略可、戻り値なし）: 自分の塊と定数だけを触る純粋な計算として検査し（F2712）、塊のポインタに restrict を付け、ループをベクトル化の対象にする。生成 C はカーネルごとに DMA の踏み台を持つ: 静的なローカルストアのレーン（min(64 MiB / ローカルストア, 8) 本、.bss・128 バイト境界）へ塊を写し（get）、カーネルを走らせ、書き戻す（put）。装置へは fascon_plat_spe_dispatch / poll / wait だけを通し、生成 C は malloc もスレッドの生成もしない。PC では仮想 SPE の溜まり（FASCON_SPE_WORKERS、既定は論理 CPU の数で最大 8）が走らせ、FASCON_SPE_LIB で外部のエンジン（FPGA・分散エンジン）を読み込める。`fascon regions` は塊とローカルストアの比（例: chunk = 65,536 B / 262,144 B local_store (25.0% — fits in L2 cache)）とカーネルの検査の結果を出す。",
+   "en": "`#[local_store(bytes)] spe_arena @s: T[N];` (a local store of 1,024 bytes to 16 MiB, by default 262,144 = the 256 KiB of a Cell SPE; N is the number of chunks, 1 to 4096, by default 16). `@s.alloc(T { .. })` returns `Option<SpeBuf<@s>>`, and the PPE (the calling core) reads and writes a chunk with `@s[h].field`. `@s.dispatch(kernel, arg, h)` consumes h, moves it to an SPE and returns a ticket `SpeFence<@s>` (using h afterwards is F0382). `@s.reclaim(f)` gives `Some(h)` when it is done (no wait), and `@s.reclaim_wait(f)` waits until it is (the Sleep effect). `@s.free(h)` gives a chunk back and `@s.local_store()` reads the byte count. A kernel is `#[spe_kernel] fn k(chunk: &mut T, arg: u64)` (the argument is an integer or a float and may be left out; no result): it is checked as a pure computation that touches only its chunk and constants (F2712), its chunk pointer is restrict and its loops are vectorized. The generated C has a DMA trampoline per kernel: it copies the chunk into a static local-store lane (min(64 MiB / local store, 8) lanes, .bss on a 128-byte boundary; get), runs the kernel and writes it back (put). The device is reached through fascon_plat_spe_dispatch / poll / wait only, and the generated C neither calls malloc nor creates threads. On the PC a pool of virtual SPEs (FASCON_SPE_WORKERS, by default the logical CPUs, at most 8) runs them, and FASCON_SPE_LIB loads an external engine (an FPGA, a distributed engine). `fascon regions` shows the ratio of chunk to local store (e.g. chunk = 65,536 B / 262,144 B local_store (25.0% — fits in L2 cache)) and the result of the kernel checks."
+  },
+  "constraints": {
+   "ja": "要素は POD（整数・浮動小数点数と、その配列・構造体）だけ（F2714）。1 スロットはローカルストアに収まる（F2710）。for で回せない（F2711）。カーネルはヒープ・ほかのアリーナ・I/O・システムコールに触れない（F2712）。--spe=off ではスタブ（F2713）。",
+   "en": "Elements are plain old data only (integers, floats and arrays / structs of them; F2714). One slot fits the local store (F2710). It cannot be iterated with for (F2711). Kernels touch no heap, other arena, I/O or syscall (F2712). --spe=off runs a stub (F2713)."
+  },
+  "remedy": {
+   "ja": "",
+   "en": ""
+  },
+  "aliases": [
+   "spe_arena",
+   "SpeBuf",
+   "SpeFence",
+   "local_store",
+   "spe_kernel",
+   "Cell",
+   "SPE",
+   "ローカルストア",
+   "Cell 理論"
+  ]
+ },
+ {
+  "name": "photonic_arena / OptMode<@o> / OptBus<@o, N> / OptFence<@o>",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "光モードの表（光コンピューティング）。光モードと光バスのハンドルは移動専用で、検出か遮断で消える。素子はコマンドの列にまとめて共通プラグイン ABI へ送る",
+   "en": "a table of optical modes (photonic computing); optical mode and bus handles are move-only and are consumed by detection or quench; elements are sent in batches from a command queue through the common plugin ABI"
+  },
+  "detail": {
+   "ja": "`photonic_arena @o: 容量;`（1〜4096。`photonic_arena @o:;` は 4096）。`@o.alloc()` が真空の光モード `Option<OptMode<@o>>` を、`@o.alloc_bus(N)` が連続した N 本（1〜64）の光バス `Option<OptBus<@o, N>>` を返す。素子は `&mut` で借りる: phase_shift(m, φ)・displace(m, r, φ)・single_photon(m)・beam_splitter(a, b, θ, φ)・mzi(a, b, θ, φ)、光バスには `_at` を付けて添字で指す（`@o.beam_splitter_at(&mut bus, 0, 1, θ, φ)`）。汎用の形は `@o.elem1(&mut m, 番号, p0, p1)`・`@o.elem2(&mut a, &mut b, 番号, p0, p1)`（番号は include/fascon_accel_abi.h の FASCON_OPT_*）。読み出しはハンドルを消費する: `@o.photon_detect(m)` は光子の数 u32、`@o.homodyne(m, θ)` は直交位相 f64、`@o.detect_bus(bus)` はモード i が光子を数えたかをビット i に並べた u64。`@o.quench(m)`・`@o.quench_bus(bus)` は読まずに真空へ戻して返す。`@o.dispatch_mvm(メッシュ, 波長の数)` は C で FASCON_OPT_MESH(番号) と登録したメッシュ（`<名前>.accel.c`）のバッチ実行を出して `OptFence<@o>` を返し、reclaim / reclaim_wait で待つ。素子は列（256 個）に積まれ、読み出し・待ち・列が満杯のときにまとめて fascon_plat_accel_flush_batch へ送られる。検出も遮断もされずに有効範囲を出た光モードは自動的に遮断する（F2724）。PC のエンジンは真空とコヒーレント光を積のまま持ち、単一光子のような非古典の光が混ざるときだけ Fock のセルへ結ぶ（FASCON_PHOTONIC_CUTOFF 段、既定 4。FASCON_ACCEL_MAX_CELL_BITS。FASCON_PHOTONIC_SEED で乱数を固定）。FASCON_PHOTONIC_LIB でプラグインを読み込む。",
+   "en": "`photonic_arena @o: capacity;` (1 to 4096; `photonic_arena @o:;` holds 4096). `@o.alloc()` returns an optical mode in the vacuum, `Option<OptMode<@o>>`, and `@o.alloc_bus(N)` an optical bus of N contiguous modes (1 to 64), `Option<OptBus<@o, N>>`. Elements borrow with `&mut`: phase_shift(m, φ), displace(m, r, φ), single_photon(m), beam_splitter(a, b, θ, φ), mzi(a, b, θ, φ); on a bus each gets `_at` and picks modes by index (`@o.beam_splitter_at(&mut bus, 0, 1, θ, φ)`). The generic forms are `@o.elem1(&mut m, id, p0, p1)` and `@o.elem2(&mut a, &mut b, id, p0, p1)` (ids are FASCON_OPT_* of include/fascon_accel_abi.h). Reads consume the handle: `@o.photon_detect(m)` gives the photon count as u32, `@o.homodyne(m, θ)` the quadrature as f64, and `@o.detect_bus(bus)` a u64 with bit i set when mode i counted photons. `@o.quench(m)` and `@o.quench_bus(bus)` give modes back in the vacuum without reading them. `@o.dispatch_mvm(mesh, wavelengths)` starts a batch run of a mesh registered in C with FASCON_OPT_MESH(id) (in `<name>.accel.c`) and returns `OptFence<@o>`, waited for with reclaim / reclaim_wait. Elements are queued (256) and sent together to fascon_plat_accel_flush_batch at reads, waits and when the queue is full. Optical modes that leave their scope without detection or quench are quenched automatically (F2724). The PC engine keeps vacuum and coherent light as a product and joins modes into a Fock cell only when non-classical light such as single photons mixes (FASCON_PHOTONIC_CUTOFF levels, 4 by default; FASCON_ACCEL_MAX_CELL_BITS; FASCON_PHOTONIC_SEED fixes the randomness). FASCON_PHOTONIC_LIB loads a plugin."
+  },
+  "constraints": {
+   "ja": "光モード・光バスは構造体（#[wire] など）・特殊な表・static に保存できない（F2722）。同じモードを 2 回借りる 2 入力の素子は F0499、光バスで同じ添字は F2725。",
+   "en": "Optical modes and buses cannot be stored in structs (#[wire] and the like), special tables or statics (F2722). A two-input element borrowing one mode twice is F0499; the same index on a bus is F2725."
+  },
+  "remedy": {
+   "ja": "",
+   "en": ""
+  },
+  "aliases": [
+   "photonic_arena",
+   "OptMode",
+   "OptBus",
+   "OptFence",
+   "光コンピューティング",
+   "光モード",
+   "photonic"
+  ]
+ },
+ {
+  "name": "quantum_arena / gate1 / gate2",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "共通プラグイン ABI へ出す量子ビットの表。qpu_arena と同じハンドルと糖衣のゲートに、汎用の gate1 / gate2 と cnot・u3 を足したもの",
+   "en": "a table of qubits that goes through the common plugin ABI: the handles and gate sugar of qpu_arena plus the generic gate1 / gate2, cnot and u3"
+  },
+  "detail": {
+   "ja": "`quantum_arena @q: 容量;`（1〜4096）。`Qubit<@q>`・`QReg<@q, N>`（N は 1〜64）・`QpuFence<@q>` と、h x y z s sdg t tdg rx ry rz p u3・cx（= cnot）cy cz swap cp crz（レジスタには `_at`）は qpu_arena と同じ。汎用の形 `@q.gate1(&mut q, 番号, p0, p1, p2)`・`@q.gate2(&mut a, &mut b, 番号, p0, p1, p2)`・`gate1_at`・`gate2_at` は include/fascon_accel_abi.h の FASCON_QUANTUM_* の番号（1 量子ビットは 1〜13、13 = U3(θ, φ, λ)。2 量子ビットは 32〜37）。qpu_arena の fascon_plat_qpu_* ではなく、光と同じ fascon_plat_accel_* を通す。PC のエンジンは動的なセル分割: 量子ビットごとに 2 個の振幅の独立なセルで始め、2 量子ビットのゲートが別々のセルをつなぐときだけテンソル積で結び、measure / reset で射影してから外す（1 つのセルは FASCON_ACCEL_MAX_CELL_BITS、既定 20 ビットまで。もつれの範囲が小さければ 64 量子ビットでも動く）。FASCON_QPU_SEED で乱数を固定し、FASCON_QPU_LIB でプラグインを読み込む。回路のバッチ実行は `<名前>.accel.c` の FASCON_QUANTUM_CIRCUIT(番号) を `@q.dispatch(番号, ショット数)` で。診断は qpu_arena と同じ F2730〜F2735（--quantum=off は F2733、自動のリセットは F2734）。",
+   "en": "`quantum_arena @q: capacity;` (1 to 4096). `Qubit<@q>`, `QReg<@q, N>` (N is 1 to 64), `QpuFence<@q>` and the gates h x y z s sdg t tdg rx ry rz p u3 and cx (= cnot) cy cz swap cp crz (`_at` on registers) are as in qpu_arena. The generic forms `@q.gate1(&mut q, id, p0, p1, p2)`, `@q.gate2(&mut a, &mut b, id, p0, p1, p2)`, `gate1_at` and `gate2_at` take FASCON_QUANTUM_* ids of include/fascon_accel_abi.h (1 to 13 for one qubit, 13 = U3(θ, φ, λ); 32 to 37 for two qubits). It goes through fascon_plat_accel_* like the photonic table, not through fascon_plat_qpu_* of qpu_arena. The PC engine partitions cells dynamically: every qubit starts as an independent cell of two amplitudes, cells are joined by a tensor product only when a two-qubit gate connects them, and measure / reset project and take the qubit out again (one cell holds at most FASCON_ACCEL_MAX_CELL_BITS, 20 bits by default, so 64 qubits run when entanglement stays local). FASCON_QPU_SEED fixes the randomness and FASCON_QPU_LIB loads a plugin. Batch circuit runs use FASCON_QUANTUM_CIRCUIT(id) in `<name>.accel.c` through `@q.dispatch(id, shots)`. The diagnostics are F2730 to F2735 as for qpu_arena (--quantum=off is F2733, the automatic reset F2734)."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "",
+   "en": ""
+  },
+  "aliases": [
+   "quantum_arena",
+   "gate1",
+   "gate2",
+   "cnot",
+   "u3",
+   "動的なセル分割",
+   "cell partitioning"
+  ]
+ },
+ {
+  "name": "bind_spe",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "光・量子の表を spe_arena のローカルストアに結び、演算をタイルに分けて仮想 SPE で並列に流す（自動タイリング）",
+   "en": "binds a photonic or quantum table to the local store of an spe_arena and runs its work split into tiles on virtual SPEs in parallel (automatic tiling)"
+  },
+  "detail": {
+   "ja": "`@o.bind_spe(@s);`・`@q.bind_spe(@s);` をトップレベルに書くと初期化の時から（静的）、関数の中の文なら実行時に結ぶ。量子: タイル = ローカルストア / 16 バイトの振幅（セルの下位 log2(ローカルストア / 16) 量子ビット）。そのビットだけに掛かる連続したゲートを融合し（ゲートフュージョン）、上位ビットのチャンクを仮想 SPE の溜まりでダブルバッファリングしながら並列に流す（256 KiB なら 2^14 振幅、QReg<@q, 16> は 4 チャンク）。光: dispatch_mvm のメッシュを、空間モードの区画（両側に光錐の分を重ねる）× メッシュの深さのタイル × 波長（WDM）のチャンクに分けて並列に流す。分け方は `fascon regions` に出し、`--emit-strict-fascon` は bind_spe を文のまま書く。",
+   "en": "Written at top level, `@o.bind_spe(@s);` / `@q.bind_spe(@s);` binds from initialization on (static); as a statement inside a function it binds at run time. Quantum: a tile is local store / 16 bytes of amplitudes (the low log2(local store / 16) qubits of a cell); consecutive gates on those bits are fused (gate fusion) and the chunks of the high bits run in parallel on the pool of virtual SPEs with double buffering (256 KiB gives 2^14 amplitudes; QReg<@q, 16> makes 4 chunks). Photonic: dispatch_mvm meshes are split into spatial mode blocks (overlapped by the light cone on both sides) x mesh-depth tiles x wavelength (WDM) chunks and run in parallel. `fascon regions` shows the split, and `--emit-strict-fascon` writes bind_spe as a statement."
+  },
+  "constraints": {
+   "ja": "結べるのは photonic_arena / quantum_arena と spe_arena（qpu_arena は F2730、ほかは F2721 / F2731）。ローカルストアは量子で 32,768 バイト、光で 16,384 バイト以上（F2715）。",
+   "en": "Only photonic_arena / quantum_arena can be bound, to an spe_arena (qpu_arena is F2730, others F2721 / F2731). The local store must be at least 32,768 bytes for quantum and 16,384 bytes for photonic tables (F2715)."
+  },
+  "remedy": {
+   "ja": "",
+   "en": ""
+  },
+  "aliases": [
+   "bind_spe",
+   "自動タイリング",
+   "automatic tiling",
+   "gate fusion",
+   "ゲートフュージョン",
+   "WDM"
+  ]
+ },
+ {
+  "name": "fascon_accel_abi.h",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "光・量子・Cell-SPE の共通プラグイン ABI（C ヘッダ）。コンパイラを改造せずに実機の SDK・シミュレータ・FPGA・分散エンジンをつなぐ",
+   "en": "the common plugin ABI of photonic, quantum and Cell-SPE (a C header); connects device SDKs, simulators, FPGAs and distributed engines without changing the compiler"
+  },
+  "detail": {
+   "ja": "include/fascon_accel_abi.h は 32 バイト固定のコマンド f20_accel_cmd_t（domain = 1 光 / 2 量子 / 3 Cell-SPE、op = 種類 | 番号、ch0 / ch1、param0〜2）と、fascon_accel_plugin_abi_version・fascon_plat_accel_init / flush_batch / release_range / dispatch / poll / wait・fascon_plat_spe_dispatch / poll / wait を決める（版は FASCON_ACCEL_ABI_VERSION = 1）。fascon run の PC の実装は、環境変数 FASCON_PHOTONIC_LIB・FASCON_QPU_LIB・FASCON_SPE_LIB の共有ライブラリ（.so / .dylib / .dll）を実行時に読み込み、版が違うもの・関数が足りないものは理由を出して止まる。雛形は examples/accel_plugin_stub.c、手順は docs/CONTRIBUTING.md。",
+   "en": "include/fascon_accel_abi.h fixes the 32-byte command f20_accel_cmd_t (domain = 1 photonic / 2 quantum / 3 Cell-SPE, op = kind | number, ch0 / ch1, param0 to 2) and fascon_accel_plugin_abi_version, fascon_plat_accel_init / flush_batch / release_range / dispatch / poll / wait and fascon_plat_spe_dispatch / poll / wait (version FASCON_ACCEL_ABI_VERSION = 1). The PC implementation of fascon run loads the shared libraries (.so / .dylib / .dll) named by FASCON_PHOTONIC_LIB, FASCON_QPU_LIB and FASCON_SPE_LIB at run time and stops with the reason when the version differs or functions are missing. The template is examples/accel_plugin_stub.c, the guide docs/CONTRIBUTING.md."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "",
+   "en": ""
+  },
+  "aliases": [
+   "plugin ABI",
+   "プラグイン ABI",
+   "FASCON_PHOTONIC_LIB",
+   "FASCON_QPU_LIB",
+   "FASCON_SPE_LIB",
+   "f20_accel_cmd_t"
+  ]
+ },
+ {
+  "name": "F2710",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "spe_arena の 1 スロットが #[local_store] を超える、ローカルストアの値・容量が範囲外、または存在しない操作",
+   "en": "one slot of an spe_arena exceeds #[local_store], the local store or capacity is out of range, or an operation does not exist"
+  },
+  "detail": {
+   "ja": "spe_arena の要素 1 つ（1 つの塊）は SPE のローカルストアへ丸ごと写して計算するので、`#[local_store(バイト数)]`（省略すると 262,144）以下でなければならない。ローカルストアは 1,024〜16 MiB（16,777,216）バイト、容量（塊の数）は 1〜4096。spe_arena の操作は alloc・free・dispatch・reclaim・reclaim_wait・local_store・len・capacity だけ。",
+   "en": "One element (one chunk) of an spe_arena is copied whole into the local store of an SPE for the computation, so it must be at most `#[local_store(bytes)]` (262,144 when left out). The local store is 1,024 to 16 MiB (16,777,216) bytes, and the capacity (the number of chunks) 1 to 4096. The operations of an spe_arena are alloc, free, dispatch, reclaim, reclaim_wait, local_store, len and capacity only."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "塊を小さく分ける（配列を半分にして塊の数を倍に）か、`#[local_store(..)]` を大きくする（実機の Cell の SPE は 256 KiB）。`fascon regions` で塊とローカルストアの比を確かめる。",
+   "en": "Split the chunk smaller (halve the arrays and double the chunk count) or raise `#[local_store(..)]` (a real Cell SPE has 256 KiB). Check the chunk / local-store ratio with `fascon regions`."
+  },
+  "aliases": [
+   "local_store overflow",
+   "ローカルストアの超過",
+   "spe_arena capacity"
+  ]
+ },
+ {
+  "name": "F2711",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "SpeBuf・SpeFence の誤用（別の表のもの・型違い・spe_arena でない表・for で回す）",
+   "en": "misuse of SpeBuf / SpeFence (another table, the wrong type, a table that is not an spe_arena, iteration with for)"
+  },
+  "detail": {
+   "ja": "`SpeBuf<@s>`・`SpeFence<@s>` は出てきた spe_arena にだけ使える。別の spe_arena のハンドル・引換券を渡した、カーネルの塊の型が spe_arena の要素と違う、spe_arena でない表を `SpeBuf<..>` に書いた（gpu_arena は `GpuBuf<..>`）、`for id in @s` で回そうとした（SPE へ貸し出し中の塊があり、スロットに届くのは移動専用のハンドルだけ）、のどれか。",
+   "en": "`SpeBuf<@s>` and `SpeFence<@s>` work only with the spe_arena they came from. One of: a handle or ticket of another spe_arena was passed, the chunk type of the kernel differs from the element of the spe_arena, a table that is not an spe_arena was named in `SpeBuf<..>` (a gpu_arena takes `GpuBuf<..>`), or `for id in @s` was written (some chunks may be lent to an SPE, and slots are reached only through move-only handles)."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "ハンドルは同じ spe_arena の alloc / reclaim から、引換券は dispatch から取る。全部の塊を回すときは、ハンドルを Option の配列（アリーナの要素の中でもよい）に持って順に dispatch する。",
+   "en": "Take handles from alloc / reclaim of the same spe_arena and tickets from its dispatch. To visit every chunk, keep the handles in an array of Options (an arena element is fine) and dispatch them one by one."
+  },
+  "aliases": [
+   "SpeBuf misuse",
+   "SpeFence misuse",
+   "spe_arena for"
+  ]
+ },
+ {
+  "name": "F2712",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "#[spe_kernel] のカーネルがローカルストアの外に触れる（ヒープ・ほかのアリーナ・I/O・システムコール）か、形が違う",
+   "en": "an #[spe_kernel] kernel touches something outside its local store (heap, other arenas, I/O, syscalls) or has the wrong shape"
+  },
+  "detail": {
+   "ja": "SPE は自分のローカルストアしか読み書きできないので、カーネルは `fn k(chunk: &mut 要素, arg: 整数か浮動小数点数)`（arg は省略可、戻り値なし）の形で、塊と引数と定数だけを使う純粋な計算でなければならない。アリーナ・own・own_alloc・ヒープ・I/O・volatile・critical / atomic / rcu_read・catch_fault・定数でない static・関数の値・extern \"C\"・純粋でない関数の呼び出し・純粋でない組み込みは使えない。dispatch の 1 つ目が #[spe_kernel] の付いた関数でない場合もこの番号。",
+   "en": "An SPE reads and writes only its own local store, so a kernel must have the shape `fn k(chunk: &mut Element, arg: integer or float)` (arg may be left out; no result) and be a pure computation that uses only the chunk, the argument and constants. Arenas, own, own_alloc, the heap, I/O, volatile, critical / atomic / rcu_read, catch_fault, non-constant statics, function values, extern \"C\", calls to impure functions and impure builtins are not allowed. The same code covers a first argument of dispatch that is not a function marked #[spe_kernel]."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "カーネルに要る値は塊の中（構造体のフィールド）か引数で渡す。I/O・確保・ほかの表の読み書きは、dispatch の前後に PPE（呼んだコア）で行う。",
+   "en": "Put the values a kernel needs into the chunk (struct fields) or the argument. Do I/O, allocation and work on other tables on the PPE (the calling core) before or after dispatch."
+  },
+  "aliases": [
+   "spe_kernel purity",
+   "カーネルの純粋さ",
+   "spe_kernel shape"
+  ]
+ },
+ {
+  "name": "F2713",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "`--spe=off` なのに spe_arena を使っている（警告）",
+   "en": "an spe_arena is used with `--spe=off` (warning)"
+  },
+  "detail": {
+   "ja": "`--spe=off`（FASCON_SPE=off）では SPE にも仮想 SPE の溜まりにも出さない。スタブ: dispatch は呼んだコアがメインメモリの上でカーネルをその場で走らせ、すぐ完了する。生成 C は fascon_plat_spe_* を呼ばない。",
+   "en": "With `--spe=off` (FASCON_SPE=off) nothing goes to an SPE or to the pool of virtual SPEs. A stub runs: dispatch runs the kernel in place in main memory on the calling core and completes at once. The generated C calls no fascon_plat_spe_* hook."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "SPE で並列に流したいときは `--spe=off` を外す。スタブで動かすのが意図どおり（CI など）なら spe_arena に `#[allow(spe_stub)]` を付ける。",
+   "en": "Drop `--spe=off` to run in parallel on SPEs; if running on the stub is intended (CI, say), put `#[allow(spe_stub)]` on the spe_arena."
+  },
+  "aliases": [
+   "--spe=off warning",
+   "allow(spe_stub)"
+  ]
+ },
+ {
+  "name": "F2714",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "spe_arena の要素が POD でない（own・Id・参照・ハンドル・Option などを含む）",
+   "en": "the element of an spe_arena is not plain old data (it holds own, Id, references, handles, Option and the like)"
+  },
+  "detail": {
+   "ja": "塊はローカルストアへビットのまま写す（DMA）ので、要素は整数・浮動小数点数・bool と、その配列・構造体だけでできていなければならない。own（ヒープ）・Id（世代つきの番号）・参照・GpuBuf / SpeBuf / Qubit などのハンドル・Option・Str は、写した先で意味を失うか、二重の持ち主を作る。",
+   "en": "A chunk is copied bit for bit into a local store (DMA), so the element must consist of integers, floats, bools and arrays / structs of them only. own (heap), Id (generation-tagged numbers), references, handles such as GpuBuf / SpeBuf / Qubit, Option and Str would lose their meaning in the copy or create two owners."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "ほかの表とのつながりは整数の添字で持ち、PPE で引き直す。",
+   "en": "Keep links to other tables as integer indices and resolve them again on the PPE."
+  },
+  "aliases": [
+   "spe_arena POD",
+   "spe_arena element"
+  ]
+ },
+ {
+  "name": "F2715",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "bind_spe の spe_arena のローカルストアが、最小のタイルを持てないほど小さい",
+   "en": "the local store of the spe_arena given to bind_spe is too small for the minimum tile"
+  },
+  "detail": {
+   "ja": "自動タイリングは 1 つのタイルをローカルストアへ写して計算する。量子は 2,048 振幅（32,768 バイト = 下位 11 量子ビット）、光は 1,024 振幅（16,384 バイト）が最小のタイル。それより小さい `#[local_store(..)]` の spe_arena は bind_spe に渡せない。",
+   "en": "Automatic tiling copies one tile into a local store for the computation. The minimum tile is 2,048 amplitudes for quantum (32,768 bytes = the low 11 qubits) and 1,024 amplitudes for photonic tables (16,384 bytes); an spe_arena with a smaller `#[local_store(..)]` cannot be given to bind_spe."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "`#[local_store(..)]` を 32,768（光は 16,384）以上にする（Cell の SPE と同じ 262,144 がおすすめ）。",
+   "en": "Raise `#[local_store(..)]` to at least 32,768 (16,384 for photonic tables); 262,144, as on a Cell SPE, is recommended."
+  },
+  "aliases": [
+   "bind_spe tile",
+   "minimum tile",
+   "最小タイル"
+  ]
+ },
+ {
+  "name": "F2720",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "photonic_arena・光バスの容量・幅が範囲外、または存在しない光学操作・素子",
+   "en": "a capacity or width of a photonic_arena or optical bus out of range, or an optical operation or element that does not exist"
+  },
+  "detail": {
+   "ja": "photonic_arena の容量（光モードの数）は 1〜4096、光バス `OptBus<@o, N>` の N は 1〜64（detect_bus が u64 で返すため）で、表の容量以下。光学操作は alloc・alloc_bus・photon_detect・homodyne・detect_bus・quench・quench_bus・dispatch_mvm・reclaim・reclaim_wait・bind_spe・len・capacity と、素子 phase_shift・displace・single_photon・beam_splitter・mzi・elem1・elem2（光バスには `_at`）だけ。elem1 / elem2 の番号が定数なら組み込みの番号（elem1 は 1〜3、elem2 は 1〜2。128〜255 はプラグインのもの）でなければならない。",
+   "en": "The capacity of a photonic_arena (the number of optical modes) is 1 to 4096, and the N of an optical bus `OptBus<@o, N>` is 1 to 64 (detect_bus returns a u64) and at most the table capacity. The optical operations are alloc, alloc_bus, photon_detect, homodyne, detect_bus, quench, quench_bus, dispatch_mvm, reclaim, reclaim_wait, bind_spe, len and capacity, plus the elements phase_shift, displace, single_photon, beam_splitter, mzi, elem1 and elem2 (`_at` on a bus). A constant elem1 / elem2 number must be a built-in one (1 to 3 for elem1, 1 to 2 for elem2; 128 to 255 belong to plugins)."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "容量・幅を範囲に収める。64 本を超える光バスは分けて検出する。素子の名前は上の一覧から選ぶ。",
+   "en": "Keep capacities and widths in range, detect buses of more than 64 modes in parts, and pick element names from the list above."
+  },
+  "aliases": [
+   "photonic_arena capacity",
+   "OptBus width",
+   "unknown optical element"
+  ]
+ },
+ {
+  "name": "F2721",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "光モード・光バス・引換券の誤用（別の表のもの・型違い・photonic_arena でない表・for・添字）",
+   "en": "misuse of optical modes, buses and tickets (another table, the wrong type, a table that is not a photonic_arena, for, indexing)"
+  },
+  "detail": {
+   "ja": "`OptMode<@o>`・`OptBus<@o, N>`・`OptFence<@o>` は出てきた photonic_arena にだけ使える。別の photonic_arena のハンドルを素子・検出に渡した、1 本の操作に光バスを（光バスの操作に 1 本を）渡した、ふつうの表を `OptMode<..>` に書いた、photonic_arena に `Qubit<..>` を書いた、for で回した、`@o[h]` で読み書きしようとした（光の状態は検出でしか取り出せない）、bind_spe に spe_arena でないものを渡した・2 回結んだ、のどれか。",
+   "en": "`OptMode<@o>`, `OptBus<@o, N>` and `OptFence<@o>` work only with the photonic_arena they came from. One of: a handle of another photonic_arena passed to an element or a detection, a bus passed to an operation for one mode (or one mode to a bus operation), an ordinary table named in `OptMode<..>`, `Qubit<..>` written for a photonic_arena, iteration with for, `@o[h]` used to read or write (the state of light comes out only through detection), or bind_spe given something other than an spe_arena or bound twice."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "光モードは alloc、光バスは alloc_bus、引換券は dispatch_mvm から取る。光バスの各モードには `_at` の素子を使う。",
+   "en": "Optical modes come from alloc, buses from alloc_bus and tickets from dispatch_mvm; use the `_at` elements on the modes of a bus."
+  },
+  "aliases": [
+   "OptMode misuse",
+   "OptBus misuse",
+   "photonic_arena for"
+  ]
+ },
+ {
+  "name": "F2722",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "光モード・光バスを #[wire] / #[stable_abi] / #[secret]・共有の表・gc_arena・bump_arena・static に保存しようとした",
+   "en": "an optical mode or bus stored in #[wire] / #[stable_abi] / #[secret], a shared table, gc_arena, bump_arena or a static"
+  },
+  "detail": {
+   "ja": "光モードのハンドルは移動専用で、持ち主は 1 つでなければならない（光の量子状態は複製できない）。ワイヤ形式・安定 ABI・秘密の値・全コアの共有の表・GC・バンプの表・static に置くと、そこを通して 2 か所から同じモードに届き、移動の検査が追えなくなる。",
+   "en": "An optical-mode handle is move-only and must have exactly one owner (the quantum state of light cannot be copied). Wire formats, the stable ABI, secret values, tables shared by every core, the GC, bump tables and statics would let two places reach the same mode, and the move checker could no longer follow it."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "光モードはローカル・引数・戻り値（と、その Option・配列）に持ち、保存するのは検出した数（u32 / u64 / f64）にする。",
+   "en": "Keep optical modes in locals, parameters and return values (and Options / arrays of them), and store the detected numbers (u32 / u64 / f64)."
+  },
+  "aliases": [
+   "OptMode stored",
+   "optical mode field"
+  ]
+ },
+ {
+  "name": "F2723",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "`--photonic=off` なのに photonic_arena を使っている（警告）",
+   "en": "a photonic_arena is used with `--photonic=off` (warning)"
+  },
+  "detail": {
+   "ja": "`--photonic=off`（FASCON_PHOTONIC=off）では光の装置にもシミュレータにも出さない。スタブ: 素子は何もせず、検出はいつも 0、dispatch_mvm は登録したメッシュを呼んだコアでスタブの上でその場で走らせる。生成 C は fascon_plat_accel_* を呼ばない。",
+   "en": "With `--photonic=off` (FASCON_PHOTONIC=off) nothing goes to a photonic device or the simulator. A stub runs: elements do nothing, detections always give 0, and dispatch_mvm runs the registered mesh in place on the calling core, on the stub. The generated C calls no fascon_plat_accel_* hook."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "光の結果が要るときは `--photonic=off` を外す。スタブが意図どおり（CI など）なら photonic_arena に `#[allow(photonic_stub)]` を付ける。",
+   "en": "Drop `--photonic=off` when you need optical results; if the stub is intended (CI, say), put `#[allow(photonic_stub)]` on the photonic_arena."
+  },
+  "aliases": [
+   "--photonic=off warning",
+   "allow(photonic_stub)"
+  ]
+ },
+ {
+  "name": "F2724",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "光モード・光バスが検出も遮断もされずに有効範囲を出て、自動的に遮断された（警告）",
+   "en": "an optical mode or bus left its scope without detection or quench and was quenched automatically (warning)"
+  },
+  "detail": {
+   "ja": "`OptMode<@o>`・`OptBus<@o, N>` を持つローカル・引数が、どれかの道で photon_detect / homodyne / detect_bus・quench / quench_bus も受け渡しもされずに有効範囲を出る（関数・ブロックの終わり、早い return、break、continue、if の片方の枝だけで検出、代入での置き換え、文の値として捨てる）。流れの解析は道ごとに「まだ持っているかもしれない」を合流で和にして見つけ、出口で真空へ戻してチャネルを返す（リークなし）が、読まなかった光の状態は失われる。警告は宣言の場所に出し、出口は注記で示す。",
+   "en": "A local or parameter holding an `OptMode<@o>` or `OptBus<@o, N>` leaves its scope on some path without photon_detect / homodyne / detect_bus, quench / quench_bus or a hand-off (the end of a function or block, an early return, break, continue, detection in only one branch of an if, replacement by assignment, or a statement value thrown away). Flow analysis finds the paths that may still hold it (the union at joins) and quenches the modes at the exit, returning the channels (no leak), but the unread state of light is lost. The warning is reported at the declaration and the exit in a note."
+  },
+  "constraints": {
+   "ja": "Option<OptMode<..>> の場所と到達しないコードには出さない。",
+   "en": "Not reported for Option<OptMode<..>> places or in unreachable code."
+  },
+  "remedy": {
+   "ja": "結果が要るなら出る前に検出する。要らないなら出る前に `@o.quench(m)`（光バスは `@o.quench_bus(b)`）と書く（クイックフィックスが入れる）。",
+   "en": "Detect before leaving when the result is needed; otherwise write `@o.quench(m)` (`@o.quench_bus(b)` for a bus) before leaving (a quick fix inserts it)."
+  },
+  "aliases": [
+   "optical mode dropped",
+   "auto quench",
+   "自動の遮断"
+  ]
+ },
+ {
+  "name": "F2725",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "光バスの 2 入力の素子で、2 つの添字が同じ定数・同じ変数",
+   "en": "a two-input element on an optical bus whose two indices are the same constant or the same variable"
+  },
+  "detail": {
+   "ja": "`@o.beam_splitter_at(&mut bus, i, i, θ, φ)` のように、光バスの 2 入力の素子（beam_splitter_at・mzi_at・elem2_at）が同じモードを 2 回指す。1 本のモードどうしなら同じ変数を 2 回 `&mut` で借りる F0499 になるが、光バスは 1 つの `&mut` の中で添字で指すので、ここで止める。自分自身との干渉は 2 入力 2 出力の素子にならない。添字が実行時に同じになったときは、パニック 0x0015 で安全に止まる（装置へは送られない）。",
+   "en": "As in `@o.beam_splitter_at(&mut bus, i, i, θ, φ)`, a two-input element on a bus (beam_splitter_at, mzi_at, elem2_at) picks one mode twice. With single modes the same variable borrowed `&mut` twice is F0499, but a bus picks modes by index inside one `&mut`, so this stops it. Interference with itself is no two-in, two-out element. When the indices happen to be equal at run time, the run stops safely with panic 0x0015 (nothing goes to the device)."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "2 つの添字を別々にする（隣どうしなら `i, i + 1`）。",
+   "en": "Use two different indices (`i, i + 1` for neighbours)."
+  },
+  "aliases": [
+   "same optical mode",
+   "bus self element",
+   "同じ光モード"
   ]
  },
  {
@@ -5609,6 +6280,60 @@
   "aliases": [
    "topology",
    "no_smt violation"
+  ]
+ },
+ {
+  "name": "F3910",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "--target hpc: 計算コアから届く関数が光・量子の表の操作をする（警告）",
+   "en": "--target hpc: a function reachable from a compute core works on a photonic or quantum table (warning)"
+  },
+  "detail": {
+   "ja": "--target hpc では計算コアは計算だけを受け持ち、装置とのやり取り（I/O）は管理コアに任せる。photonic_arena / quantum_arena の操作は装置の層（fascon_plat_accel_*）へのコマンドの送信なので、計算コアのルートから届く関数の中にあると警告する（F3901 の I/O と同じ考え）。計算コアから光・量子の装置を直接動かす設計なら、その関数に `#[allow(hpc_io)]` を付けて外す。",
+   "en": "Under --target hpc compute cores only compute and leave talking to devices (I/O) to the management core. Operations of a photonic_arena / quantum_arena send commands to the device layer (fascon_plat_accel_*), so they are reported when they sit in a function reachable from a compute root (the same idea as F3901 for I/O). When compute cores are meant to drive the photonic / quantum device directly, put `#[allow(hpc_io)]` on that function."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "光・量子の操作を管理コア（main と、そこから spawn_on したもの）へ移すか、意図どおりなら関数に `#[allow(hpc_io)]` を付ける。",
+   "en": "Move photonic / quantum work to the management core (main and what it spawns there), or put `#[allow(hpc_io)]` on the function when it is intended."
+  },
+  "aliases": [
+   "hpc accel",
+   "compute core accel"
+  ]
+ },
+ {
+  "name": "F3911",
+  "category": {
+   "ja": "Cell・光・量子の拡張（1.0・2026-12）",
+   "en": "Cell, photonic and quantum extensions (1.0, 2026-12)"
+  },
+  "summary": {
+   "ja": "critical・irq・rcu_read・atomic の中でのバッチフラッシュ・reclaim_wait（光・量子・Cell-SPE）",
+   "en": "a batch flush or reclaim_wait inside critical, irq, rcu_read or atomic (photonic, quantum, Cell-SPE)"
+  },
+  "detail": {
+   "ja": "measure・measure_reg・reset_reg・photon_detect・homodyne・detect_bus・dispatch・dispatch_mvm・reclaim_wait（spe_arena の dispatch・reclaim_wait も）はコマンドの列を装置へ送るか、終わるまで待つ。割り込みを止めた区間（critical・irq の本体と、そこから届く関数）・rcu_read・atomic の中で行うと、装置の応答の時間だけほかの仕事を止め、待ちは眠り（Sleep 効果）になりうる。どのターゲットでも拒否する。",
+   "en": "measure, measure_reg, reset_reg, photon_detect, homodyne, detect_bus, dispatch, dispatch_mvm and reclaim_wait (the dispatch and reclaim_wait of an spe_arena too) send the command queue to a device or wait for it. Inside sections that mask interrupts (critical, irq bodies and the functions they reach), rcu_read or atomic, they would hold everything else for the time the device takes, and a wait may sleep (the Sleep effect). Rejected on every target."
+  },
+  "constraints": {
+   "ja": "",
+   "en": ""
+  },
+  "remedy": {
+   "ja": "素子・ゲートだけを区間の中に置き（列に積むだけ）、読み出し・待ちは区間の外で行う。",
+   "en": "Keep only elements and gates inside the section (they are just queued) and do reads and waits outside it."
+  },
+  "aliases": [
+   "accel flush in critical",
+   "reclaim_wait in irq"
   ]
  }
 ]

@@ -1,0 +1,12 @@
+// expect: F2710
+// ローカルストアは 1,024〜16 MiB / the local store is 1,024 bytes to 16 MiB
+#[wire(le)]
+struct C {
+    v: [f64; 16],
+}
+#[local_store(512)]
+spe_arena @spe: C[4];
+
+fn main() {
+    print_int(@spe.capacity() as i64);
+}

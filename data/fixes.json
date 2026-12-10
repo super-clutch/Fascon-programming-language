@@ -120,7 +120,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_line",
   "pattern": "Qubit[{n}]",
   "replace": "Qubit[64]",
@@ -130,7 +130,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_span",
   "pattern": "cnot",
   "replace": "cx",
@@ -140,7 +140,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_span",
   "pattern": "hadamard",
   "replace": "h",
@@ -150,7 +150,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_span",
   "pattern": "phase",
   "replace": "p",
@@ -160,7 +160,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_span",
   "pattern": "cphase",
   "replace": "cp",
@@ -170,7 +170,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "kind": "replace_in_span",
   "pattern": "free",
   "replace": "reset",
@@ -180,7 +180,7 @@
   }
  },
  {
-  "code": "F2711",
+  "code": "F2731",
   "kind": "replace_in_span",
   "pattern": "Qubit<{x}>",
   "replace": "Id<{x}>",
@@ -190,7 +190,7 @@
   }
  },
  {
-  "code": "F2712",
+  "code": "F2732",
   "kind": "replace_in_line",
   "pattern": "Qubit<{x}>",
   "replace": "u8",
@@ -200,7 +200,7 @@
   }
  },
  {
-  "code": "F2713",
+  "code": "F2733",
   "kind": "prefix_line_token",
   "token": "qpu_arena",
   "insert": "#[allow(qpu_stub)] ",
@@ -210,7 +210,7 @@
   }
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "insert_at_note",
   "pattern": "let {v} = {x}.alloc()",
   "insert": "{x}.reset({v});",
@@ -223,7 +223,7 @@
   ]
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "insert_at_note",
   "pattern": "let {v}: {t} = {x}.alloc()",
   "insert": "{x}.reset({v});",
@@ -236,7 +236,7 @@
   ]
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "insert_at_note",
   "pattern": "let {v} = {x}.alloc_reg(",
   "insert": "{x}.reset_reg({v});",
@@ -249,7 +249,7 @@
   ]
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "insert_at_note",
   "pattern": "let {v}: {t} = {x}.alloc_reg(",
   "insert": "{x}.reset_reg({v});",
@@ -262,7 +262,7 @@
   ]
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "insert_at_note",
   "pattern": "Some({v}) = {x}.alloc()",
   "insert": "{x}.reset({v});",
@@ -275,7 +275,7 @@
   ]
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "kind": "replace_in_span",
   "pattern": "{x}.alloc().unwrap()",
   "replace": "{x}.reset({x}.alloc().unwrap())",
@@ -285,7 +285,7 @@
   }
  },
  {
-  "code": "F2715",
+  "code": "F2735",
   "kind": "replace_in_span",
   "pattern": "{a}, {b}",
   "replace": "{a}, {b} + 1",
@@ -341,6 +341,128 @@
   "title": {
    "ja": "全要素を読み `select` で選ぶ定数時間の表引きにする（範囲外の添字は異常で止まらず、先頭の要素になる）",
    "en": "Make it a constant-time lookup that reads every element and picks with `select` (an out-of-range index no longer faults; it reads as the first element)"
+  }
+ },
+ {
+  "code": "F2713",
+  "kind": "prefix_line_token",
+  "token": "spe_arena",
+  "insert": "#[allow(spe_stub)] ",
+  "title": {
+   "ja": "スタブで動かすのが意図どおりなら `#[allow(spe_stub)]` を付ける",
+   "en": "If running on the stub is intended, mark it `#[allow(spe_stub)]`"
+  }
+ },
+ {
+  "code": "F2723",
+  "kind": "prefix_line_token",
+  "token": "photonic_arena",
+  "insert": "#[allow(photonic_stub)] ",
+  "title": {
+   "ja": "スタブで動かすのが意図どおりなら `#[allow(photonic_stub)]` を付ける",
+   "en": "If running on the stub is intended, mark it `#[allow(photonic_stub)]`"
+  }
+ },
+ {
+  "code": "F2733",
+  "kind": "prefix_line_token",
+  "token": "quantum_arena",
+  "insert": "#[allow(quantum_stub)] ",
+  "title": {
+   "ja": "スタブで動かすのが意図どおりなら `#[allow(quantum_stub)]` を付ける",
+   "en": "If running on the stub is intended, mark it `#[allow(quantum_stub)]`"
+  }
+ },
+ {
+  "code": "F2724",
+  "kind": "insert_at_note",
+  "pattern": "let {v} = {x}.alloc()",
+  "insert": "{x}.quench({v});",
+  "title": {
+   "ja": "有効範囲の出口の前で quench する（検出した結果が要らないとき）",
+   "en": "Quench it before the scope exit (when the result is not needed)"
+  },
+  "ident": [
+   "v"
+  ]
+ },
+ {
+  "code": "F2724",
+  "kind": "insert_at_note",
+  "pattern": "let {v}: {t} = {x}.alloc()",
+  "insert": "{x}.quench({v});",
+  "title": {
+   "ja": "有効範囲の出口の前で quench する（検出した結果が要らないとき）",
+   "en": "Quench it before the scope exit (when the result is not needed)"
+  },
+  "ident": [
+   "v"
+  ]
+ },
+ {
+  "code": "F2724",
+  "kind": "insert_at_note",
+  "pattern": "let {v} = {x}.alloc_bus(",
+  "insert": "{x}.quench_bus({v});",
+  "title": {
+   "ja": "有効範囲の出口の前で quench_bus する",
+   "en": "Quench the bus before the scope exit"
+  },
+  "ident": [
+   "v"
+  ]
+ },
+ {
+  "code": "F2724",
+  "kind": "insert_at_note",
+  "pattern": "let {v}: {t} = {x}.alloc_bus(",
+  "insert": "{x}.quench_bus({v});",
+  "title": {
+   "ja": "有効範囲の出口の前で quench_bus する",
+   "en": "Quench the bus before the scope exit"
+  },
+  "ident": [
+   "v"
+  ]
+ },
+ {
+  "code": "F2725",
+  "kind": "replace_in_span",
+  "pattern": "{a}, {b}",
+  "replace": "{a}, {b} + 1",
+  "title": {
+   "ja": "2 つ目のモードを次のモード（+ 1）にする",
+   "en": "Use the next mode (+ 1) as the second one"
+  }
+ },
+ {
+  "code": "F2910",
+  "kind": "replace_in_span",
+  "pattern": "u8",
+  "replace": "&mut u8",
+  "title": {
+   "ja": "状態を `&mut` で受ける（next が書き換える）",
+   "en": "Take the state by `&mut` (next writes it)"
+  }
+ },
+ {
+  "code": "F2910",
+  "kind": "replace_in_span",
+  "pattern": "u16",
+  "replace": "&mut u16",
+  "title": {
+   "ja": "状態を `&mut` で受ける（next が書き換える）",
+   "en": "Take the state by `&mut` (next writes it)"
+  }
+ },
+ {
+  "code": "F2910",
+  "kind": "replace_in_span",
+  "pattern": "u32",
+  "replace": "&mut u32",
+  "title": {
+   "ja": "状態を `&mut` で受ける（next が書き換える）",
+   "en": "Take the state by `&mut` (next writes it)"
   }
  }
 ]

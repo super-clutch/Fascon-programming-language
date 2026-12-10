@@ -1,0 +1,13 @@
+// expect: F2910
+// u8 の状態の 255 は完了の状態（done() が書く値）なので、ステップの番号にはできない（u16 の状態にする）
+// 255 is the done state of a u8 state (the value done() writes), so it cannot be a step number (use a u16 state)
+seq count(st: &mut u8) -> bool {
+    0 => {
+        done();
+    }
+    255 => {
+        done();
+    }
+}
+
+fn main() {}

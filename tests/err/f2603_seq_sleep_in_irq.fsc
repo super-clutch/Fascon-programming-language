@@ -1,0 +1,43 @@
+// expect: F2603
+// seq の効果は全ステップの和: ステップ 1 の reclaim_wait（Sleep）が、割り込みから呼ぶ seq 全体の効果になる
+// the effect of a seq is the union of its steps: reclaim_wait (Sleep) in step 1 becomes the effect of the whole seq,
+// which an interrupt handler calls
+struct Particle {
+    x: f32,
+    steps: u32,
+}
+gpu_arena @gpu: Particle[8];
+
+struct GJob {
+    step: u8,
+    f: Option<GpuFence<@gpu>>,
+}
+arena @jobs: GJob[4];
+
+seq wait_job(id: Id<@jobs>) -> bool {
+    0 => {
+        if let Some(h) = @gpu.alloc(Particle { x: 1.0, steps: 0 }) {
+            @jobs[id].f = Some(@gpu.dispatch(1, 1, 1, h));
+            next(1);
+        }
+    }
+    1 => {
+        if let Some(f) = @jobs[id].f {
+            if let Some(h) = @gpu.reclaim_wait(f) {
+                @gpu.free(h);
+            }
+        }
+        done();
+    }
+}
+
+irq tick at 30 {
+    for id in @jobs {
+        wait_job(id);
+    }
+}
+
+fn main() {
+    let id = @jobs.alloc(GJob { step: 0, f: None }).unwrap();
+    print_int(@jobs[id].step as i64);
+}

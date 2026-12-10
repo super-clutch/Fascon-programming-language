@@ -1,0 +1,7 @@
+// expect: F2730
+// quantum_arena の容量は 1〜4096 / a quantum_arena holds 1 to 4096 qubits
+quantum_arena @qpu: 5000;
+
+fn main() {
+    print_int(0);
+}

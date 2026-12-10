@@ -1,0 +1,22 @@
+// expect: F2913
+// fascon-test: warning
+// ステップ 5 にはどの next も来ない（ステップ 0 から届かない）: 消し忘れか、つなぎ忘れ
+// no next leads to step 5 (not reached from step 0): a leftover, or a missing transition
+seq flow(st: &mut u8) -> bool {
+    0 => {
+        next(1);
+    }
+    1 => {
+        done();
+    }
+    5 => {
+        next(1);
+    }
+}
+
+fn main() {
+    let mut s = 0u8;
+    while !flow(&mut s) {
+    }
+    print_int(s as i64);
+}

@@ -419,7 +419,7 @@ pub fn build_user_x86_64(c_file: &Path, out_dir: &Path, name: &str, base: u64, s
 
 /// 生成 C がマルチコア（`#define FASCON2_SMP 1`）か / whether the generated C is multi-core
 pub fn is_smp_c(c_file: &Path) -> bool {
-    std::fs::read_to_string(c_file).map_or(false, |t| t.lines().take(40).any(|l| l.starts_with("#define FASCON2_SMP 1")))
+    std::fs::read_to_string(c_file).map_or(false, |t| t.lines().take(80).any(|l| l.starts_with("#define FASCON2_SMP 1")))
 }
 
 /// 生成 C の先頭にあるプロファイルの #define（`--target rtos` / `--target generic-os`）を、BSP・プラットフォーム層の翻訳にも
@@ -427,10 +427,13 @@ pub fn is_smp_c(c_file: &Path) -> bool {
 /// turn the profile #defines at the top of the generated C (`--target rtos` / `--target generic-os`) into -D flags for the
 /// BSP and platform-layer translation units too (so the ABI, such as the Id width, matches); empty for Classic programs
 pub fn profile_defs(c_file: &Path) -> Vec<String> {
-    const KEYS: [&str; 12] = ["FASCON2_RTOS", "FASCON2_GENERIC_OS", "FASCON2_ID64", "FASCON2_UNIVERSAL", "FASCON2_BOARD", "FASCON2_GC", "FASCON2_GPU", "FASCON2_GPU_OFF", "FASCON2_HPC", "FASCON2_CRYPTO", "FASCON2_QPU", "FASCON2_QPU_OFF"];
+    const KEYS: [&str; 19] = [
+        "FASCON2_RTOS", "FASCON2_GENERIC_OS", "FASCON2_ID64", "FASCON2_UNIVERSAL", "FASCON2_BOARD", "FASCON2_GC", "FASCON2_GPU", "FASCON2_GPU_OFF", "FASCON2_HPC", "FASCON2_CRYPTO", "FASCON2_QPU", "FASCON2_QPU_OFF",
+        "FASCON2_SPE", "FASCON2_SPE_OFF", "FASCON2_ACCEL", "FASCON2_PHOTONIC", "FASCON2_PHOTONIC_OFF", "FASCON2_QUANTUM", "FASCON2_QUANTUM_OFF",
+    ];
     let mut out = Vec::new();
     if let Ok(t) = std::fs::read_to_string(c_file) {
-        for l in t.lines().take(40) {
+        for l in t.lines().take(80) {
             for k in KEYS {
                 if l.starts_with(&format!("#define {} 1", k)) {
                     out.push(format!("-D{}=1", k));
@@ -540,6 +543,16 @@ pub fn is_qpu_c(c_file: &Path) -> bool {
     d.iter().any(|x| x == "-DFASCON2_QPU=1") && !d.iter().any(|x| x == "-DFASCON2_QPU_OFF=1")
 }
 
+/// 生成 C が spe_arena・photonic_arena・quantum_arena を使い、PC の実装（仮想 SPE の溜まり・光と量子のエンジン）へ出すか
+/// （ワーカースレッドとプラグインの dlopen: -pthread と -ldl が要る）
+/// whether the generated C uses spe_arena / photonic_arena / quantum_arena and goes to the PC implementation (the
+/// virtual-SPE pool, the photonic and quantum engines; worker threads and plugin dlopen: -pthread and -ldl are needed)
+pub fn is_accel_c(c_file: &Path) -> bool {
+    let d = profile_defs(c_file);
+    let on = |k: &str| d.iter().any(|x| *x == format!("-D{}=1", k));
+    (on("FASCON2_SPE") && !on("FASCON2_SPE_OFF")) || (on("FASCON2_PHOTONIC") && !on("FASCON2_PHOTONIC_OFF")) || (on("FASCON2_QUANTUM") && !on("FASCON2_QUANTUM_OFF"))
+}
+
 /// `fascon run` の 32 ビットの実行の仕方: (C コンパイラ, 足すフラグ, 実行する前置き（qemu-arm など）)。i686 は PC の cc -m32
 /// をそのまま、armv7 は arm-linux-gnueabihf-gcc か clang（--target=arm-linux-gnueabihf、静的リンク）で作り、ARM でない PC
 /// では qemu-arm で動かす。M プロファイル・RV32 はベアメタルなので fascon run の対象外
@@ -644,6 +657,7 @@ pub fn build_host_as(c_file: &Path, out_dir: &Path, name: &str, lang: Lang, nati
     let smp = is_smp_c(c_file);
     let gpu = is_gpu_c(c_file);
     let qpu = is_qpu_c(c_file);
+    let accel = is_accel_c(c_file);
     // i686 の 64 ビットのアトミック: clang は 4 バイトに揃った uint64_t への不可分操作を libatomic の呼び出しにする（GCC は
     // CMPXCHG8B で済ませる）ので、32 ビットの libatomic があれば最後にリンクする
     // 64-bit atomics on i686: clang turns atomic operations on 4-byte-aligned uint64_t into libatomic calls (GCC inlines
@@ -661,9 +675,9 @@ pub fn build_host_as(c_file: &Path, out_dir: &Path, name: &str, lang: Lang, nati
                 c.arg("-pthread");
             }
         }
-        // GPU の真似・QPU の回路のバッチ実行のワーカースレッド / the worker threads of the GPU emulation and of batch QPU
-        // circuit runs
-        if (gpu || qpu) && !smp && !cfg!(windows) {
+        // GPU の真似・QPU の回路のバッチ実行・仮想 SPE と光・量子のエンジンのワーカースレッド / the worker threads of the GPU
+        // emulation, of batch QPU circuit runs, and of the virtual SPEs and the photonic / quantum engines
+        if (gpu || qpu || accel) && !smp && !cfg!(windows) {
             c.arg("-pthread");
         }
         c.args(profile_defs(c_file));
@@ -679,10 +693,11 @@ pub fn build_host_as(c_file: &Path, out_dir: &Path, name: &str, lang: Lang, nati
         }
         run_cmd(&mut c, "cc")
     };
-    // QPU の FASCON_QPU_LIB は dlopen を使う: glibc 2.34 より前の Linux では libdl が別なので、-ldl を付けた組も試す
-    // FASCON_QPU_LIB of the QPU emulation uses dlopen: on Linux with glibc older than 2.34 libdl is separate, so sets with
-    // -ldl are tried as well
-    if qpu && cfg!(target_os = "linux") {
+    // QPU の FASCON_QPU_LIB と、光・量子・SPE のプラグイン（FASCON_PHOTONIC_LIB / FASCON_SPE_LIB）は dlopen を使う: glibc 2.34
+    // より前の Linux では libdl が別なので、-ldl を付けた組も試す
+    // FASCON_QPU_LIB of the QPU emulation and the photonic / quantum / SPE plugins (FASCON_PHOTONIC_LIB / FASCON_SPE_LIB) use
+    // dlopen: on Linux with glibc older than 2.34 libdl is separate, so sets with -ldl are tried as well
+    if (qpu || accel) && cfg!(target_os = "linux") {
         tries = tries.into_iter().flat_map(|t| {
             let mut with = t.clone();
             with.push("-ldl");

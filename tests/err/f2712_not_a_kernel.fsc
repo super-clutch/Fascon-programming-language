@@ -1,0 +1,19 @@
+// expect: F2712
+// dispatch に #[spe_kernel] の付いていない関数を渡した / dispatch given a function without #[spe_kernel]
+#[wire(le)]
+struct C {
+    v: [f64; 16],
+}
+#[local_store(262144)]
+spe_arena @spe: C[4];
+
+fn plain(c: &mut C, k: u64) {
+    c.v[0] = k as f64;
+}
+
+fn main() {
+    let h = @spe.alloc(C { v: [0.0; 16] }).unwrap();
+    let f = @spe.dispatch(plain, 1, h);
+    let back = @spe.reclaim_wait(f).unwrap();
+    @spe.free(back);
+}

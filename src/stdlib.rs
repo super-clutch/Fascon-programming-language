@@ -31,4 +31,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("crypto/ml_dsa", include_str!("../lib/crypto/ml_dsa.fsc")),
     ("crypto/hybrid_kem", include_str!("../lib/crypto/hybrid_kem.fsc")),
     ("crypto/ffi_bridge", include_str!("../lib/crypto/ffi_bridge.fsc")),
+    ("photonic/mesh", include_str!("../lib/photonic/mesh.fsc")),
+    ("photonic/cell_mesh", include_str!("../lib/photonic/cell_mesh.fsc")),
+    ("quantum/bell_qft", include_str!("../lib/quantum/bell_qft.fsc")),
+    ("quantum/cell_statevec", include_str!("../lib/quantum/cell_statevec.fsc")),
 ];

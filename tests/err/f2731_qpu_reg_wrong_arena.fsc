@@ -1,0 +1,10 @@
+// expect: F2731
+// 別の qpu_arena のレジスタにゲートを掛けている（別の QPU の量子ビットはもつれさせられない）
+// a gate of one qpu_arena is applied to a register of another (qubits of different QPUs cannot be entangled)
+qpu_arena @a: Qubit[8];
+qpu_arena @b: Qubit[8];
+fn main() {
+    let reg = @a.alloc_reg(2).unwrap();
+    @b.h_at(&mut reg, 0);
+    @a.reset_reg(reg);
+}

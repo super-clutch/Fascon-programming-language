@@ -1,0 +1,74 @@
+// テスト: spe_arena を使わない単純モードの 64 量子ビットの局所回路（quantum_arena）
+//   - QReg<@qpu, 64>: 偶数番の量子ビットに H、隣へ CX で 32 組のベル対。もつれは 2 本ずつに留まるので、PC のエンジンは 2^64 の
+//     状態ベクトルを持たず、32 個の 2 量子ビットのセルで計算する。測ると各組の 2 ビットはいつも等しい
+//   - 20 量子ビットの GHZ を 64 本のレジスタの中に（1 つのセルの上限 FASCON_ACCEL_MAX_CELL_BITS = 20 ちょうど）。いつも全部 0
+//     か全部 1、ほかの 44 本は 0
+//   - 64 本すべてに X を掛けて測るといつも全部 1（u64 の全ビット）
+// test: a 64-qubit local circuit in simple mode without spe_arena (quantum_arena)
+//   - QReg<@qpu, 64>: H on the even qubits and CX to the neighbour make 32 Bell pairs. Entanglement stays within pairs, so
+//     the PC engine never holds a 2^64 state vector and works with 32 two-qubit cells; the two bits of every pair are
+//     always equal when measured
+//   - a 20-qubit GHZ state inside a 64-qubit register (exactly the cell limit FASCON_ACCEL_MAX_CELL_BITS = 20); always all 0
+//     or all 1, the other 44 qubits 0
+//   - X on all 64 qubits always measures all 1 (every bit of the u64)
+quantum_arena @qpu: 64;
+
+fn bell_pairs() -> bool {
+    let mut r: QReg<@qpu, 64> = @qpu.alloc_reg(64).unwrap();
+    let mut k = 0u32;
+    while k < 64u32 {
+        @qpu.h_at(&mut r, k);
+        @qpu.cnot_at(&mut r, k, k + 1u32);
+        k += 2u32;
+    }
+    let bits = @qpu.measure_reg(r);
+    let even = bits & 6148914691236517205u64;
+    let odd = (bits >> 1u64) & 6148914691236517205u64;
+    even == odd
+}
+
+fn ghz20() -> u64 {
+    let mut r: QReg<@qpu, 64> = @qpu.alloc_reg(64).unwrap();
+    @qpu.h_at(&mut r, 10);
+    let mut k = 11u32;
+    while k < 30u32 {
+        @qpu.cnot_at(&mut r, k - 1u32, k);
+        k += 1u32;
+    }
+    @qpu.measure_reg(r)
+}
+
+fn all_ones() -> u64 {
+    let mut r: QReg<@qpu, 64> = @qpu.alloc_reg(64).unwrap();
+    let mut k = 0u32;
+    while k < 64u32 {
+        @qpu.x_at(&mut r, k);
+        k += 1u32;
+    }
+    @qpu.measure_reg(r)
+}
+
+fn main() {
+    let mut ok = 0u32;
+    let mut i = 0u32;
+    while i < 20u32 {
+        if bell_pairs() {
+            ok += 1u32;
+        }
+        i += 1u32;
+    }
+    print_int(ok as i64);
+    let mut g = 0u32;
+    i = 0u32;
+    while i < 10u32 {
+        let b = ghz20();
+        if b == 0u64 || b == 1073740800u64 {
+            g += 1u32;
+        }
+        i += 1u32;
+    }
+    print_int(g as i64);
+    let ones = all_ones();
+    print_int((ones == 18446744073709551615u64) as i64);
+    print_int(@qpu.len() as i64);
+}

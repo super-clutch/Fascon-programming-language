@@ -1,0 +1,12 @@
+// expect: F2732
+// quantum_arena の量子ビットを #[wire] の構造体に保存しようとした / a qubit of a quantum_arena stored in a #[wire] struct
+quantum_arena @qpu: 8;
+
+#[wire(le)]
+struct Msg {
+    q: Qubit<@qpu>,
+}
+
+fn main() {
+    print_int(0);
+}

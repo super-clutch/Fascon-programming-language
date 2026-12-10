@@ -1,0 +1,35 @@
+// fascon-target: hpc
+// hpc_accel.fsc — F3910（警告）: 計算コア 1 のルート `worker` から届く `sample` が quantum_arena を操作する（装置の層への
+// コマンドの送信）。`#[allow(hpc_io)]` の `sample_ok` と、管理コア（main）の自分の表 @mgmt の操作は対象外。run_tests が警告の場所を確かめる
+// F3910 (warning): `sample`, reached from the core-1 root `worker`, works on a quantum_arena (commands sent to the device
+// layer); `sample_ok` with `#[allow(hpc_io)]` and the work of the management core (main) on its own table @mgmt are not affected. run_tests checks
+// where the warning lands
+quantum_arena @qpu: 8;
+quantum_arena @mgmt: 8;
+chan done: u64[4];
+
+fn sample() -> u64 {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.h(&mut q);
+    @qpu.measure(q) as u64
+}
+
+#[allow(hpc_io)]
+fn sample_ok() -> u64 {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.x(&mut q);
+    @qpu.measure(q) as u64
+}
+
+fn worker(k: u64) {
+    let a = sample();
+    let b = sample_ok();
+    done.send(k + a * 0u64 + b);
+}
+
+fn main() {
+    spawn_on(1, worker, 1);
+    print_int(done.recv_wait() as i64);
+    let q: Qubit<@mgmt> = @mgmt.alloc().unwrap();
+    print_int(@mgmt.measure(q) as i64);
+}

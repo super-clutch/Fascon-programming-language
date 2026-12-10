@@ -1,0 +1,18 @@
+// expect: F3911
+// 割り込みハンドラから届く関数で photon_detect（コマンドの列を装置へ送る） / photon_detect in a function reached from an interrupt handler (it sends the command queue to the device)
+photonic_arena @opt: 8;
+
+fn sample() -> u32 {
+    let m: OptMode<@opt> = @opt.alloc().unwrap();
+    @opt.single_photon(&mut m);
+    @opt.photon_detect(m)
+}
+
+irq tick at 27 {
+    let n = sample();
+    print_int(n as i64);
+}
+
+fn main() {
+    irq_open();
+}

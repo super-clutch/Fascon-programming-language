@@ -1,0 +1,21 @@
+// expect: F0515
+// ステップをまたいで参照を持ち越す: 次の呼び出しまで残せるのは状態の構造体だけで、参照は第二級（引数にしか書けない）なので
+// そこへしまえない。持ち越すなら値か Id にする
+// carrying a reference from one step to the next: only the state struct survives until the next call, and references are
+// second-class (written only as parameters), so one cannot be kept there; carry a value or an Id instead
+struct Job {
+    step: u8,
+    r: &u32,
+}
+
+seq carry(j: &mut Job, x: &u32) -> bool {
+    0 => {
+        j.r = x;
+        next(1);
+    }
+    1 => {
+        done();
+    }
+}
+
+fn main() {}

@@ -35,6 +35,13 @@ pub struct Compiled {
     pub user_layout: Option<(u64, u64)>,
     /// --target hpc の節（fascon regions） / the --target hpc section (fascon regions)
     pub hpc_summary: String,
+    /// spe_arena・photonic_arena・quantum_arena の節（fascon regions）: ローカルストアと塊の大きさ・カーネルの検査・静的な
+    /// メモリ・タイリングの分け方・ハンドルの消え方・バッチフラッシュの行 / the spe_arena / photonic_arena / quantum_arena
+    /// section (fascon regions): local store and chunk sizes, the kernel checks, static memory, the tiling splits, how handles
+    /// are consumed, and the lines of batch flushes
+    pub accel_summary: String,
+    /// seq の節（fascon regions） / the seq section (fascon regions)
+    pub seq_summary: String,
     /// ポインタの幅（64 / 32）と 32 ビットの CPU（--target i686 など） / the pointer width (64 / 32) and the 32-bit CPU
     /// (--target i686 and the like)
     pub ptr_bits: u32,
@@ -521,7 +528,8 @@ pub fn compile_user(path: &str, text: &str, o: &Opts, user: bool, abi: Option<&s
         }
         report = Some(cgrep);
         if o.emit_strict {
-            strict = Some(crate::strict::print(&s, &src, reframing, &rep, lr.reframed_marks, lang));
+            let auto: Vec<crate::span::Span> = diags.iter().filter(|d| d.code == "F2724" || d.code == "F2734").map(|d| d.span).collect();
+            strict = Some(crate::strict::print(&s, &src, reframing, &rep, lr.reframed_marks, lang, &auto));
         }
     }
     let user_layout = if s.user_mode { Some(layout.unwrap_or((0x1_0000_0000, 0x20_0000))) } else { None };
@@ -529,7 +537,9 @@ pub fn compile_user(path: &str, text: &str, o: &Opts, user: bool, abi: Option<&s
     let summary = layout_summary(&s.t, lang, ptr_bits, &ts_layout);
     let symbols = symbol_table(&s.t, &src, lang, ptr_bits);
     let hpc_summary = hpc_summary(&s, &src, lang);
-    Compiled { src, diags, c, report, summary, apostrophes: lr.apostrophes, symbols, reframed: reframing, reframed_marks: lr.reframed_marks, reframe_report: rep, strict, user_layout, hpc_summary, ptr_bits, cpu32: o.cpu32, id64: o.profile.id64() }
+    let accel_summary = accel_summary(&s, &src, &diags, lang, ptr_bits);
+    let seq_summary = seq_summary(&s, &src, lang);
+    Compiled { src, diags, c, report, summary, apostrophes: lr.apostrophes, symbols, reframed: reframing, reframed_marks: lr.reframed_marks, reframe_report: rep, strict, user_layout, hpc_summary, accel_summary, seq_summary, ptr_bits, cpu32: o.cpu32, id64: o.profile.id64() }
 }
 
 /// 32 ビットの CPU: アリーナごとの表の大きさ（スロットの表 + 列）と合計を 32 ビットの番地空間の上限と比べる（F2106）。
@@ -582,6 +592,389 @@ fn ilp32_table_diags(t: &Tables, rep: &CgReport, lang: Lang) -> Vec<Diag> {
             )
             .hint("容量を減らすか、要素を小さくしてください（64 ビットのターゲットにはこの上限はありません）", "lower capacities or make elements smaller (64-bit targets have no such limit)"),
         );
+    }
+    out
+}
+
+/// 行の一覧を短く（多すぎるときは残りの数） / a short list of lines (with the rest counted when there are too many)
+fn line_list(v: &[(usize, String)], lang: Lang) -> String {
+    const MAX: usize = 16;
+    let mut parts: Vec<String> = v.iter().take(MAX).map(|(l, w)| if w.is_empty() { l.to_string() } else { format!("{} {}", l, w) }).collect();
+    if v.len() > MAX {
+        parts.push(lang.pick(&format!("ほか {} 箇所", v.len() - MAX), &format!("{} more", v.len() - MAX)).to_string());
+    }
+    parts.join(", ")
+}
+
+/// 光の dispatch_mvm のタイルの形（ホストのエンジンと同じ規則。ワーカーの数で細かくする分は除く）: (区画 B, 光錐と深さ T,
+/// 1 チャンクの波長 W) / the tile shape of photonic dispatch_mvm (the host engine's rule, without the extra split by worker
+/// count): (block B, light cone and depth T, wavelengths per chunk W)
+pub fn mvm_tile_plan(modes: u64, local_store: u64) -> (u64, u64, u64) {
+    let amps = local_store.min(262_144) / 16;
+    let mut t = modes.min(8);
+    let mut b = modes;
+    while b > 2 * t && b + 2 * t > amps {
+        b = (b + 1) / 2;
+    }
+    while b + 2 * t > amps && t > 1 {
+        t /= 2;
+    }
+    if b + 2 * t > amps {
+        b = if amps > 2 * t { amps - 2 * t } else { 1 };
+    }
+    let w = (amps / (b + 2 * t)).max(1);
+    (b, t, w)
+}
+
+/// seq の節（fascon regions）: 状態・ステップ・遷移・届かないステップ・C の形 / the seq section (fascon regions): the state,
+/// steps, transitions, unreachable steps and the shape of the C
+fn seq_summary(s: &Sema, src: &SourceFile, lang: Lang) -> String {
+    let seqs = &s.prog.seqs;
+    if seqs.is_empty() {
+        return String::new();
+    }
+    let line = |sp: crate::span::Span| src.line_col(sp.lo).0 + 1;
+    let mut out = String::new();
+    for q in seqs {
+        let tn = match q.state_ty {
+            crate::lexer::IntTy::U8 => "u8",
+            crate::lexer::IntTy::U16 => "u16",
+            _ => "u32",
+        };
+        let steps: Vec<String> = q.steps.iter().map(|(v, sp)| format!("{} ({} {})", v, lang.pick("行", "line"), line(*sp))).collect();
+        let mut tr: Vec<String> = q.edges.iter().map(|(a, b)| format!("{} → {}", a, b)).collect();
+        tr.extend(q.done_from.iter().map(|a| format!("{} → done", a)));
+        out.push_str(&format!(
+            "  seq {} ({} {}): {}\n",
+            q.name,
+            lang.pick("行", "line"),
+            line(q.name_span),
+            lang.pick(
+                &format!("状態 {}（{}、完了 = {}）、ステップ {}", q.state_text, tn, q.done, steps.join(", ")),
+                &format!("state {} ({}, done = {}), steps {}", q.state_text, tn, q.done, steps.join(", "))
+            )
+        ));
+        out.push_str(&format!(
+            "                    {}\n",
+            lang.pick(
+                &format!("遷移: {}", if tr.is_empty() { "なし".to_string() } else { tr.join(", ") }),
+                &format!("transitions: {}", if tr.is_empty() { "none".to_string() } else { tr.join(", ") })
+            )
+        ));
+        if q.unreachable.is_empty() {
+            out.push_str(&format!("                    {}\n", lang.pick("どのステップにもステップ 0 から届く", "every step is reached from step 0")));
+        } else {
+            let u: Vec<String> = q.unreachable.iter().map(|v| v.to_string()).collect();
+            out.push_str(&format!("                    {}\n", lang.pick(&format!("ステップ 0 から届かない: {}（F2913）", u.join(", ")), &format!("not reached from step 0: {} (F2913)", u.join(", ")))));
+        }
+        out.push_str(&format!(
+            "                    {}\n",
+            lang.pick(
+                &format!("C: switch ({}) の飛び先の表（ステップの case {} 個 + 完了の case + 壊れた状態の default はパニック 0x0017）。ヒープ・スレッドなし、自分の再帰なし（fascon stack はほかの関数と同じく測る）。効果は全ステップの和", q.state_text, q.steps.len()),
+                &format!("C: a switch ({}) jump table ({} step cases + the done case + default for a corrupted state: panic 0x0017); no heap, no threads, no recursion of its own (fascon stack measures it like any function); its effect is the union of all steps", q.state_text, q.steps.len())
+            )
+        ));
+    }
+    out
+}
+
+/// spe_arena・photonic_arena・quantum_arena の節（fascon regions）: 大きさ・置き場所・タイリング・フラッシュ・ハンドルの消え方を
+/// すべて見えるように（ブラックボックスにしない） / the spe_arena / photonic_arena / quantum_arena section (fascon regions):
+/// every size, placement, tiling split, flush point and way a handle is consumed made visible (no black box)
+fn accel_summary(s: &Sema, src: &SourceFile, diags: &[Diag], lang: Lang, ptr_bits: u32) -> String {
+    use crate::ast::{Expr, ExprKind, Item};
+    use crate::sema::MethodKind;
+    let t = &s.t;
+    if !t.arenas.iter().any(|a| a.spe || a.accel()) {
+        return String::new();
+    }
+    let line = |sp: crate::span::Span| src.line_col(sp.lo).0 + 1;
+    let n = t.arenas.len();
+    // 本文を 1 回だけ歩く: フラッシュ・明示の消費・dispatch・reclaim・動的な bind_spe・光と量子のローカル / walk the bodies once:
+    // flushes, explicit consumption, dispatch, reclaim, dynamic bind_spe, and photonic / quantum locals
+    let mut flush: Vec<Vec<(usize, String)>> = vec![Vec::new(); n];
+    let mut consume: Vec<Vec<(usize, String)>> = vec![Vec::new(); n];
+    let mut dispatch: Vec<Vec<(usize, String)>> = vec![Vec::new(); n];
+    let mut reclaim: Vec<Vec<(usize, String)>> = vec![Vec::new(); n];
+    let mut binds: Vec<Vec<(usize, String)>> = vec![Vec::new(); n];
+    let mut widths: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut lets: std::collections::HashMap<crate::span::Span, (usize, String)> = std::collections::HashMap::new();
+    let mut kernel_arena: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for it in &s.prog.items {
+        let Item::Fn(fd) = it else { continue };
+        crate::sema::walk_block(&fd.body, &mut |e: &Expr| {
+            if let ExprKind::MethodCall { method, .. } = &e.kind {
+                let Some(k) = s.methods.get(&e.id) else { return };
+                if let Some(a) = s.accel_flush_op(k) {
+                    flush[a].push((line(e.span), method.clone()));
+                }
+                match *k {
+                    MethodKind::QpuMeasure(a) | MethodKind::QpuMeasureReg(a, _) | MethodKind::QpuReset(a) | MethodKind::QpuResetReg(a, _) if t.arenas[a].accel() => consume[a].push((line(e.span), method.clone())),
+                    MethodKind::OptDetect(a) | MethodKind::OptHomodyne(a) | MethodKind::OptDetectBus(a, _) => consume[a].push((line(e.span), method.clone())),
+                    MethodKind::SpeDispatch(a, fi) if fi < s.t.fns.len() => {
+                        dispatch[a].push((line(e.span), s.t.fns[fi].name.clone()));
+                        let v = kernel_arena.entry(fi).or_default();
+                        if !v.contains(&a) {
+                            v.push(a);
+                        }
+                    }
+                    MethodKind::SpeReclaim(a) => reclaim[a].push((line(e.span), "reclaim".to_string())),
+                    MethodKind::SpeReclaimWait(a) => reclaim[a].push((line(e.span), "reclaim_wait".to_string())),
+                    MethodKind::QpuDispatch(a) if t.arenas[a].accel() => dispatch[a].push((line(e.span), method.clone())),
+                    MethodKind::AccelBindSpe(a, sp) if sp < t.arenas.len() => binds[a].push((line(e.span), t.arenas[sp].name.clone())),
+                    _ => {}
+                }
+            }
+        });
+        for st in crate::sema::all_lets(&fd.body) {
+            let Some(Some(info)) = s.locals.get(st.0 as usize) else { continue };
+            match info.ty {
+                Ty::Qubit(a) if t.arenas[a].accel() => {
+                    lets.insert(st.1, (a, st.2.clone()));
+                }
+                Ty::QReg(a, w) if t.arenas[a].accel() => {
+                    lets.insert(st.1, (a, st.2.clone()));
+                    if !widths[a].contains(&w) {
+                        widths[a].push(w);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // 自動の返却（F2724 / F2734）: 宣言の位置からローカルと表へ / automatic give-back (F2724 / F2734): from the declaration
+    // span to the local and its table
+    let mut auto: Vec<Vec<(usize, String)>> = vec![Vec::new(); n];
+    let mut auto_misc = 0usize;
+    for d in diags.iter().filter(|d| d.code == "F2724" || d.code == "F2734") {
+        match lets.get(&d.span) {
+            Some((a, name)) => {
+                let exit = d.notes.first().map(|nt| line(nt.span)).unwrap_or(line(d.span));
+                auto[*a].push((exit, format!("`{}`", name)));
+            }
+            None => auto_misc += 1,
+        }
+    }
+    let mut out = String::new();
+    let pad = "                    ";
+    let cache = |bytes: u64| -> &'static str {
+        if bytes <= 32 * 1024 {
+            lang.pick("L1 キャッシュに収まる", "fits in L1 cache")
+        } else if bytes <= 1024 * 1024 {
+            lang.pick("L2 キャッシュに収まる", "fits in L2 cache")
+        } else {
+            lang.pick("ふつうの L2 キャッシュより大きい", "larger than a typical L2 cache")
+        }
+    };
+    for (ai, a) in t.arenas.iter().enumerate() {
+        if a.spe {
+            let chunk = size_align(t, &a.elem, (ptr_bits / 8) as u64).0;
+            let ls = a.local_store;
+            let lanes = crate::codegen::spe_lanes(ls);
+            let pct = if ls == 0 { 0.0 } else { chunk as f64 * 100.0 / ls as f64 };
+            out.push_str(&format!(
+                "  spe_arena {}: chunk = {} B / {} B local_store ({:.1}% — {})\n",
+                a.name,
+                group3(chunk),
+                group3(ls),
+                pct,
+                cache(chunk)
+            ));
+            let slots = (1u64 << crate::codegen::arena_k(a.cap)) + 1;
+            out.push_str(&format!(
+                "{}{}\n",
+                pad,
+                lang.pick(
+                    &format!(
+                        "ローカルストアのレーン {} 本 × {} B = {} B（.bss・128 B 境界の静的な配列: DMA の get → カーネル → put）、引換券の表 {} × 12 B = {} B。malloc もスレッドの生成もしない（スレッドは装置の層 fascon_plat_spe_* だけ。--spe=off: 呼んだコアがその場で順に走らせる）",
+                        lanes, group3(ls), group3(lanes * ls), slots, group3(slots * 12)
+                    ),
+                    &format!(
+                        "local-store lanes: {} × {} B = {} B (.bss, static arrays on a 128 B boundary: DMA get -> kernel -> put), fence tables {} × 12 B = {} B; no malloc and no thread creation (threads live only in the device layer fascon_plat_spe_*; --spe=off: the calling core runs chunks in place, one by one)",
+                        lanes, group3(ls), group3(lanes * ls), slots, group3(slots * 12)
+                    )
+                )
+            ));
+            for (fi, arenas) in kernel_arena.iter() {
+                if !arenas.contains(&ai) {
+                    continue;
+                }
+                let f = &s.t.fns[*fi];
+                let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, s.t.display(&p.ty))).collect();
+                out.push_str(&format!(
+                    "{}#[spe_kernel] fn {}({}) — {}\n",
+                    pad,
+                    f.name,
+                    ps.join(", "),
+                    lang.pick(
+                        "検査済み（F2712）: 自分の塊と定数だけを触る（ヒープ・ほかのアリーナ・I/O・システムコールなし）。塊のポインタは restrict、ループはベクトル化の対象",
+                        "checked (F2712): touches only its chunk and constants (no heap, no other arena, no I/O, no syscall); the chunk pointer is restrict and loops are vectorized"
+                    )
+                ));
+            }
+            if !dispatch[ai].is_empty() {
+                out.push_str(&format!("{}dispatch ({}): {}\n", pad, lang.pick("SpeBuf はここで SPE へ移る", "the SpeBuf moves to an SPE here"), line_list(&dispatch[ai], lang)));
+            }
+            if !reclaim[ai].is_empty() {
+                out.push_str(&format!("{}reclaim / reclaim_wait ({}): {}\n", pad, lang.pick("SpeBuf が PPE へ戻る", "the SpeBuf comes back to the PPE"), line_list(&reclaim[ai], lang)));
+            }
+            continue;
+        }
+        if !a.accel() {
+            continue;
+        }
+        let (dom, off, lib) = if a.photonic {
+            ("photonic_arena", crate::universal::PHOTONIC_OFF.load(std::sync::atomic::Ordering::Relaxed), "FASCON_PHOTONIC_LIB")
+        } else {
+            ("quantum_arena", crate::universal::QUANTUM_OFF.load(std::sync::atomic::Ordering::Relaxed), "FASCON_QPU_LIB")
+        };
+        let p = (ptr_bits / 8) as u64;
+        let queue = 8 + 256 * 32 + 256 * 8;
+        let map = (a.cap as u64).div_ceil(64) * 8;
+        let jobs = 64 * 4 + 64 * 8;
+        let rec = 3 * p + 4 * 4 + 2 * 2 + 4 * 2 + 2 + 2 * 4u64.min(p).max(4);
+        let total = queue + map + jobs + rec + 4;
+        out.push_str(&format!(
+            "  {} {}: {} {}; {}\n",
+            dom,
+            a.name,
+            a.cap,
+            lang.pick("チャネル", "channels"),
+            lang.pick(
+                &format!(
+                    "実行層の静的なメモリ ≈ {} B（コマンドの列 256 × 32 B + 結果 256 × 8 B、チャネルのビット表 {} B、バッチ実行の表 64 × 12 B、表の記録）。malloc もスレッドの生成もしない",
+                    group3(total),
+                    map
+                ),
+                &format!(
+                    "static runtime memory ≈ {} B (command queue 256 × 32 B + results 256 × 8 B, channel bitmap {} B, batch-run table 64 × 12 B, the table record); no malloc and no thread creation",
+                    group3(total),
+                    map
+                )
+            )
+        ));
+        out.push_str(&format!(
+            "{}{}\n",
+            pad,
+            if off {
+                lang.pick(
+                    &format!("--{}=off: スタブ（素子・ゲートは何もせず、読み出しは 0。fascon_plat_accel_* は呼ばない）", if a.photonic { "photonic" } else { "quantum" }),
+                    &format!("--{}=off: a stub (elements and gates do nothing, reads give 0; no fascon_plat_accel_* call)", if a.photonic { "photonic" } else { "quantum" }),
+                )
+                .to_string()
+            } else {
+                lang.pick(
+                    &format!("装置へは fascon_plat_accel_init / flush_batch / release_range / dispatch / poll / wait だけを通す（共通 ABI include/fascon_accel_abi.h。実行時に {} でプラグインを読み込める）", lib),
+                    &format!("the device is reached through fascon_plat_accel_init / flush_batch / release_range / dispatch / poll / wait only (the common ABI include/fascon_accel_abi.h; {} loads a plugin at run time)", lib),
+                )
+                .to_string()
+            }
+        ));
+        // bind_spe のタイリング / the tiling of bind_spe
+        let bound: Vec<(String, usize, Option<usize>)> = match a.bind_spe {
+            Some(sp) => vec![(lang.pick("静的（トップレベル。初期化の時から）", "static (top level; from initialization)").to_string(), sp, None)],
+            None => Vec::new(),
+        };
+        let dynamic: Vec<(usize, String)> = binds[ai].clone();
+        let spe_of = a.bind_spe.or_else(|| dynamic.first().and_then(|(_, nm)| t.arena_of_name(nm)));
+        if let Some(sp) = spe_of {
+            let ls = t.arenas[sp].local_store;
+            let how = if !bound.is_empty() { bound[0].0.clone() } else { format!("{} {}", lang.pick("実行時（行", "at run time (line"), dynamic.iter().map(|(l, _)| l.to_string()).collect::<Vec<_>>().join(", ")) + lang.pick("）", ")") };
+            if a.quantum {
+                let tb = {
+                    let mut b = 0u32;
+                    while (16u64 << (b + 1)) <= ls.min(262_144) {
+                        b += 1;
+                    }
+                    b
+                };
+                out.push_str(&format!(
+                    "{}bind_spe({}) {}: {}\n",
+                    pad,
+                    t.arenas[sp].name,
+                    how,
+                    lang.pick(
+                        &format!("タイル = ローカルストア {} B / 16 B = 2^{} 振幅（セルの下位 {} 量子ビット）。そのビットだけに掛かる連続したゲートを融合し、上位ビットのチャンクを仮想 SPE で並列に流す", group3(ls), tb, tb),
+                        &format!("tile = local store {} B / 16 B = 2^{} amplitudes (the low {} qubits of a cell); consecutive gates on those bits are fused and the chunks of the high bits run on virtual SPEs in parallel", group3(ls), tb, tb)
+                    )
+                ));
+                let mut ws = widths[ai].clone();
+                ws.sort_unstable();
+                for w in ws {
+                    let amps_bytes = 16u64 << w.min(40);
+                    if w > tb {
+                        out.push_str(&format!(
+                            "{}  QReg<@{}, {}>: {} B {} → {} {} 2^{} ({} B)\n",
+                            pad,
+                            a.name,
+                            w,
+                            group3(amps_bytes),
+                            lang.pick("のセル（全部がもつれたとき）", "cell (when fully entangled)"),
+                            1u64 << (w - tb).min(40),
+                            lang.pick("チャンク ×", "chunks ×"),
+                            tb,
+                            group3(16u64 << tb)
+                        ));
+                    } else {
+                        out.push_str(&format!("{}  QReg<@{}, {}>: {} B — {}\n", pad, a.name, w, group3(amps_bytes), lang.pick("1 つのタイルに収まる（分けない）", "fits in one tile (no split)")));
+                    }
+                }
+            } else {
+                let (b, d, w) = mvm_tile_plan(a.cap as u64, ls);
+                out.push_str(&format!(
+                    "{}bind_spe({}) {}: {}\n",
+                    pad,
+                    t.arenas[sp].name,
+                    how,
+                    lang.pick(
+                        &format!(
+                            "dispatch_mvm のメッシュを空間モードの区画（両側に光錐を重ねる）× 深さのタイル × 波長（WDM）のチャンクに分け、ローカルストア {} B（PC は 1 面 256 KiB まで）で並列に流す。{} モードなら {} モードの区画（+{} の光錐）× {} 列 × 1 チャンク {} 波長まで",
+                            group3(ls), a.cap, b, d, d, w
+                        ),
+                        &format!(
+                            "dispatch_mvm meshes are split into spatial mode blocks (overlapped by the light cone on both sides) × depth tiles × wavelength (WDM) chunks and run in parallel in the local store of {} B (one PC buffer holds at most 256 KiB); for {} modes: blocks of {} modes (+{} light cone) × {} columns × up to {} wavelengths per chunk",
+                            group3(ls), a.cap, b, d, d, w
+                        )
+                    )
+                ));
+                let mut ws = widths[ai].clone();
+                ws.sort_unstable();
+                for m in ws {
+                    let (b, d, w) = mvm_tile_plan(m as u64, ls);
+                    out.push_str(&format!("{}  OptBus<@{}, {}>: {} {} (+{}) × {} {} × {} {}\n", pad, a.name, m, b, lang.pick("モードの区画", "-mode blocks"), d, d, lang.pick("列", "columns"), w, lang.pick("波長", "wavelengths")));
+                }
+            }
+        }
+        if !dispatch[ai].is_empty() {
+            out.push_str(&format!("{}dispatch: {}\n", pad, line_list(&dispatch[ai], lang)));
+        }
+        out.push_str(&format!(
+            "{}{}: {}\n",
+            pad,
+            lang.pick("バッチフラッシュ（コマンドの列を送る行。ほかに列が満杯のとき）", "batch flushes (lines that send the command queue; also whenever the queue is full)"),
+            if flush[ai].is_empty() { lang.pick("なし", "none").to_string() } else { line_list(&flush[ai], lang) }
+        ));
+        out.push_str(&format!(
+            "{}{}: {} {} / {} {}\n",
+            pad,
+            lang.pick("ハンドルの消え方", "how handles are consumed"),
+            consume[ai].len(),
+            lang.pick("箇所で明示", "explicit"),
+            auto[ai].len(),
+            lang.pick(
+                &format!("箇所で有効範囲の出口の自動の{}（{}）", if a.photonic { "遮断" } else { "リセット" }, if a.photonic { "F2724" } else { "F2734" }),
+                &format!("automatic {} at a scope exit ({})", if a.photonic { "quench" } else { "reset" }, if a.photonic { "F2724" } else { "F2734" })
+            )
+        ));
+        if !consume[ai].is_empty() {
+            out.push_str(&format!("{}  {}: {}\n", pad, lang.pick("明示", "explicit"), line_list(&consume[ai], lang)));
+        }
+        if !auto[ai].is_empty() {
+            out.push_str(&format!("{}  {}: {}\n", pad, lang.pick("自動（出口の行）", "automatic (exit lines)"), line_list(&auto[ai], lang)));
+        }
+    }
+    if auto_misc > 0 {
+        out.push_str(&format!("  {}: {}\n", lang.pick("捨てられた値の自動の返却（F2724 / F2734）", "automatic give-back of discarded values (F2724 / F2734)"), auto_misc));
     }
     out
 }
@@ -979,7 +1372,7 @@ fn layout_summary(t: &Tables, lang: Lang, ptr_bits: u32, ts_layout: &[(String, V
             a.name,
             // qpu_arena の要素は量子ビット（スロットの中身は装置の番号と本数の u64） / a qpu_arena holds qubits (a slot stores
             // the device number and count, a u64)
-            if a.qpu { "Qubit".to_string() } else { t.display(&a.elem) },
+            if a.photonic { "OptMode".to_string() } else if a.qpu { "Qubit".to_string() } else { t.display(&a.elem) },
             a.cap,
             lang.pick("スロット", "slot"),
             l.slot,
@@ -1032,8 +1425,9 @@ fn layout_summary(t: &Tables, lang: Lang, ptr_bits: u32, ts_layout: &[(String, V
                 }
             ));
         }
-        // qpu_arena: スロットの値と量子ビットの道筋 / qpu_arena: what a slot holds and how qubits are reached
-        if a.qpu {
+        // qpu_arena: スロットの値と量子ビットの道筋（photonic_arena / quantum_arena は下の節） / qpu_arena: what a slot holds
+        // and how qubits are reached (photonic_arena / quantum_arena have their own section below)
+        if a.qpu && !a.accel() {
             let off = crate::universal::QPU_OFF.load(std::sync::atomic::Ordering::Relaxed);
             out.push_str(&format!(
                 "  {:<17} {}\n",
@@ -1054,8 +1448,8 @@ fn layout_summary(t: &Tables, lang: Lang, ptr_bits: u32, ts_layout: &[(String, V
                 "  {:<17} {}\n",
                 "",
                 lang.pick(
-                    "Qubit・QReg は移動専用（コピー・clone なし: 複製不可能定理）。measure / measure_reg・reset / reset_reg で消え、消えずに有効範囲を出た量子ビットは |0> へリセットして返す（警告 F2714）",
-                    "Qubit and QReg are move-only (no copy, no clone: the no-cloning theorem); measure / measure_reg and reset / reset_reg consume them, and qubits leaving their scope unconsumed are reset to |0> and returned (warning F2714)",
+                    "Qubit・QReg は移動専用（コピー・clone なし: 複製不可能定理）。measure / measure_reg・reset / reset_reg で消え、消えずに有効範囲を出た量子ビットは |0> へリセットして返す（警告 F2734）",
+                    "Qubit and QReg are move-only (no copy, no clone: the no-cloning theorem); measure / measure_reg and reset / reset_reg consume them, and qubits leaving their scope unconsumed are reset to |0> and returned (warning F2734)",
                 )
             ));
         }
@@ -1155,6 +1549,8 @@ pub fn regions_text(cm: &Compiled, lang: Lang) -> String {
     out.push_str(&format!("{}: {}\n", lang.pick("1.0 エンジン（リージョン・アリーナ・own・MMIO の確定結果）", "1.0 engine (regions, arenas, own, MMIO)"), cm.src.path));
     out.push_str(&target_line(cm, lang));
     out.push_str(&cm.summary);
+    out.push_str(&cm.accel_summary);
+    out.push_str(&cm.seq_summary);
     out.push_str(&cm.hpc_summary);
     if let Some(r) = &cm.report {
         for (line, name, packed) in &r.own_sites {
@@ -1411,8 +1807,8 @@ pub fn explain(cm: &Compiled, line: Option<usize>, code: Option<&str>, lang: Lan
         let l = cm.src.line_of(d.span.lo) + 1;
         line.map_or(true, |x| x == l || x == l - 1) && code.map_or(true, |c| c == d.code)
     };
-    // エラーが先。行か番号で指した警告（F2714 など）は、当てはまるエラーが無ければそれを説明する / errors first; a warning
-    // picked by line or code (F2714, say) is explained when no error matches
+    // エラーが先。行か番号で指した警告（F2734 など）は、当てはまるエラーが無ければそれを説明する / errors first; a warning
+    // picked by line or code (F2734, say) is explained when no error matches
     let d = cm
         .diags
         .iter()

@@ -55,8 +55,8 @@ struct State {
     live: bool,
     vars: HashMap<BindId, VS>,
     proven: HashSet<(usize, BindId)>,
-    /// まだ量子ビットを持っているかもしれない `Qubit` / `QReg` のローカル（どれかの道で持っていれば入る。F2714）
-    /// `Qubit` / `QReg` locals that may still hold qubits (in when they do on some path; F2714)
+    /// まだ量子ビットを持っているかもしれない `Qubit` / `QReg` のローカル（どれかの道で持っていれば入る。F2734）
+    /// `Qubit` / `QReg` locals that may still hold qubits (in when they do on some path; F2734)
     held: HashSet<BindId>,
 }
 
@@ -177,10 +177,10 @@ pub struct Flow<'s, 'p> {
     lent: HashMap<BindId, Span>,
     /// copy_from_user で消費した `user T` の束縛（以後の使用は F3101） / `user T` bindings consumed by copy_from_user (later use is F3101)
     user_consumed: HashMap<BindId, Span>,
-    /// 開いている有効範囲ごとの `Qubit` / `QReg` のローカル（束縛と宣言の位置。F2714） / the `Qubit` / `QReg` locals of each
-    /// open scope (binding and declaration span; F2714)
+    /// 開いている有効範囲ごとの `Qubit` / `QReg` のローカル（束縛と宣言の位置。F2734） / the `Qubit` / `QReg` locals of each
+    /// open scope (binding and declaration span; F2734)
     qscopes: Vec<Vec<(BindId, Span)>>,
-    /// 到達しないコードを見ている深さ（そこでは F2714 を出さない） / the depth of visits to unreachable code (no F2714 there)
+    /// 到達しないコードを見ている深さ（そこでは F2734 を出さない） / the depth of visits to unreachable code (no F2734 there)
     dead_depth: u32,
 }
 
@@ -325,6 +325,16 @@ impl<'a, 'p> EffWalk<'a, 'p> {
                     }
                     Some(MethodKind::QpuGate(a, _)) | Some(MethodKind::QpuGateAt(a, _, _)) | Some(MethodKind::QpuDispatch(a)) | Some(MethodKind::QpuReclaim(a)) | Some(MethodKind::QpuReclaimWait(a)) => {
                         Effects::add(&mut self.eff.writes, *a);
+                    }
+                    // Cell・光・量子の拡張（2026-12）: 素子・ゲート・SPE への貸し出しと回収・結び付けは装置の状態（表）を書き、
+                    // 検出はチャネルを返す / the Cell, photonic and quantum extensions (December 2026): elements, gates, SPE
+                    // dispatch / reclaim and bindings write the device state (the table); detections give channels back
+                    Some(MethodKind::AccelElem(a, _)) | Some(MethodKind::SpeDispatch(a, _)) | Some(MethodKind::SpeReclaim(a)) | Some(MethodKind::SpeReclaimWait(a)) | Some(MethodKind::AccelBindSpe(a, _)) => {
+                        Effects::add(&mut self.eff.writes, *a);
+                    }
+                    Some(MethodKind::OptDetect(a)) | Some(MethodKind::OptHomodyne(a)) | Some(MethodKind::OptDetectBus(a, _)) => {
+                        Effects::add(&mut self.eff.writes, *a);
+                        Effects::add(&mut self.eff.frees, *a);
                     }
                     Some(MethodKind::ProcMapPage(a)) | Some(MethodKind::ProcSharePage(a)) | Some(MethodKind::ProcUnmapPage(a)) | Some(MethodKind::ProcOnCpu(a)) | Some(MethodKind::ProcOffCpu(a)) => {
                         Effects::add(&mut self.eff.writes, *a);
@@ -533,10 +543,18 @@ impl<'s, 'p> Flow<'s, 'p> {
                     // the value of a statement (`@q.alloc().unwrap();`) is reset at once
                     if self.st.live && self.dead_depth == 0 && matches!(self.ty(e), Ty::Qubit(_) | Ty::QReg(..)) {
                         let d = self.s.t.display(self.ty(e));
-                        self.err(
-                            Diag::warning("F2714", e.span, format!("この文の値 `{}` は measure も reset もされずに捨てられます（ここで自動的に |0> へリセットされ、スロットが返されます）", d), format!("the value `{}` of this statement is thrown away without measure or reset (it is reset to |0> here automatically and its slot returned)", d))
-                                .hint("量子ビットは `let q = ..` で受けてゲートを掛け、measure で測るか reset で手放します", "bind the qubit with `let q = ..`, apply gates, and measure it or give it up with reset"),
-                        );
+                        let photonic = matches!(self.ty(e), Ty::Qubit(a) | Ty::QReg(a, _) if self.s.t.arenas[*a].photonic);
+                        if photonic {
+                            self.err(
+                                Diag::warning("F2724", e.span, format!("この文の値 `{}` は検出も遮断（quench）もされずに捨てられます（ここで自動的に遮断され、チャネルが返されます）", d), format!("the value `{}` of this statement is thrown away without detection or quench (it is quenched here automatically and its channel returned)", d))
+                                    .hint("光モードは `let m = ..` で受けて素子を通し、photon_detect / homodyne で検出するか quench で手放します", "bind the optical mode with `let m = ..`, pass it through elements, and detect it with photon_detect / homodyne or give it up with quench"),
+                            );
+                        } else {
+                            self.err(
+                                Diag::warning("F2734", e.span, format!("この文の値 `{}` は measure も reset もされずに捨てられます（ここで自動的に |0> へリセットされ、スロットが返されます）", d), format!("the value `{}` of this statement is thrown away without measure or reset (it is reset to |0> here automatically and its slot returned)", d))
+                                    .hint("量子ビットは `let q = ..` で受けてゲートを掛け、measure で測るか reset で手放します", "bind the qubit with `let q = ..`, apply gates, and measure it or give it up with reset"),
+                            );
+                        }
                     }
                 }
             }
@@ -566,8 +584,8 @@ impl<'s, 'p> Flow<'s, 'p> {
         }
     }
 
-    /// 有効範囲 from から上を出るところ: まだ量子ビットを持っているかもしれないローカルを F2714（警告）で知らせる
-    /// leaving the scopes from `from` up: report the locals that may still hold qubits with F2714 (a warning)
+    /// 有効範囲 from から上を出るところ: まだ量子ビットを持っているかもしれないローカルを F2734（警告）で知らせる
+    /// leaving the scopes from `from` up: report the locals that may still hold qubits with F2734 (a warning)
     fn q_exit(&mut self, from: usize, at: Span) {
         if !self.st.live || self.dead_depth > 0 {
             return;
@@ -581,20 +599,41 @@ impl<'s, 'p> Flow<'s, 'p> {
             }
         }
         for (b, dsp) in hits {
-            let (name, reg, an) = match self.local(b) {
+            let (name, reg, an, photonic) = match self.local(b) {
                 Some(l) => match l.ty {
-                    Ty::QReg(a, _) => (l.name.clone(), true, self.s.t.arenas[a].name.clone()),
-                    Ty::Qubit(a) => (l.name.clone(), false, self.s.t.arenas[a].name.clone()),
+                    Ty::QReg(a, _) => (l.name.clone(), true, self.s.t.arenas[a].name.clone(), self.s.t.arenas[a].photonic),
+                    Ty::Qubit(a) => (l.name.clone(), false, self.s.t.arenas[a].name.clone(), self.s.t.arenas[a].photonic),
                     _ => continue,
                 },
                 None => continue,
             };
+            // photonic_arena: 検出も遮断もされない光モード・光バス（F2724。出口で自動的に遮断される）
+            // photonic_arena: optical modes and buses that are neither detected nor quenched (F2724; quenched automatically at
+            // the exit)
+            if photonic {
+                let (what_ja, what_en) = if reg { ("光バス", "optical bus") } else { ("光モード", "optical mode") };
+                let how = format!("`@{}.{}({})`", an, if reg { "quench_bus" } else { "quench" }, name);
+                self.err(
+                    Diag::warning(
+                        "F2724",
+                        dsp,
+                        format!("{} `{}` は検出（photon_detect / homodyne / detect_bus）も遮断（quench）もされないまま有効範囲を出ます（そこで自動的に遮断され、チャネルが返されます）", what_ja, name),
+                        format!("the {} `{}` leaves its scope without detection (photon_detect / homodyne / detect_bus) or quench (it is quenched there automatically and its channel returned)", what_en, name),
+                    )
+                    .note(at, format!("`{}` はここで有効範囲を出ます", name), format!("`{}` leaves its scope here", name))
+                    .hint(
+                        format!("結果が要らないなら、出る前に {} と書くと意図がはっきりし、この警告も消えます。早く return する道・if の片方の枝だけで検出する道でも同じです", how),
+                        format!("when the result is not needed, write {} before leaving: the intent is explicit and the warning goes away; the same holds on early-return paths and on an if whose other branch detects", how),
+                    ),
+                );
+                continue;
+            }
             let (what_ja, what_en) = if reg { ("量子レジスタ", "register") } else { ("量子ビット", "qubit") };
             let how = format!("`@{}.{}({})`", an, if reg { "reset_reg" } else { "reset" }, name);
             let (how_ja, how_en) = (how.clone(), how);
             self.err(
                 Diag::warning(
-                    "F2714",
+                    "F2734",
                     dsp,
                     format!("{} `{}` は measure も reset もされないまま有効範囲を出ます（そこで自動的に |0> へリセットされ、スロットが返されます）", what_ja, name),
                     format!("the {} `{}` leaves its scope without measure or reset (it is reset to |0> there automatically and its slot returned)", what_en, name),
@@ -1141,17 +1180,24 @@ impl<'s, 'p> Flow<'s, 'p> {
             }
             ExprKind::Assign { op, lhs, rhs } => {
                 self.expr(rhs, Use::Move);
-                // 量子ビットを持っているローカルへの代入: 前の量子ビットはここでリセットされる（F2714） / assigning to a local that
-                // holds qubits: the previous ones are reset here (F2714)
+                // 量子ビットを持っているローカルへの代入: 前の量子ビットはここでリセットされる（F2734） / assigning to a local that
+                // holds qubits: the previous ones are reset here (F2734)
                 let qlocal = match (&lhs.kind, self.s.res.get(&lhs.id)) {
                     (ExprKind::Path(_), Some(Res::Local(b))) if matches!(self.local(*b).map(|l| &l.ty), Some(Ty::Qubit(_) | Ty::QReg(..))) => Some(*b),
                     _ => None,
                 };
                 if let Some(b) = qlocal {
-                    if self.st.live && self.dead_depth == 0 && self.st.held.contains(&b) {
+                    let photonic = matches!(self.local(b).map(|l| &l.ty), Some(Ty::Qubit(a) | Ty::QReg(a, _)) if self.s.t.arenas[*a].photonic);
+                    if photonic && self.st.live && self.dead_depth == 0 && self.st.held.contains(&b) {
                         let name = self.local(b).map(|l| l.name.clone()).unwrap_or_default();
                         self.err(
-                            Diag::warning("F2714", lhs.span, format!("`{}` がまだ持っている量子ビットは、この代入で measure も reset もされずに置き換わります（自動的に |0> へリセットされます）", name), format!("the qubits `{}` still holds are replaced by this assignment without measure or reset (they are reset to |0> automatically)", name))
+                            Diag::warning("F2724", lhs.span, format!("`{}` がまだ持っている光モードは、この代入で検出も遮断もされずに置き換わります（自動的に遮断されます）", name), format!("the optical modes `{}` still holds are replaced by this assignment without detection or quench (they are quenched automatically)", name))
+                                .hint("代入の前に photon_detect / homodyne で検出するか、quench で手放してください", "detect them with photon_detect / homodyne or give them up with quench before the assignment"),
+                        );
+                    } else if self.st.live && self.dead_depth == 0 && self.st.held.contains(&b) {
+                        let name = self.local(b).map(|l| l.name.clone()).unwrap_or_default();
+                        self.err(
+                            Diag::warning("F2734", lhs.span, format!("`{}` がまだ持っている量子ビットは、この代入で measure も reset もされずに置き換わります（自動的に |0> へリセットされます）", name), format!("the qubits `{}` still holds are replaced by this assignment without measure or reset (they are reset to |0> automatically)", name))
                                 .hint("代入の前に measure で測るか、reset で手放してください", "measure them or give them up with reset before the assignment"),
                         );
                     }
@@ -2096,6 +2142,73 @@ impl<'s, 'p> Flow<'s, 'p> {
                 for x in args {
                     self.expr(x, Use::Read);
                 }
+            }
+            // spe_arena: ハンドル（3 つ目の引数）は仮想 SPE へ移動して消える（以後の使用は F0382）。カーネルと定数は読むだけ
+            // spe_arena: the handle (the third argument) moves to a virtual SPE (later use is F0382); the kernel and the
+            // constant are only read
+            Some(MethodKind::SpeDispatch(a, _)) => {
+                for (i, x) in args.iter().enumerate() {
+                    self.expr(x, if i == 2 { Use::Move } else { Use::Read });
+                }
+                let p = Place { root: PRoot::Arena(a), proj: Vec::new() };
+                self.check_access(&p, Acc::Write, e.span);
+            }
+            Some(MethodKind::SpeReclaim(_)) | Some(MethodKind::SpeReclaimWait(_)) | Some(MethodKind::SpeLocalStore(_)) => {
+                for x in args {
+                    self.expr(x, Use::Read);
+                }
+            }
+            Some(MethodKind::AccelBindSpe(a, _)) => {
+                let p = Place { root: PRoot::Arena(a), proj: Vec::new() };
+                self.check_access(&p, Acc::Write, e.span);
+            }
+            // 光の素子・量子ゲート（汎用と糖衣）: チャネルは呼び出しの間だけ `&mut` で借りる（同じものを 2 回は F0499）。
+            // 光バス・レジスタは借り、添字は読むだけで範囲の検査を省けるか調べる
+            // photonic elements and quantum gates (generic and sugar): channels are borrowed `&mut` for the call only (the same
+            // one twice is F0499); a bus or register is borrowed, and indices are only read (their range check may be elided)
+            Some(MethodKind::AccelElem(a, op)) => {
+                let (chans, _, _) = op.layout();
+                let mut accs: Vec<(Place, Acc, Span)> = Vec::new();
+                for (i, x) in args.iter().enumerate() {
+                    let handle = if op.at { i == 0 } else { i < chans };
+                    if handle {
+                        match &x.kind {
+                            ExprKind::Ref { mutable, inner } => {
+                                if let Some((p, m)) = self.borrow_arg(inner, *mutable) {
+                                    accs.push((p, if m { Acc::MutBorrow } else { Acc::SharedBorrow }, x.span));
+                                }
+                            }
+                            ExprKind::Path(_) => {
+                                if let Some(Res::Local(b)) = self.s.res.get(&x.id) {
+                                    let p = Place { root: PRoot::Local(*b), proj: Vec::new() };
+                                    self.check_access(&p, Acc::MutBorrow, x.span);
+                                    accs.push((p, Acc::MutBorrow, x.span));
+                                } else {
+                                    self.expr(x, Use::Read);
+                                }
+                            }
+                            _ => self.expr(x, Use::Read),
+                        }
+                        continue;
+                    }
+                    self.expr(x, Use::Read);
+                    if op.at && i < chans {
+                        self.bounds(x.id, x, op.width as u64);
+                    }
+                }
+                self.check_arg_conflicts(&accs, true);
+                let p = Place { root: PRoot::Arena(a), proj: Vec::new() };
+                self.check_access(&p, Acc::Write, e.span);
+            }
+            // 光の検出・ホモダイン: 光モード（光バス）は移動して消える（以後の使用は F0382）。角度は読むだけ
+            // photodetection and homodyne: the optical mode (bus) is moved away (later use is F0382); the angle is only read
+            Some(MethodKind::OptDetect(a)) | Some(MethodKind::OptHomodyne(a)) | Some(MethodKind::OptDetectBus(a, _)) => {
+                for (i, x) in args.iter().enumerate() {
+                    self.expr(x, if i == 0 { Use::Move } else { Use::Read });
+                }
+                let p = Place { root: PRoot::Arena(a), proj: Vec::new() };
+                self.check_access(&p, Acc::Write, e.span);
+                self.st.proven.retain(|(x, _)| *x != a);
             }
             Some(MethodKind::DmaReclaim(_)) | Some(MethodKind::DmaRegionPhys(_)) | Some(MethodKind::DmaRegionLen(_)) => {
                 for x in args {

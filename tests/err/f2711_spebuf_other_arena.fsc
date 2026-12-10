@@ -1,0 +1,24 @@
+// expect: F2711
+// 別の spe_arena の SpeBuf を dispatch に渡した / a SpeBuf of another spe_arena passed to dispatch
+#[wire(le)]
+struct C {
+    v: [f64; 16],
+}
+#[local_store(262144)]
+spe_arena @a: C[4];
+#[local_store(262144)]
+spe_arena @b: C[4];
+
+#[spe_kernel]
+fn twice(c: &mut C) {
+    for i in 0..16 {
+        c.v[i] = c.v[i] * 2.0;
+    }
+}
+
+fn main() {
+    let h: SpeBuf<@a> = @a.alloc(C { v: [1.0; 16] }).unwrap();
+    let f = @b.dispatch(twice, 0, h);
+    let back = @b.reclaim_wait(f).unwrap();
+    @b.free(back);
+}

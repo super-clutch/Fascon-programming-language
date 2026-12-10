@@ -1,0 +1,72 @@
+// テスト: QReg<@qpu, 16> と @qpu.bind_spe(@spe) のゲート融合・256 KiB のチャンク並列の状態ベクトル
+//   - 16 量子ビットの GHZ: もつれたセルは 2^16 振幅（1 MiB）= 2^14 振幅（256 KiB）のチャンク 4 つ。下位 14 量子ビットだけに掛かる
+//     ゲートは融合してチャンクごとに仮想 SPE で並列に流れる。測るといつも 0 か 65535
+//   - 全部に H・RZ(0.7)・RZ(-0.7)・H を掛けると |0..0> に戻る（いつも 0）
+//   - 返し忘れなし（len は 0）
+// test: gate fusion and 256 KiB chunk-parallel state vectors with QReg<@qpu, 16> and @qpu.bind_spe(@spe)
+//   - a 16-qubit GHZ state: the entangled cell is 2^16 amplitudes (1 MiB) = 4 chunks of 2^14 amplitudes (256 KiB); gates
+//     touching only the low 14 qubits are fused and run per chunk on virtual SPEs in parallel; measuring always gives 0 or
+//     65535
+//   - H, RZ(0.7), RZ(-0.7), H on everything returns to |0..0> (always 0)
+//   - nothing left behind (len is 0)
+
+#[wire(le)]
+struct Chunk {
+    re: [f64; 8192],
+    im: [f64; 8192],
+}
+#[local_store(262144)]
+spe_arena @spe: Chunk;
+quantum_arena @qpu: 64;
+@qpu.bind_spe(@spe);
+
+fn ghz16() -> u64 {
+    let mut r: QReg<@qpu, 16> = @qpu.alloc_reg(16).unwrap();
+    @qpu.h_at(&mut r, 0);
+    let mut k = 1u32;
+    while k < 16u32 {
+        @qpu.cnot_at(&mut r, k - 1u32, k);
+        k += 1u32;
+    }
+    // 下位のビットへの H を 2 回（恒等。融合される） / H twice on low bits (identity; fused)
+    let mut j = 0u32;
+    while j < 14u32 {
+        @qpu.h_at(&mut r, j);
+        @qpu.h_at(&mut r, j);
+        j += 1u32;
+    }
+    @qpu.measure_reg(r)
+}
+
+fn back_to_zero() -> u64 {
+    let mut r: QReg<@qpu, 16> = @qpu.alloc_reg(16).unwrap();
+    let mut k = 1u32;
+    while k < 16u32 {
+        @qpu.cnot_at(&mut r, 0, k);
+        k += 1u32;
+    }
+    k = 0u32;
+    while k < 16u32 {
+        @qpu.h_at(&mut r, k);
+        @qpu.rz_at(&mut r, k, 0.7);
+        @qpu.rz_at(&mut r, k, 0.0 - 0.7);
+        @qpu.h_at(&mut r, k);
+        k += 1u32;
+    }
+    @qpu.measure_reg(r)
+}
+
+fn main() {
+    let mut ok = 0u32;
+    let mut i = 0u32;
+    while i < 8u32 {
+        let bits = ghz16();
+        if bits == 0u64 || bits == 65535u64 {
+            ok += 1u32;
+        }
+        i += 1u32;
+    }
+    print_int(ok as i64);
+    print_int(back_to_zero() as i64);
+    print_int(@qpu.len() as i64);
+}

@@ -1,0 +1,9 @@
+// expect: F2720
+// photonic_arena に無い光学素子 / an optical element the photonic_arena does not have
+photonic_arena @opt: 8;
+
+fn main() {
+    let m: OptMode<@opt> = @opt.alloc().unwrap();
+    @opt.squeeze(&mut m, 0.5);
+    print_int(@opt.photon_detect(m) as i64);
+}

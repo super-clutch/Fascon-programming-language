@@ -1,0 +1,24 @@
+// expect: F3910
+// fascon-target: hpc
+// fascon-test: warning
+// 計算コア 1 のルート `worker` から届く関数が quantum_arena を操作する（装置の層へのコマンドの送信が計算のジッタになる。警告。
+// #[allow(hpc_io)] で外せる）
+// a function reached from the core-1 root `worker` works on a quantum_arena (commands sent to the device layer add jitter
+// to the computation; warning, lifted by #[allow(hpc_io)])
+quantum_arena @qpu: 8;
+chan done: u64[4];
+
+fn sample() -> u64 {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.h(&mut q);
+    @qpu.measure(q) as u64
+}
+
+fn worker(k: u64) {
+    done.send(k + sample() * 0u64);
+}
+
+fn main() {
+    spawn_on(1, worker, 1);
+    print_int(done.recv_wait() as i64);
+}

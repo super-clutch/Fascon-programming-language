@@ -1,9 +1,0 @@
-// expect: F2712
-// ABI を固定した構造体（C との境界）に量子ビットは置けない / a qubit cannot sit in a #[stable_abi] struct (the boundary with C)
-qpu_arena @qpu: Qubit[8];
-#[stable_abi]
-struct Handoff {
-    q: Option<Qubit<@qpu>>,
-}
-fn main() {
-}

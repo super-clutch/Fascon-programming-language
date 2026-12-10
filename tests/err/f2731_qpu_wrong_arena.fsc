@@ -1,0 +1,12 @@
+// expect: F2731
+// 別の qpu_arena（別の QPU）の量子ビットどうしはもつれさせられない / qubits of different qpu_arenas (different QPUs) cannot
+// be entangled
+qpu_arena @left: Qubit[8];
+qpu_arena @right: Qubit[8];
+fn main() {
+    let a: Qubit<@left> = @left.alloc().unwrap();
+    let b: Qubit<@right> = @right.alloc().unwrap();
+    @left.cx(&mut a, &mut b);
+    @left.reset(a);
+    @right.reset(b);
+}

@@ -1,0 +1,16 @@
+// expect: F2711
+// spe_arena は for で回せない（SPE へ貸し出し中の塊がありうる） / an spe_arena cannot be iterated (chunks may be on loan to an SPE)
+#[wire(le)]
+struct C {
+    v: [f64; 16],
+}
+#[local_store(262144)]
+spe_arena @spe: C[4];
+
+fn main() {
+    let mut n = 0u32;
+    for id in @spe {
+        n += 1u32;
+    }
+    print_int(n as i64);
+}

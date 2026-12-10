@@ -1,0 +1,26 @@
+// expect: F2713
+// env: FASCON_SPE=off
+// fascon-test: warning
+// spe_arena を含むプログラムを --spe=off（FASCON_SPE=off）でコンパイルする: カーネルはメインメモリの上でその場で順に走る（警告）
+// a program with an spe_arena compiled with --spe=off (FASCON_SPE=off): kernels run in place in main memory, in order (warning)
+struct Chunk {
+    v: [u32; 64],
+}
+
+#[local_store(4096)]
+spe_arena @spe: Chunk[2];
+
+#[spe_kernel]
+fn bump(c: &mut Chunk, k: u64) {
+    for i in 0..64 {
+        c.v[i] = c.v[i] + k as u32;
+    }
+}
+
+fn main() {
+    let b: SpeBuf<@spe> = @spe.alloc(Chunk { v: [0u32; 64] }).unwrap();
+    let f = @spe.dispatch(bump, 1u64, b);
+    let b2 = @spe.reclaim_wait(f).unwrap();
+    print_int(@spe[b2].v[3] as i64);
+    @spe.free(b2);
+}

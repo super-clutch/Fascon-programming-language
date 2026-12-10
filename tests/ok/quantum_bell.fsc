@@ -1,0 +1,288 @@
+// quantum_bell.fsc — quantum_arena（共通プラグイン ABI の量子の表。spe_arena を使わない単純モード）: ベル状態（H + CX + measure）の
+// 相関、ゲートの恒等式、量子ビットの受け渡しと寿命、回路のバッチ実行（dispatch / reclaim / reclaim_wait。回路は隣の
+// quantum_bell.accel.c の FASCON_QUANTUM_CIRCUIT(番号)）。qpu_bell_state.fsc と同じプログラムで、表だけを quantum_arena に
+// した。PC のエンジンは動的なセル分割なので、20 本の確保がすべて通る（qpu_arena の 16 本の状態ベクトルと違う）。
+// 出力は乱数の種によらない（測定の相関と、確率 1 の結果だけを出す）
+// quantum_bell.fsc — quantum_arena (the quantum table of the common plugin ABI; simple mode without spe_arena): the
+// correlation of Bell states (H + CX + measure), gate identities, handing qubits over and their lifetime, and batch circuit
+// runs (dispatch / reclaim / reclaim_wait; the circuits are FASCON_QUANTUM_CIRCUIT(id) in quantum_bell.accel.c next to this
+// file). The same program as qpu_bell_state.fsc with the table made a quantum_arena; the PC engine partitions cells
+// dynamically, so all 20 allocations succeed (unlike the 16-qubit state vector of qpu_arena). The output does not depend
+// on the random seed (only correlations and results of probability 1 are printed)
+
+quantum_arena @qpu: 64;
+
+// 回路のファイルが数えた結果 / counts kept by the circuit file
+extern "C" fn qpu_bell_count(k: u32) -> u32;
+extern "C" fn qpu_flip_count() -> u32;
+
+static BELL: u32 = 1;
+static FLIP: u32 = 2;
+static PI: f64 = 3.14159265358979;
+
+// 2 つの量子ビットを借りてベル状態 (|00> + |11>) / √2 にする（所有権は呼び出し側に残る）
+// borrow two qubits and make the Bell state (|00> + |11>) / √2 (ownership stays with the caller)
+fn entangle(a: &mut Qubit<@qpu>, b: &mut Qubit<@qpu>) {
+    @qpu.h(a);
+    @qpu.cx(a, b);
+}
+
+// 量子ビットを値で受け取って測る（ここで消える） / take a qubit by value and measure it (it ends here)
+fn read(q: Qubit<@qpu>) -> u8 {
+    @qpu.measure(q)
+}
+
+// |1> の量子ビットを作って返す / make a qubit in |1> and return it
+fn one() -> Qubit<@qpu> {
+    let q = @qpu.alloc().unwrap();
+    @qpu.x(&mut q);
+    q
+}
+
+// 測らずに有効範囲を出る量子ビットは |0> へリセットされて表へ戻る / qubits that leave their scope unmeasured are reset to |0>
+// and returned to the table
+fn forget() {
+    let a = @qpu.alloc().unwrap();
+    let b = @qpu.alloc().unwrap();
+    entangle(&mut a, &mut b);
+}
+
+// 1 つのゲートの列の結果（確率 1 で決まるもの） / the result of one gate sequence (fixed with probability 1)
+fn identity_case(k: u32) -> u8 {
+    let q = @qpu.alloc().unwrap();
+    if k == 0u32 {
+        @qpu.x(&mut q);
+    } else if k == 1u32 {
+        @qpu.h(&mut q);
+        @qpu.h(&mut q);
+    } else if k == 2u32 {
+        @qpu.h(&mut q);
+        @qpu.z(&mut q);
+        @qpu.h(&mut q);
+    } else if k == 3u32 {
+        @qpu.h(&mut q);
+        @qpu.s(&mut q);
+        @qpu.s(&mut q);
+        @qpu.h(&mut q);
+    } else if k == 4u32 {
+        @qpu.h(&mut q);
+        @qpu.t(&mut q);
+        @qpu.t(&mut q);
+        @qpu.t(&mut q);
+        @qpu.t(&mut q);
+        @qpu.h(&mut q);
+    } else if k == 5u32 {
+        @qpu.h(&mut q);
+        @qpu.s(&mut q);
+        @qpu.sdg(&mut q);
+        @qpu.h(&mut q);
+    } else if k == 6u32 {
+        @qpu.h(&mut q);
+        @qpu.t(&mut q);
+        @qpu.tdg(&mut q);
+        @qpu.h(&mut q);
+    } else if k == 7u32 {
+        @qpu.y(&mut q);
+    } else if k == 8u32 {
+        @qpu.rx(&mut q, PI);
+    } else if k == 9u32 {
+        @qpu.ry(&mut q, PI);
+    } else if k == 10u32 {
+        @qpu.rz(&mut q, 1.25);
+        @qpu.p(&mut q, 0.5);
+    } else if k == 11u32 {
+        @qpu.h(&mut q);
+        @qpu.p(&mut q, PI);
+        @qpu.h(&mut q);
+    } else {
+        @qpu.h(&mut q);
+        @qpu.rz(&mut q, PI);
+        @qpu.h(&mut q);
+    }
+    @qpu.measure(q)
+}
+
+// 2 量子ビットのゲートの結果: 制御は |1>（k = 5 だけ |0>）、標的を測る / results of two-qubit gates: the control is |1> (|0>
+// only for k = 5) and the target is measured
+fn controlled_case(k: u32) -> u8 {
+    let c = @qpu.alloc().unwrap();
+    let t = @qpu.alloc().unwrap();
+    if k != 5u32 {
+        @qpu.x(&mut c);
+    }
+    if k == 0u32 {
+        @qpu.swap(&mut c, &mut t);
+    } else if k == 1u32 {
+        @qpu.h(&mut t);
+        @qpu.cz(&mut c, &mut t);
+        @qpu.h(&mut t);
+    } else if k == 2u32 {
+        @qpu.cy(&mut c, &mut t);
+    } else if k == 3u32 {
+        @qpu.h(&mut t);
+        @qpu.cp(&mut c, &mut t, PI);
+        @qpu.h(&mut t);
+    } else if k == 4u32 {
+        @qpu.h(&mut t);
+        @qpu.crz(&mut c, &mut t, PI);
+        @qpu.h(&mut t);
+    } else {
+        @qpu.cx(&mut c, &mut t);
+    }
+    let mt = @qpu.measure(t);
+    let mc = @qpu.measure(c);
+    // SWAP なら制御は 0 に、それ以外は元のまま / after SWAP the control is 0, otherwise it is unchanged
+    mt * 10u8 + mc
+}
+
+fn main() {
+    // 1. ベル状態: 2 つの測定はいつも一致し、0 と 1 の両方が出る / Bell states: the two measurements always agree, and both
+    // 0 and 1 occur
+    let mut same = 0u32;
+    let mut ones = 0u32;
+    let mut i = 0u32;
+    while i < 256u32 {
+        let q0: Qubit<@qpu> = @qpu.alloc().unwrap();
+        let q1: Qubit<@qpu> = @qpu.alloc().unwrap();
+        @qpu.h(&mut q0);
+        @qpu.cx(&mut q0, &mut q1);
+        let m0: u8 = @qpu.measure(q0);
+        let m1: u8 = @qpu.measure(q1);
+        if m0 == m1 {
+            same += 1u32;
+        }
+        ones += m0 as u32;
+        i += 1u32;
+    }
+    put("bell ");
+    put(same as i64);
+    put(" ");
+    print_int((ones > 0u32 && ones < 256u32) as i64);
+
+    // 2. GHZ 状態（3 量子ビット）: 3 つとも一致 / the GHZ state (3 qubits): all three agree
+    let mut ghz = 0u32;
+    let mut j = 0u32;
+    while j < 64u32 {
+        let a = @qpu.alloc().unwrap();
+        let b = @qpu.alloc().unwrap();
+        let c = @qpu.alloc().unwrap();
+        entangle(&mut a, &mut b);
+        @qpu.cx(&mut b, &mut c);
+        let ma = read(a);
+        let mb = read(b);
+        let mc = read(c);
+        if ma == mb && mb == mc {
+            ghz += 1u32;
+        }
+        j += 1u32;
+    }
+    put("ghz ");
+    print_int(ghz as i64);
+
+    // 3. ゲートの恒等式 / gate identities
+    put("gates");
+    let mut k = 0u32;
+    while k < 13u32 {
+        put(" ");
+        put(identity_case(k) as i64);
+        k += 1u32;
+    }
+    print_str("");
+    put("controlled");
+    let mut m = 0u32;
+    while m < 6u32 {
+        put(" ");
+        put(controlled_case(m) as i64);
+        m += 1u32;
+    }
+    print_str("");
+
+    // 4. 受け渡しと Option の場所: take で取り出してから測る / hand-overs and Option places: take, then measure
+    let mut held: [Option<Qubit<@qpu>>; 4] = [Some(one()), @qpu.alloc(), None, Some(one())];
+    put("held ");
+    put(@qpu.len() as i64);
+    let mut sum = 0u32;
+    let mut s = 0usize;
+    while s < 4usize {
+        if let Some(q) = held[s].take() {
+            sum += read(q) as u32;
+        }
+        s += 1usize;
+    }
+    put(" ");
+    put(sum as i64);
+    put(" ");
+    print_int(@qpu.len() as i64);
+
+    // 5. 測らずに有効範囲を出た量子ビットはリセットされて戻る / qubits leaving their scope unmeasured are reset and returned
+    let mut n = 0u32;
+    while n < 1000u32 {
+        forget();
+        n += 1u32;
+    }
+    put("forget ");
+    print_int(@qpu.len() as i64);
+
+    // 6. 確保の上限: 表の容量は 64。PC のエンジンは量子ビットごとのセルなので 20 本とも持てる / the allocation limit: the
+    // table holds 64; the PC engine keeps one cell per qubit, so all 20 fit
+    let mut pool: [Option<Qubit<@qpu>>; 20] = [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None];
+    let mut got = 0u32;
+    let mut p = 0usize;
+    while p < 20usize {
+        pool[p] = @qpu.alloc();
+        if pool[p].is_some() {
+            got += 1u32;
+        }
+        p += 1usize;
+    }
+    put("pool ");
+    put(got as i64);
+    let mut back = 0usize;
+    while back < 20usize {
+        if let Some(q) = pool[back].take() {
+            @qpu.reset(q);
+        }
+        back += 1usize;
+    }
+    put(" ");
+    print_int(@qpu.len() as i64);
+
+    // 7. 回路のバッチ実行: 待たない reclaim で確かめながら古典の計算を進め、reclaim_wait で待つ
+    // batch circuit runs: classical work goes on while the non-blocking reclaim checks, then reclaim_wait waits
+    let f = @qpu.dispatch(BELL, 500);
+    let mut polls = 0u32;
+    while !@qpu.reclaim(f) && polls < 1000000u32 {
+        polls += 1u32;
+    }
+    @qpu.reclaim_wait(f);
+    let total = qpu_bell_count(0) + qpu_bell_count(1) + qpu_bell_count(2) + qpu_bell_count(3);
+    put("batch ");
+    put(total as i64);
+    put(" ");
+    put((qpu_bell_count(1) + qpu_bell_count(2)) as i64);
+    put(" ");
+    print_int((qpu_bell_count(0) > 0u32 && qpu_bell_count(3) > 0u32) as i64);
+    // 仕事の表（64 本）を一周以上使う: 古い引換券も終わっていれば true / more dispatches than the job table (64) holds: old
+    // tickets are true once their jobs are done
+    let mut tickets: [Option<QpuFence<@qpu>>; 80] = [None; 80];
+    let mut d = 0usize;
+    while d < 80usize {
+        tickets[d] = Some(@qpu.dispatch(FLIP, 3));
+        d += 1usize;
+    }
+    let mut done = 0u32;
+    let mut e = 0usize;
+    while e < 80usize {
+        if let Some(t) = tickets[e] {
+            @qpu.reclaim_wait(t);
+            if @qpu.reclaim(t) {
+                done += 1u32;
+            }
+        }
+        e += 1usize;
+    }
+    put("flips ");
+    put(done as i64);
+    put(" ");
+    print_int(qpu_flip_count() as i64);
+}

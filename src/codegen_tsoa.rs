@@ -313,6 +313,8 @@ impl<'a, 'p> Cg<'a, 'p> {
             Some(("gpu_arena（装置がスロットをそのまま読み書きする）", "a gpu_arena (the device reads and writes the slots as they are)"))
         } else if x.qpu {
             Some(("qpu_arena（スロットは装置の量子ビット番号で、走査しない）", "a qpu_arena (its slots are device qubit numbers and are never scanned)"))
+        } else if x.spe {
+            Some(("spe_arena（SPE がスロットを丸ごとローカルストアへ写す）", "an spe_arena (an SPE copies whole slots into its local store)"))
         } else if x.shared {
             Some(("shared arena（全コアで 1 つの実体）", "a shared arena (one instance for every core)"))
         } else if x.gc {

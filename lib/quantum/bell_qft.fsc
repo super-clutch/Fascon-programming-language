@@ -1,0 +1,142 @@
+// quantum::bell_qft — ベル状態・GHZ・量子テレポーテーション・量子フーリエ変換（quantum_arena の単純モード。spe_arena なし）
+// quantum::bell_qft — Bell states, GHZ, quantum teleportation and the quantum Fourier transform (quantum_arena simple
+// mode; no spe_arena)
+//
+//   import quantum::bell_qft;
+//   let m = bell_qft::bell();              // 0（|00>）か 3（|11>） / 0 (|00>) or 3 (|11>)
+//   let g = bell_qft::ghz8();              // 0 か 255 / 0 or 255
+//   let b = bell_qft::teleport(1u8);       // 1（送った値がいつも届く） / 1 (the sent value always arrives)
+//   let x = bell_qft::qft_roundtrip(13);   // 13（QFT → 逆 QFT） / 13 (QFT -> inverse QFT)
+//   let y = bell_qft::phase_estimate(5);   // 5（位相 2π·5/16 を 4 ビットで読む） / 5 (reads the phase 2π·5/16 with 4 bits)
+//
+// 量子ビットは PC の動的なセル分割のエンジン（もつれた量子ビットだけを 1 つのセルに結ぶ。FASCON_QPU_SEED で乱数を固定）か、
+// FASCON_QPU_LIB のプラグイン（include/fascon_accel_abi.h）へ行く。測らずに有効範囲を出る量子ビットは無い（F2734 なし）
+// qubits go to the PC engine with dynamic cell partitioning (only entangled qubits share a cell; FASCON_QPU_SEED fixes
+// the randomness) or to the plugin of FASCON_QPU_LIB (include/fascon_accel_abi.h). No qubit leaves its scope unmeasured
+// (no F2734)
+
+quantum_arena qb: 64;
+
+static TAU: f64 = 6.283185307179586;
+
+// 2^k（f64） / 2^k as f64
+fn pow2(k: u32) -> f64 {
+    (1u32 << k) as f64
+}
+
+// ベル状態 |Φ+> = (|00> + |11>) / √2 を作って 2 つとも測る: (m0 << 1) | m1（いつも 0 か 3） / make the Bell state |Φ+> and
+// measure both: (m0 << 1) | m1 (always 0 or 3)
+fn bell() -> u8 {
+    let a: Qubit<qb> = qb.alloc().unwrap();
+    let b: Qubit<qb> = qb.alloc().unwrap();
+    qb.h(&mut a);
+    qb.cnot(&mut a, &mut b);
+    let m0 = qb.measure(a);
+    let m1 = qb.measure(b);
+    (m0 << 1u8) | m1
+}
+
+// 8 量子ビットの GHZ 状態（測るといつも 0 か 255） / an 8-qubit GHZ state (always 0 or 255 when measured)
+fn ghz8() -> u64 {
+    let mut r: QReg<qb, 8> = qb.alloc_reg(8).unwrap();
+    qb.h_at(&mut r, 0);
+    let mut k = 1u32;
+    while k < 8u32 {
+        qb.cnot_at(&mut r, k - 1u32, k);
+        k += 1u32;
+    }
+    qb.measure_reg(r)
+}
+
+// 量子テレポーテーション: bit（0 / 1）を量子ビットに載せ、ベル対の片方へ送る。測定の結果で X / Z を掛ける（フィードフォワード）
+// quantum teleportation: put bit (0 / 1) on a qubit and send it to one half of a Bell pair; X / Z depend on the
+// measurement results (feed-forward)
+fn teleport(bit: u8) -> u8 {
+    let q: Qubit<qb> = qb.alloc().unwrap();
+    let a: Qubit<qb> = qb.alloc().unwrap();
+    let b: Qubit<qb> = qb.alloc().unwrap();
+    if bit == 1u8 {
+        qb.x(&mut q);
+    }
+    qb.h(&mut a);
+    qb.cnot(&mut a, &mut b);
+    qb.cnot(&mut q, &mut a);
+    qb.h(&mut q);
+    let m1 = qb.measure(q);
+    let m2 = qb.measure(a);
+    if m2 == 1u8 {
+        qb.x(&mut b);
+    }
+    if m1 == 1u8 {
+        qb.z(&mut b);
+    }
+    qb.measure(b)
+}
+
+// 逆量子フーリエ変換（4 量子ビット。量子ビット k が整数のビット k） / the inverse quantum Fourier transform (4 qubits; qubit k
+// is bit k of the integer)
+fn iqft4(r: &mut QReg<qb, 4>) {
+    let mut j = 4u32;
+    while j > 0u32 {
+        j -= 1u32;
+        let mut m = 0u32;
+        while m + j + 1u32 < 4u32 {
+            qb.cp_at(r, 3u32 - m, j, 0.0 - TAU * pow2(m) / pow2(4u32 - j));
+            m += 1u32;
+        }
+        qb.h_at(r, j);
+    }
+    qb.swap_at(r, 0, 3);
+    qb.swap_at(r, 1, 2);
+}
+
+// 量子フーリエ変換（逆変換の操作を逆の順に、角度の符号を変えて） / the quantum Fourier transform (the inverse transform
+// backwards, with the angles negated)
+fn qft4(r: &mut QReg<qb, 4>) {
+    qb.swap_at(r, 0, 3);
+    qb.swap_at(r, 1, 2);
+    let mut j = 0u32;
+    while j < 4u32 {
+        qb.h_at(r, j);
+        let mut m = 3u32 - j;
+        while m > 0u32 {
+            m -= 1u32;
+            qb.cp_at(r, 3u32 - m, j, TAU * pow2(m) / pow2(4u32 - j));
+        }
+        j += 1u32;
+    }
+}
+
+// |x> を QFT して逆 QFT で戻す（いつも x。x は 0〜15） / QFT |x> and bring it back with the inverse QFT (always x; x is 0 to 15)
+fn qft_roundtrip(x: u32) -> u64 {
+    let mut r: QReg<qb, 4> = qb.alloc_reg(4).unwrap();
+    let mut k = 0u32;
+    while k < 4u32 {
+        if (x >> k) & 1u32 == 1u32 {
+            qb.x_at(&mut r, k);
+        }
+        k += 1u32;
+    }
+    qft4(&mut r);
+    iqft4(&mut r);
+    qb.measure_reg(r)
+}
+
+// 位相推定の読み出し: 位相 2π·k/16 を各量子ビットに載せたフーリエ基底の状態を逆 QFT で読む（いつも k） / the read-out of
+// phase estimation: the Fourier basis state carrying the phase 2π·k/16 is read with the inverse QFT (always k)
+fn phase_estimate(k: u32) -> u64 {
+    let mut r: QReg<qb, 4> = qb.alloc_reg(4).unwrap();
+    let mut j = 0u32;
+    while j < 4u32 {
+        qb.h_at(&mut r, j);
+        qb.p_at(&mut r, j, TAU * (k as f64) / pow2(4u32 - j));
+        j += 1u32;
+    }
+    iqft4(&mut r);
+    qb.measure_reg(r)
+}
+
+// 使用中の量子ビットの数（漏れの確かめに） / qubits in use (to check for leaks)
+fn in_use() -> u32 {
+    qb.len() as u32
+}

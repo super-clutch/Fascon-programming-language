@@ -1,0 +1,49 @@
+// テスト: spe_arena を使わない単純モードの光（photonic_arena）
+//   - Hong-Ou-Mandel 干渉: 2 つの単一光子を 50:50 のビームスプリッタへ入れると、同時計数はいつも 0（光子の数の和は 2）
+//   - コヒーレント光（振幅 6）を位相 π だけ回してホモダインで測ると、いつも負（平均 -8.49、標準偏差 0.71）
+//   - 光バスの θ = π/2 のビームスプリッタはモード 0 の光をモード 1 へ運ぶ
+// test: the simple mode of light (photonic_arena) without spe_arena
+//   - Hong-Ou-Mandel interference: two single photons into a 50:50 beam splitter never give a coincidence (the photon count
+//     sums to 2)
+//   - coherent light (amplitude 6) rotated by π and measured with homodyne detection is always negative (mean -8.49,
+//     standard deviation 0.71)
+//   - a beam splitter at θ = π/2 on an optical bus carries the light of mode 0 to mode 1
+photonic_arena @opt: 64;
+
+static PI: f64 = 3.141592653589793;
+
+fn main() {
+    let mut coinc = 0u32;
+    let mut two = 0u32;
+    let mut i = 0u32;
+    while i < 200u32 {
+        let a: OptMode<@opt> = @opt.alloc().unwrap();
+        let b: OptMode<@opt> = @opt.alloc().unwrap();
+        @opt.single_photon(&mut a);
+        @opt.single_photon(&mut b);
+        @opt.beam_splitter(&mut a, &mut b, PI / 4.0, 0.0);
+        let na = @opt.photon_detect(a);
+        let nb = @opt.photon_detect(b);
+        if na == 1u32 && nb == 1u32 {
+            coinc += 1u32;
+        }
+        if na + nb == 2u32 {
+            two += 1u32;
+        }
+        i += 1u32;
+    }
+    put("hom ");
+    put(coinc as i64);
+    put(" ");
+    print_int(two as i64);
+    let c: OptMode<@opt> = @opt.alloc().unwrap();
+    @opt.displace(&mut c, 6.0, 0.0);
+    @opt.phase_shift(&mut c, PI);
+    let x = @opt.homodyne(c, 0.0);
+    print_int((x < 0.0) as i64);
+    let mut bus: OptBus<@opt, 8> = @opt.alloc_bus(8).unwrap();
+    @opt.displace_at(&mut bus, 0, 6.0, 0.0);
+    @opt.beam_splitter_at(&mut bus, 0, 1, PI / 2.0, 0.0);
+    print_int(@opt.detect_bus(bus) as i64);
+    print_int(@opt.len() as i64);
+}

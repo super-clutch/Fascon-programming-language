@@ -93,6 +93,9 @@ struct FnFacts {
     /// 装置の完了を待つ `reclaim_wait`: (場所, 閉じた区間の中か) / `reclaim_wait` waiting for the device: (site, inside a
     /// closed section)
     gpu_waits: Vec<(Span, bool)>,
+    /// Cell・光・量子の拡張のバッチフラッシュと完了待ち（F3911）: (場所, 閉じた区間の中か) / batch flushes and completion
+    /// waits of the Cell, photonic and quantum extensions (F3911): (site, inside a closed section)
+    accel_flush: Vec<(Span, bool)>,
     /// このコアの割り込みを開く（irq_open / enter） / opens the interrupts of this core (irq_open / enter)
     opens_local: bool,
     /// ロックを持ったまま（critical の中）の切り替え・割り込み待ち（マルチコアでは F2603）
@@ -299,6 +302,19 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.expr(a, false);
                 }
                 match k {
+                    // Cell・光・量子の拡張（2026-12）: 列を送る・完了を待つ操作は閉じた区間と割り込みでは F3911。ほかの操作
+                    // （積むだけ）は表と装置の状態を書く / the Cell, photonic and quantum extensions (December 2026):
+                    // operations that send the queue or wait are F3911 in closed sections and interrupts; the others (queue
+                    // only) write the table and the device state
+                    Some(k2) if self.s.accel_flush_op(&k2).is_some() => {
+                        let a = self.s.accel_flush_op(&k2).unwrap_or(0);
+                        self.acc(a, true, e.span);
+                        self.f.accel_flush.push((e.span, self.closed > self.sleepless));
+                    }
+                    Some(k2) if self.s.accel_op_arena(&k2).is_some() => {
+                        let a = self.s.accel_op_arena(&k2).unwrap_or(0);
+                        self.acc(a, true, e.span);
+                    }
                     Some(MethodKind::ArenaGet(a)) | Some(MethodKind::ArenaContains(a)) | Some(MethodKind::ArenaLen(a)) | Some(MethodKind::ArenaValidate(a)) => self.acc(a, false, e.span),
                     // generic-os の共有アリーナの free は Per-CPU マガジンと RCU の遅延回収でロックフリー（critical は要らない）
                     // on generic-os a free of a shared arena is lock-free (per-CPU magazines + RCU-deferred reclamation; no critical)
@@ -489,6 +505,11 @@ pub fn analyze(s: &mut Sema) {
     // 閉じた区間の中で装置の完了を待つ reclaim_wait（F2603）: 割り込みやタスクが無いプログラムでも / reclaim_wait waiting
     // for the device inside a closed section (F2603), even in programs without interrupts or tasks
     for ff in facts.iter() {
+        for (sp, closed) in &ff.accel_flush {
+            if *closed {
+                s.diags.push(f3911(*sp, "閉じた区間（`critical`・並列走査・割り込みハンドラ）の中", "inside a closed section (`critical`, a parallel scan or an interrupt handler)"));
+            }
+        }
         for (sp, closed) in &ff.gpu_waits {
             if *closed {
                 s.diags.push(
@@ -602,7 +623,9 @@ pub fn analyze(s: &mut Sema) {
     }
     // 全コアで 1 つの実体（共有アリーナ・マルチコアの dma_arena） / regions with one instance for every core (shared arenas,
     // and dma_arena on multi-core)
-    let global = |a: usize| s.t.arenas[a].shared || (s.smp && (s.t.arenas[a].dma || s.t.arenas[a].gpu || s.t.arenas[a].qpu));
+    // spe_arena も全コアで 1 つ（ローカルストアのレーンと引換券の表を共有する） / an spe_arena is one instance too (the
+    // local-store lanes and fence tables are shared)
+    let global = |a: usize| s.t.arenas[a].shared || (s.smp && (s.t.arenas[a].dma || s.t.arenas[a].gpu || s.t.arenas[a].qpu || s.t.arenas[a].spe));
     // P1: 保護なしアクセス（F2601） / unprotected access
     let mut shared: Vec<(usize, String)> = Vec::new();
     let mut seen: HashSet<(u32, usize)> = HashSet::new();
@@ -800,6 +823,11 @@ pub fn analyze(s: &mut Sema) {
             }
         }
         if in_irq.contains(&f) {
+            for (sp, closed) in &facts[f].accel_flush {
+                if !*closed {
+                    diags.push(f3911(*sp, "割り込みの文脈（この関数は割り込みハンドラから届きます）", "in interrupt context (this function is reachable from an interrupt handler)"));
+                }
+            }
             for (sp, closed) in &facts[f].gpu_waits {
                 if !*closed {
                     diags.push(
@@ -894,4 +922,19 @@ pub fn analyze(s: &mut Sema) {
         s.diags.push(d);
     }
     s.ctx = CtxInfo { any_roots, preemptive, irq_fns, task_entries, env_all, shared, criticals };
+}
+
+/// F3911: Cell・光・量子の拡張のバッチフラッシュ・完了待ちを、止まってはいけない区間で行った / F3911: a batch flush or
+/// completion wait of the Cell, photonic and quantum extensions in a section that must not stall
+pub fn f3911(sp: Span, where_ja: &str, where_en: &str) -> Diag {
+    Diag::error(
+        "F3911",
+        sp,
+        format!("{}で、光・量子・SPE のコマンドの列を送る（バッチフラッシュ）か完了を待つ操作をしています（measure・measure_reg・reset_reg・photon_detect・homodyne・detect_bus・quench_bus・dispatch・dispatch_mvm・reclaim_wait）", where_ja),
+        format!("an operation that sends the photonic / quantum / SPE command queue (a batch flush) or waits for completion (measure, measure_reg, reset_reg, photon_detect, homodyne, detect_bus, quench_bus, dispatch, dispatch_mvm, reclaim_wait) is done {}", where_en),
+    )
+    .hint(
+        "装置との往復は数マイクロ秒〜数ミリ秒かかり、割り込みを止めたまま・ロックを持ったまま・RCU の読み手のまま待つと、ほかのコアと完了の通知まで止まります。ゲートや素子を積むのは区間の中でよく、送る・待つ操作は区間の外へ出してください（完了は待たない reclaim(f) でも確かめられます）",
+        "a round trip to the device takes microseconds to milliseconds, and waiting with interrupts masked, a lock held or inside an RCU reader stalls the other cores and the completion notice itself. Queueing gates and elements inside the section is fine; move the operations that send or wait outside it (completion can also be checked with the non-blocking reclaim(f))",
+    )
 }

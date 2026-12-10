@@ -306,7 +306,7 @@ pub fn rewrite(toks: &mut Vec<Token>, ex: &Expanded, main_len: u32) -> Vec<Diag>
     for k in 0..n {
         // 引数の並び `fn 名前(...)` の中か / inside the parameter list of `fn name(...)`
         match &out[k].tok {
-            Tok::LParen if k >= 2 && matches!(out[k - 2].tok, Tok::Fn) && !in_params => {
+            Tok::LParen if k >= 2 && (matches!(out[k - 2].tok, Tok::Fn) || matches!(&out[k - 2].tok, Tok::Ident(w) if w == "seq")) && !in_params => {
                 in_params = true;
                 param_depth = 1;
                 continue;
@@ -331,11 +331,12 @@ pub fn rewrite(toks: &mut Vec<Token>, ex: &Expanded, main_len: u32) -> Vec<Diag>
         }
         let prev_dot = k > 0 && matches!(out[k - 1].tok, Tok::Dot | Tok::ColonColon);
         let next_colon = matches!(out.get(k + 1).map(|x| &x.tok), Some(Tok::Colon));
-        // 宣言の名前（let・const・static・arena・bump_arena・mmio・chan・task_arena・dma_arena・dma・user_mem）の後の `:` は
-        // フィールド名ではない / a `:` after a declared name (let, const, static, arena, ...) is not a field name
+        // 宣言の名前（let・const・static・arena・bump_arena・mmio・chan・task_arena・dma_arena・dma・user_mem・spe_arena・
+        // photonic_arena・quantum_arena）の後の `:` はフィールド名ではない / a `:` after a declared name (let, const, static,
+        // arena, ...) is not a field name
         let after_binder = k > 0
             && (matches!(out[k - 1].tok, Tok::Let | Tok::Mut | Tok::Const | Tok::Static | Tok::ArenaKw | Tok::BumpArena | Tok::Mmio | Tok::PortIo)
-                || matches!(&out[k - 1].tok, Tok::Ident(w) if matches!(w.as_str(), "chan" | "task_arena" | "gc_arena" | "gpu_arena" | "qpu_arena" | "dma_arena" | "dma" | "user_mem")));
+                || matches!(&out[k - 1].tok, Tok::Ident(w) if matches!(w.as_str(), "chan" | "task_arena" | "gc_arena" | "gpu_arena" | "qpu_arena" | "dma_arena" | "dma" | "user_mem" | "spe_arena" | "photonic_arena" | "quantum_arena")));
         if prev_dot || (next_colon && !in_params && !after_binder) {
             continue;
         }

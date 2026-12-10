@@ -1,0 +1,18 @@
+// self_index_quantum.fsc — quantum_arena のレジスタの 2 量子ビットのゲートで、実行時に制御と標的が同じになるとパニック 0x0016 で
+// 止まる（定数・同じ変数なら F2735）。tests/run_tests.py が終了コードとパニックの番号を確かめる
+// a two-qubit gate of a quantum_arena register whose control and target turn out equal at run time stops with panic 0x0016
+// (the same constant or variable is F2735); tests/run_tests.py checks the exit code and the panic
+quantum_arena @qpu: 8;
+
+fn pick(n: u32) -> u32 {
+    n / 2u32
+}
+
+fn main() {
+    let mut r: QReg<@qpu, 4> = @qpu.alloc_reg(4).unwrap();
+    @qpu.h_at(&mut r, 0);
+    print_str("before");
+    @qpu.cnot_at(&mut r, pick(2), pick(3));
+    print_str("not reached");
+    @qpu.reset_reg(r);
+}

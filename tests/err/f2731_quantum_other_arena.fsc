@@ -1,0 +1,12 @@
+// expect: F2731
+// 別の quantum_arena の量子ビットを 2 量子ビットのゲートに渡した / qubits of two quantum_arenas in one two-qubit gate
+quantum_arena @a: 8;
+quantum_arena @b: 8;
+
+fn main() {
+    let x: Qubit<@a> = @a.alloc().unwrap();
+    let y: Qubit<@b> = @b.alloc().unwrap();
+    @a.cnot(&mut x, &mut y);
+    print_int(@a.measure(x) as i64);
+    print_int(@b.measure(y) as i64);
+}

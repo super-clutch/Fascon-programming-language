@@ -1,0 +1,9 @@
+// expect: F0499
+// quantum_arena: 同じ量子ビットを 2 回 &mut で借りた cnot / quantum_arena: a cnot borrowing one qubit twice with &mut
+quantum_arena @qpu: 8;
+
+fn main() {
+    let q: Qubit<@qpu> = @qpu.alloc().unwrap();
+    @qpu.cnot(&mut q, &mut q);
+    print_int(@qpu.measure(q) as i64);
+}

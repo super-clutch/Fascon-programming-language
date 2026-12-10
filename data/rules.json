@@ -396,7 +396,7 @@
   }
  },
  {
-  "code": "F2710",
+  "code": "F2730",
   "math": {
    "ja": "qpu_arena q の容量 N は 1 ≤ N ≤ 4096。操作の名前 m は O = {alloc, measure, reset, dispatch, reclaim, reclaim_wait, len, capacity} とゲートの集合 G = {h, x, y, z, s, sdg, t, tdg, rx, ry, rz, p, cx, cy, cz, swap, cp, crz} の和に属さなければならない。G のどのゲートも U(2)（1 量子ビット）か U(4)（2 量子ビット）のユニタリで、θ を取るものは U(θ) の 1 径数族（RZ(θ) = diag(e^(-iθ/2), e^(iθ/2)) など）。",
    "en": "The capacity N of a qpu_arena q satisfies 1 ≤ N ≤ 4096. An operation name m must belong to O = {alloc, measure, reset, dispatch, reclaim, reclaim_wait, len, capacity} or to the gate set G = {h, x, y, z, s, sdg, t, tdg, rx, ry, rz, p, cx, cy, cz, swap, cp, crz}. Every gate of G is a unitary in U(2) (one qubit) or U(4) (two qubits); those taking θ are one-parameter families U(θ) (RZ(θ) = diag(e^(-iθ/2), e^(iθ/2)), ...)."
@@ -407,7 +407,7 @@
   }
  },
  {
-  "code": "F2711",
+  "code": "F2731",
   "math": {
    "ja": "量子ビットと引換券は表ごとの型: q : Qubit⟨Q⟩、f : QpuFence⟨Q⟩ は Q の操作にだけ渡せる（Q ≠ Q′ なら Qubit⟨Q⟩ ≢ Qubit⟨Q′⟩）。2 量子ビットのゲート U ∈ U(4) は同じレジスタ H_Q^(⊗n) の中でだけ働く。スロットを読む操作（for・@q[h]）は状態の観測になるので、型として無い（観測は measure だけ）。",
    "en": "Qubits and tickets are typed per table: q : Qubit⟨Q⟩ and f : QpuFence⟨Q⟩ may only be passed to operations of Q (Qubit⟨Q⟩ ≢ Qubit⟨Q′⟩ for Q ≠ Q′). A two-qubit gate U ∈ U(4) acts within one register H_Q^(⊗n). Operations reading slots (for, @q[h]) would amount to observing the state, so they do not exist in the type (measure is the only observation)."
@@ -418,7 +418,7 @@
   }
  },
  {
-  "code": "F2712",
+  "code": "F2732",
   "math": {
    "ja": "複製不可能定理: すべての |ψ⟩ について U(|ψ⟩ ⊗ |0⟩) = |ψ⟩ ⊗ |ψ⟩ となるユニタリ U は無い。そこで Qubit は線形（アフィン）な資源で、各値はちょうど 1 つの持ち主から高々 1 回消費される: Γ, q : Qubit ⊢ e のとき q は e の中で高々 1 回移動する。移動検査が追えるのはローカルの束縛だけなので、Qubit を含む型 τ は Store(τ)（構造体・アリーナ・own・チャネル・static）に現れてはならない。",
    "en": "No-cloning theorem: there is no unitary U with U(|ψ⟩ ⊗ |0⟩) = |ψ⟩ ⊗ |ψ⟩ for every |ψ⟩. Qubit is therefore a linear (affine) resource: every value is consumed at most once by exactly one owner; for Γ, q : Qubit ⊢ e, q is moved at most once in e. The move checker follows local bindings only, so a type τ containing Qubit must not occur in Store(τ) (structs, arenas, own, channels, statics)."
@@ -429,7 +429,7 @@
   }
  },
  {
-  "code": "F2713",
+  "code": "F2733",
   "math": {
    "ja": "--qpu=off のスタブの意味: alloc ↦ スロットの番号、どのゲート U ↦ 恒等写像 I、measure ↦ 0、dispatch(c, n) ↦ 回路 c をスタブの上で n 回（その場で）、f := 完了済み。一般に ⟦P⟧_stub ≠ ⟦P⟧_quantum（測定の分布が変わる）ので警告にする。",
    "en": "The meaning of the --qpu=off stub: alloc ↦ the slot number, every gate U ↦ the identity I, measure ↦ 0, dispatch(c, n) ↦ circuit c run n times on the stub (in place), f := complete. In general ⟦P⟧_stub ≠ ⟦P⟧_quantum (the measurement distribution changes), hence the warning."
@@ -440,7 +440,7 @@
   }
  },
  {
-  "code": "F2714",
+  "code": "F2734",
   "title": {
    "ja": "measure も reset もされずに有効範囲を出た量子ビット（警告）",
    "en": "a qubit leaving its scope without measure or reset (warning)"
@@ -451,7 +451,7 @@
   }
  },
  {
-  "code": "F2715",
+  "code": "F2735",
   "title": {
    "ja": "レジスタのゲートで制御と標的が同じ量子ビット",
    "en": "a register gate whose control and target are one qubit"
@@ -492,6 +492,215 @@
   "title": {
    "ja": "計算ノードの形の違反",
    "en": "compute node shape violation"
+  }
+ },
+ {
+  "code": "F2710",
+  "title": {
+   "ja": "spe_arena の塊とローカルストア",
+   "en": "an spe_arena chunk and the local store"
+  },
+  "math": {
+   "ja": "sizeof(T) ≤ LS（LS = #[local_store]、1,024 ≤ LS ≤ 16 MiB）。DMA の踏み台は get(T → LS) ; kernel ; put(LS → T) なので、塊が LS を超えると写せない。容量 N は 1〜4096。",
+   "en": "sizeof(T) ≤ LS (LS = #[local_store], 1,024 ≤ LS ≤ 16 MiB). The DMA trampoline is get(T -> LS) ; kernel ; put(LS -> T), so a chunk larger than LS cannot be copied. The capacity N is 1 to 4096."
+  }
+ },
+ {
+  "code": "F2711",
+  "title": {
+   "ja": "SpeBuf / SpeFence の表",
+   "en": "the table of a SpeBuf / SpeFence"
+  },
+  "math": {
+   "ja": "h : SpeBuf<@s> は @s の dispatch / reclaim / free にだけ型が合う。for id in @s は禁止: 貸し出し中のスロット i（SPE が持つ）と PPE の読み書きが同時に起こりうる。",
+   "en": "h : SpeBuf<@s> type-checks only with dispatch / reclaim / free of @s. for id in @s is forbidden: slot i on loan (held by an SPE) and PPE reads and writes could happen at once."
+  }
+ },
+ {
+  "code": "F2712",
+  "title": {
+   "ja": "#[spe_kernel] の純粋さ",
+   "en": "the purity of #[spe_kernel]"
+  },
+  "math": {
+   "ja": "E(k) ⊆ {chunk の読み書き, 引数, 定数}。アリーナ・ヒープ・I/O・同期・関数の値・純粋でない呼び出しのどれかが k から届けば拒否（ローカルストアの外は SPE から見えない）。",
+   "en": "E(k) ⊆ {reads and writes of chunk, the argument, constants}. If an arena, the heap, I/O, synchronization, a function value or an impure call is reachable from k, it is rejected (nothing outside the local store is visible from an SPE)."
+  }
+ },
+ {
+  "code": "F2713",
+  "title": {
+   "ja": "--spe=off の spe_arena（警告）",
+   "en": "spe_arena under --spe=off (warning)"
+  },
+  "math": {
+   "ja": "スタブ: dispatch(k, a, h) ↦ k(&mut @s[h], a) をその場で、f := 完了済み。結果は同じだが並列にならない。",
+   "en": "The stub: dispatch(k, a, h) ↦ k(&mut @s[h], a) in place, f := complete. The result is the same but nothing runs in parallel."
+  }
+ },
+ {
+  "code": "F2714",
+  "title": {
+   "ja": "spe_arena の要素は POD",
+   "en": "the element of an spe_arena is POD"
+  },
+  "math": {
+   "ja": "T ∈ POD ⇔ T は整数・浮動小数点数・bool、またはその配列・構造体。memcpy(LS, T) が意味を保つのは POD だけ。",
+   "en": "T ∈ POD ⇔ T is an integer, float or bool, or an array / struct of them. memcpy(LS, T) preserves meaning only for POD."
+  }
+ },
+ {
+  "code": "F2715",
+  "title": {
+   "ja": "bind_spe の最小タイル",
+   "en": "the minimum tile of bind_spe"
+  },
+  "math": {
+   "ja": "量子: 16 · 2^11 = 32,768 ≤ LS。光: 16 · 1,024 = 16,384 ≤ LS（振幅 1 つ = 実部と虚部で 16 バイト）。",
+   "en": "Quantum: 16 · 2^11 = 32,768 ≤ LS. Photonic: 16 · 1,024 = 16,384 ≤ LS (one amplitude = 16 bytes of real and imaginary parts)."
+  }
+ },
+ {
+  "code": "F2720",
+  "title": {
+   "ja": "photonic_arena の容量と光学操作",
+   "en": "photonic_arena capacity and optical operations"
+  },
+  "math": {
+   "ja": "1 ≤ cap ≤ 4096、1 ≤ N ≤ min(64, cap)。操作は決まった集合 O_opt の中、elem の定数の番号は組み込みの集合の中。",
+   "en": "1 ≤ cap ≤ 4096, 1 ≤ N ≤ min(64, cap). Operations lie in the fixed set O_opt and constant elem numbers in the built-in set."
+  }
+ },
+ {
+  "code": "F2721",
+  "title": {
+   "ja": "光のハンドルの表",
+   "en": "the table of an optical handle"
+  },
+  "math": {
+   "ja": "m : OptMode<@o> は @o の操作にだけ型が合い、@o[m] は無い（光の状態は検出 D でしか観測できない）。",
+   "en": "m : OptMode<@o> type-checks only with operations of @o, and there is no @o[m] (the state of light is observed only through a detection D)."
+  }
+ },
+ {
+  "code": "F2722",
+  "title": {
+   "ja": "光モードの保存の禁止",
+   "en": "no storing of optical modes"
+  },
+  "math": {
+   "ja": "複製不可能: どの時点でもモード m の持ち主は 1 つ。ワイヤ・ABI・共有・GC は 2 つ目の道を作るので、そこへの格納を拒否する。",
+   "en": "No cloning: at any point mode m has one owner. Wires, ABIs, sharing and the GC create a second path, so storing there is rejected."
+  }
+ },
+ {
+  "code": "F2723",
+  "title": {
+   "ja": "--photonic=off の photonic_arena（警告）",
+   "en": "photonic_arena under --photonic=off (warning)"
+  },
+  "math": {
+   "ja": "スタブ: どの素子 U ↦ I、検出 ↦ 0。一般に ⟦P⟧_stub ≠ ⟦P⟧_photonic。",
+   "en": "The stub: every element U ↦ I, detections ↦ 0. In general ⟦P⟧_stub ≠ ⟦P⟧_photonic."
+  }
+ },
+ {
+  "code": "F2724",
+  "title": {
+   "ja": "検出も遮断もされずに有効範囲を出た光モード（警告）",
+   "en": "an optical mode leaving its scope without detection or quench (warning)"
+  },
+  "math": {
+   "ja": "有効範囲を出る点 p ごとに、p に届くどれかの道で m が検出・遮断・移動されていなければ（may-hold の前向きデータフロー: 合流は和集合）警告し、drop(m) = quench(m)（真空へ戻して返す）を入れる。",
+   "en": "For every point p leaving a scope, m is reported when it was not detected, quenched or moved on some path reaching p (a forward may-hold dataflow; joins take the union), and drop(m) = quench(m) (back to the vacuum and returned) is inserted."
+  }
+ },
+ {
+  "code": "F2725",
+  "title": {
+   "ja": "光バスの素子で同じモード",
+   "en": "one mode twice in a bus element"
+  },
+  "math": {
+   "ja": "2 入力の素子 E_{i,j} は i ≠ j でだけ定義される。const_eval(i) = const_eval(j) か同じ束縛ならコンパイル時に拒否し、実行時に i = j ならパニック 0x0015。",
+   "en": "A two-input element E_{i,j} is defined only for i ≠ j. const_eval(i) = const_eval(j) or the same binding is rejected at compile time, and i = j at run time panics with 0x0015."
+  }
+ },
+ {
+  "code": "F3910",
+  "title": {
+   "ja": "--target hpc の計算コアからの光・量子の操作（警告）",
+   "en": "photonic / quantum operations from compute cores under --target hpc (warning)"
+  },
+  "math": {
+   "ja": "計算コアのルート r から呼び出しの閉包で届く関数 f に光・量子の操作があれば警告（#[allow(hpc_io)] の f を除く）。",
+   "en": "A function f reachable from a compute root r through the call closure that performs photonic / quantum operations is reported (except f marked #[allow(hpc_io)])."
+  }
+ },
+ {
+  "code": "F3911",
+  "title": {
+   "ja": "閉じた区間の中のバッチフラッシュ",
+   "en": "a batch flush inside a closed section"
+  },
+  "math": {
+   "ja": "flush / wait の操作 o が、割り込みを止めた区間・rcu_read・atomic の中にあれば拒否する（どのターゲットでも）。o の時間は装置しだいで有界でない。",
+   "en": "An operation o that flushes or waits is rejected inside interrupt-masked sections, rcu_read or atomic (on every target); the time of o depends on the device and is unbounded."
+  }
+ },
+ {
+  "code": "F2910",
+  "title": {
+   "ja": "seq の形",
+   "en": "the shape of a seq"
+  },
+  "math": {
+   "ja": "seq f(s, ..) -> bool { Kᵢ => Bᵢ } ≡ fn f(s, ..) -> bool { match S { Kᵢ => { Bᵢ ; false }, DONE => true, _ => panic(0x0017) } }。S = *s | s.field | t[s].field、型 ∈ {u8, u16, u32}、DONE = 型の最大値、0 ∈ {Kᵢ}、Kᵢ < DONE。next(K) = { S = K ; return false }、done() = { S = DONE ; return true }。",
+   "en": "seq f(s, ..) -> bool { Kᵢ => Bᵢ } ≡ fn f(s, ..) -> bool { match S { Kᵢ => { Bᵢ ; false }, DONE => true, _ => panic(0x0017) } }, with S = *s | s.field | t[s].field of type ∈ {u8, u16, u32}, DONE = the largest value of the type, 0 ∈ {Kᵢ}, Kᵢ < DONE. next(K) = { S = K ; return false }, done() = { S = DONE ; return true }."
+  }
+ },
+ {
+  "code": "F2911",
+  "title": {
+   "ja": "ステップの番号は重ならない",
+   "en": "step numbers are distinct"
+  },
+  "math": {
+   "ja": "i ≠ j ⇒ Kᵢ ≠ Kⱼ（switch の case は番号ごとに 1 つ）。",
+   "en": "i ≠ j ⇒ Kᵢ ≠ Kⱼ (the switch has one case per number)."
+  }
+ },
+ {
+  "code": "F2912",
+  "title": {
+   "ja": "next の行き先",
+   "en": "the target of next"
+  },
+  "math": {
+   "ja": "ステップ Kᵢ の本体の next(K) ごとに K はコンパイル時の定数で K ∈ {Kⱼ}。遷移 E = {(Kᵢ, K)}。",
+   "en": "For every next(K) in the body of step Kᵢ, K is a compile-time constant and K ∈ {Kⱼ}; the transitions are E = {(Kᵢ, K)}."
+  }
+ },
+ {
+  "code": "F2913",
+  "title": {
+   "ja": "ステップ 0 からの到達（警告）",
+   "en": "reachability from step 0 (warning)"
+  },
+  "math": {
+   "ja": "R = E を 0 から幅優先でたどって届く集合。K ∉ R のステップは決して走らない。",
+   "en": "R = the set reached by a breadth-first walk of E from 0; a step K ∉ R never runs."
+  }
+ },
+ {
+  "code": "F2914",
+  "title": {
+   "ja": "完了への到達",
+   "en": "reaching completion"
+  },
+  "math": {
+   "ja": "D = {Kᵢ : Bᵢ が done() を呼ぶ}。R ∩ D = ∅ なら、どの呼び出しも true を返さない（完了を待つ側は終わらない）。",
+   "en": "D = {Kᵢ : Bᵢ calls done()}. If R ∩ D = ∅, no call returns true (whoever waits for completion never finishes)."
   }
  }
 ]
