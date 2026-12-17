@@ -1,0 +1,70 @@
+// extern "C" の取り込みに渡す、呼び出しの間だけのビュー（2026-12）: &[u8]・&mut [u8]・&[T; N]・&T / &mut T（T は整数・
+// bool・f32 / f64・#[stable_abi] の構造体）と、値で渡す f32 / f64。C の側は views.c
+// views valid for the call only passed to extern "C" imports (December 2026): &[u8], &mut [u8], &[T; N], &T / &mut T
+// (T an integer, bool, f32 / f64 or a #[stable_abi] struct), and f32 / f64 by value. The C side is views.c
+#[stable_abi]
+struct Vec3 { x: f64, y: f64, z: f64 }
+
+#[stable_abi]
+struct Sample { id: u32, ok: bool, w: [f32; 2] }
+
+extern "C" fn c_sum(data: &[u8]) -> u64;
+extern "C" fn c_fill(out: &mut [u8], v: u8);
+extern "C" fn c_mean(xs: &[f32; 4]) -> f64;
+extern "C" fn c_len(v: &Vec3) -> f64;
+extern "C" fn c_scale(v: &mut Vec3, k: f64);
+extern "C" fn c_get(out: &mut i64) -> i32;
+extern "C" fn c_halve(x: f32) -> f32;
+extern "C" fn c_samples(s: &[Sample; 2]) -> f32;
+
+struct Task { count: u64, weight: u64 }
+arena rows: Vec3[4];
+arena tasks: Task[8];
+
+fn total() -> u64 {
+    let mut s: u64 = 0;
+    for id in tasks {
+        s += tasks[id].count;
+    }
+    s
+}
+
+fn main() {
+    let mut buf = [1u8, 2, 3, 250];
+    print_int(c_sum(&buf) as i64);
+    c_fill(&mut buf, 9);
+    print_int(c_sum(&buf) as i64);
+    let xs = [1.0f32, 2.0, 3.0, 4.0];
+    print_int((c_mean(&xs) * 100.0) as i64);
+    let mut v = Vec3 { x: 3.0, y: 4.0, z: 12.0 };
+    print_int(c_len(&v) as i64);
+    c_scale(&mut v, 2.0);
+    print_int(v.z as i64);
+    let mut g: i64 = 0;
+    print_int(c_get(&mut g) as i64);
+    print_int(g);
+    print_int((c_halve(9.0) * 10.0) as i64);
+    let ss = [Sample { id: 1, ok: true, w: [0.5, 1.5] }, Sample { id: 2, ok: false, w: [10.0, 20.0] }];
+    print_int(c_samples(&ss) as i64);
+    // 表の行へのビュー（世代の検査を通った行） / a view of a table row (one that passed the generation check)
+    match rows.alloc(Vec3 { x: 1.0, y: 2.0, z: 2.0 }) {
+        Some(id) => {
+            c_scale(&mut rows[id], 10.0);
+            print_int(c_len(&rows[id]) as i64);
+        }
+        None => print_int(-1),
+    }
+    // 集計の列を持つフィールドへの &mut: 呼び出しの後で写しが作り直される / &mut to a field with a reduction column: the
+    // mirror is rebuilt after the call
+    let mut k: u64 = 0;
+    while k < 4 {
+        match tasks.alloc(Task { count: k, weight: 1 }) {
+            Some(id) => c_add(&mut tasks[id].count, 100),
+            None => {}
+        }
+        k += 1;
+    }
+    print_int(total() as i64);
+}
+
+extern "C" fn c_add(v: &mut u64, by: u64);

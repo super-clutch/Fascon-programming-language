@@ -1,0 +1,42 @@
+// C から公開の関数を呼び戻す（ビューを取る取り込み。正誤表 6、2026-12）: extern "C" の取り込みは、呼び出しの間に C が
+// 公開の extern "C" の関数をどれでも呼び戻せるものとして扱う。callback.c の c_with_view はビューに書いてから release_job を
+// 呼んで行を解放するので、呼び出しの前の生存の証明は消え、そのあとの jobs[id] は世代を確かめて 0x000D で止まる。
+// fascon stack は C の関数の予算の上に release_job のフレームを積む。値だけを取る取り込みは callback_value.fsc
+// calling back from C (an import taking views; errata item 6, December 2026): an extern "C" import is treated as able to
+// call back any exported extern "C" function during the call. c_with_view in callback.c writes through the view and calls
+// release_job, which frees the row, so the liveness proof made before the call expires and jobs[id] afterwards checks
+// the generation and stops with 0x000D. fascon stack stacks the frame of release_job on top of the budget of the C
+// function. An import taking values only is callback_value.fsc
+struct Job { n: u32 }
+arena jobs: Job[4];
+
+extern "C" fn c_with_view(id: Id<jobs>, v: &mut u32) -> u32;
+
+// C から呼び戻される公開の関数。局所の配列でフレームを大きくしてある / an exported function C calls back; a local array
+// makes its frame large
+extern "C" fn release_job(id: Id<jobs>) -> u32 {
+    let mut scratch: [u32; 300] = [0; 300];
+    let mut i: u64 = 0;
+    while i < 300 {
+        scratch[i] = i as u32;
+        i += 1;
+    }
+    jobs.free(id);
+    scratch[7]
+}
+
+fn main() {
+    let mut x: u32 = 3;
+    match jobs.alloc(Job { n: 1 }) {
+        Some(id) => {
+            jobs[id].n = 2;
+            let r = c_with_view(id, &mut x);
+            print_int(x as i64);
+            print_int(r as i64);
+            // 呼び戻しで解放された行 / the row freed by the call back
+            jobs[id].n = 5;
+            print_int(jobs[id].n as i64);
+        }
+        None => print_int(-1),
+    }
+}

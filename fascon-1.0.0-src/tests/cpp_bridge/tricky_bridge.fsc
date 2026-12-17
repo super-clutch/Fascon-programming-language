@@ -1,0 +1,121 @@
+// tricky_bridge.fsc — tools/cpp_bridge.py (Fascon 1.0.0) が tricky.bridge.json から作った Fascon 側のモジュール。手で直さない
+// tricky_bridge.fsc — the Fascon module made by tools/cpp_bridge.py (Fascon 1.0.0) from tricky.bridge.json; do not edit
+//
+// 使い方 / usage: `import tricky_bridge;` を書いて tricky_bridge::<名前> で呼ぶ。C++ 側は tricky_bridge.cpp と一緒にリンクする
+//   write `import tricky_bridge;` and call tricky_bridge::<name>; link tricky_bridge.cpp on the C++ side
+//   (import の道を変えたら定義ファイルの "module" も変えて作り直す。C の名前の接頭辞 tricky_bridge__ が変わるため)
+//   (if the import path changes, change "module" in the definition file and regenerate: the C name prefix tricky_bridge__
+//   follows it)
+//
+// C++ のオブジェクトは C++ 側のスロット表にあり、ここでは arena @cpp_<Class>: u32[N] の世代つきの Id がその番号を
+// 持つ。破棄した後の古い Id は @cpp_<Class>[id] の世代の検査で C++ へ届く前に止まる（パニック 0x000D）
+// C++ objects live in the slot tables on the C++ side; here the generation-tagged Ids of arena @cpp_<Class>: u32[N]
+// hold their numbers. A stale Id after destruction stops at the generation check of @cpp_<Class>[id] before C++ is
+// reached (panic 0x000D)
+
+// ───── enum class shapes::v2::Widget::Kind : i16 ─────
+const shapes_v2_Widget_Kind_Small: i16 = -1;
+const shapes_v2_Widget_Kind_Big: i16 = 8;
+const shapes_v2_Widget_Kind_Huge: i16 = 9;
+
+// ════ shapes::v2::Widget（2 スロット / 2 slots） ════
+arena @cpp_shapes_v2_Widget: u32[2];
+
+extern "C" fn bridge_shapes_v2_Widget_new_void() -> i64;
+extern "C" fn bridge_shapes_v2_Widget_new_i32_f64(a: i32, b: f64) -> i64;
+extern "C" fn bridge_shapes_v2_Widget_area(cpp_slot: u32) -> i32;
+extern "C" fn bridge_shapes_v2_Widget_scale(cpp_slot: u32, factor: &mut i32);
+extern "C" fn bridge_shapes_v2_Widget_blit(cpp_slot: u32, pix: &[u16; 8]);
+extern "C" fn bridge_shapes_v2_Widget_delete(cpp_slot: u32);
+
+// C++: Widget() noexcept
+fn shapes_v2_Widget_new_void() -> Result<Id<@cpp_shapes_v2_Widget>, FaultError> {
+    let cpp_r = bridge_shapes_v2_Widget_new_void();
+    if cpp_r < 0 {
+        return Err(fault(0 - cpp_r));
+    }
+    match @cpp_shapes_v2_Widget.alloc(cpp_r as u32) {
+        Some(id) => Ok(id),
+        None => {
+            bridge_shapes_v2_Widget_delete(cpp_r as u32);
+            Err(ENOMEM)
+        }
+    }
+}
+
+// C++: Widget(int a, double b)
+fn shapes_v2_Widget_new_i32_f64(a: i32, b: f64) -> Result<Id<@cpp_shapes_v2_Widget>, FaultError> {
+    let cpp_r = bridge_shapes_v2_Widget_new_i32_f64(a, b);
+    if cpp_r < 0 {
+        return Err(fault(0 - cpp_r));
+    }
+    match @cpp_shapes_v2_Widget.alloc(cpp_r as u32) {
+        Some(id) => Ok(id),
+        None => {
+            bridge_shapes_v2_Widget_delete(cpp_r as u32);
+            Err(ENOMEM)
+        }
+    }
+}
+
+// C++: int area() const noexcept
+fn shapes_v2_Widget_area(obj: Id<@cpp_shapes_v2_Widget>) -> i32 {
+    bridge_shapes_v2_Widget_area(@cpp_shapes_v2_Widget[obj])
+}
+
+// C++: void scale(int &factor) noexcept
+fn shapes_v2_Widget_scale(obj: Id<@cpp_shapes_v2_Widget>, factor: &mut i32) {
+    bridge_shapes_v2_Widget_scale(@cpp_shapes_v2_Widget[obj], factor);
+}
+
+// C++: void blit(const uint16_t *pix, std::size_t count) noexcept
+fn shapes_v2_Widget_blit(obj: Id<@cpp_shapes_v2_Widget>, pix: &[u16; 8]) {
+    bridge_shapes_v2_Widget_blit(@cpp_shapes_v2_Widget[obj], pix);
+}
+
+// shapes::v2::Widget を破棄してスロットを返す。この後の古い Id は 0x000D で止まる / destroy the shapes::v2::Widget and give the
+// slot back; the stale Id stops with 0x000D afterwards
+fn shapes_v2_Widget_delete(obj: Id<@cpp_shapes_v2_Widget>) {
+    bridge_shapes_v2_Widget_delete(@cpp_shapes_v2_Widget[obj]);
+    @cpp_shapes_v2_Widget.free(obj);
+}
+
+// ════ shapes::v2::Canvas（1 スロット / 1 slots） ════
+arena @cpp_shapes_v2_Canvas: u32[1];
+
+extern "C" fn bridge_shapes_v2_Canvas_new() -> i64;
+extern "C" fn bridge_shapes_v2_Canvas_paint(cpp_slot: u32, w: u32);
+extern "C" fn bridge_shapes_v2_Canvas_painted(cpp_slot: u32) -> i32;
+extern "C" fn bridge_shapes_v2_Canvas_delete(cpp_slot: u32);
+
+// C++: Canvas() noexcept
+fn shapes_v2_Canvas_new() -> Result<Id<@cpp_shapes_v2_Canvas>, FaultError> {
+    let cpp_r = bridge_shapes_v2_Canvas_new();
+    if cpp_r < 0 {
+        return Err(fault(0 - cpp_r));
+    }
+    match @cpp_shapes_v2_Canvas.alloc(cpp_r as u32) {
+        Some(id) => Ok(id),
+        None => {
+            bridge_shapes_v2_Canvas_delete(cpp_r as u32);
+            Err(ENOMEM)
+        }
+    }
+}
+
+// C++: void paint(const Widget &w) noexcept
+fn shapes_v2_Canvas_paint(obj: Id<@cpp_shapes_v2_Canvas>, w: Id<@cpp_shapes_v2_Widget>) {
+    bridge_shapes_v2_Canvas_paint(@cpp_shapes_v2_Canvas[obj], @cpp_shapes_v2_Widget[w]);
+}
+
+// C++: int painted() const noexcept
+fn shapes_v2_Canvas_painted(obj: Id<@cpp_shapes_v2_Canvas>) -> i32 {
+    bridge_shapes_v2_Canvas_painted(@cpp_shapes_v2_Canvas[obj])
+}
+
+// shapes::v2::Canvas を破棄してスロットを返す。この後の古い Id は 0x000D で止まる / destroy the shapes::v2::Canvas and give the
+// slot back; the stale Id stops with 0x000D afterwards
+fn shapes_v2_Canvas_delete(obj: Id<@cpp_shapes_v2_Canvas>) {
+    bridge_shapes_v2_Canvas_delete(@cpp_shapes_v2_Canvas[obj]);
+    @cpp_shapes_v2_Canvas.free(obj);
+}

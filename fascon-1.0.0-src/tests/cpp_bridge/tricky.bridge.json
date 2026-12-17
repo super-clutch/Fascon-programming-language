@@ -1,0 +1,8 @@
+{
+ "about": "tools/cpp_bridge.py の読み取りの試験（tests/run_tests.py） / a parsing test of tools/cpp_bridge.py (tests/run_tests.py)",
+ "name": "tricky",
+ "headers": ["tricky.hpp"],
+ "classes": {"shapes::v2::Widget": {"capacity": 2}, "shapes::v2::Canvas": {"capacity": 1}},
+ "enums": ["shapes::v2::Widget::Kind"],
+ "lengths": {"shapes::v2::Widget::blit.pix": 8}
+}

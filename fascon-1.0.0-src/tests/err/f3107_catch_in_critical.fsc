@@ -1,0 +1,20 @@
+// expect: F3107
+// critical の中の catch_fault は局所回復できない（共有データが書きかけのまま区間を抜ける）
+// catch_fault cannot recover locally inside critical (shared data would leave the section half written)
+struct Cell { v: u64 }
+arena cells: Cell[4];
+bump_arena scratch: Cell[8];
+fn main() {
+    let a = cells.alloc(Cell { v: 1 }).unwrap();
+    critical {
+        cells[a].v = 2;
+        let r = catch_fault {
+            let t = scratch.alloc(Cell { v: 3 }).unwrap();
+            cells[a].v + scratch[t].v
+        };
+        match r {
+            Ok(v) => print_int(v as i64),
+            Err(e) => print_int(e.code()),
+        }
+    }
+}

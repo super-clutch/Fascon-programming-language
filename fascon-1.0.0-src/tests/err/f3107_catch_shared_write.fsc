@@ -1,0 +1,25 @@
+// expect: F3107
+// 共有アリーナへ書き込む（呼び先を含む）区間は局所回復できない（ほかのコアがもう見ている書き込みは戻せない）
+// a section that writes to a shared arena (callees included) cannot recover locally (writes other cores may already see
+// cannot be taken back)
+struct Total { sum: u64 }
+struct Slot { v: u64 }
+shared arena totals: Total[1];
+arena local: Slot[8];
+fn add(t: Id<totals>, x: u64) {
+    critical {
+        totals[t].sum += x;
+    }
+}
+fn main() {
+    let t = totals.alloc(Total { sum: 0 }).unwrap();
+    let s = local.alloc(Slot { v: 5 }).unwrap();
+    let r = catch_fault {
+        add(t, local[s].v);
+        local[s].v
+    };
+    match r {
+        Ok(v) => print_int(v as i64),
+        Err(e) => print_int(e.code()),
+    }
+}

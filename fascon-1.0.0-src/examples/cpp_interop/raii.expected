@@ -1,0 +1,4 @@
+fascon: job 7 finished after 5 steps
+[C++] 4 slots taken, a fifth one: refused
+[C++] after the scope a slot is free again: yes
+fascon: the C++ side returned 609

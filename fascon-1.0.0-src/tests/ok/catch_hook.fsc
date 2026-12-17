@@ -1,0 +1,34 @@
+// 監視フック fascon_plat_fault_recovered（2026-12）: 隣の catch_hook.fault.c が強いシンボルで定義し（実行層の既定は何もしない
+// 弱シンボル）、回復の回数・巻き戻したバンプのスロット・印・最後の番号と場所を終了時に出す。巻き戻すものの無い区間は呼ばない
+// the monitoring hook fascon_plat_fault_recovered (December 2026): catch_hook.fault.c next to this file defines it as a
+// strong symbol (the runtime default is a weak symbol that does nothing) and prints, at exit, the number of recoveries,
+// the bump slots rolled back, the flags and the last code and site. A section with nothing to roll back does not call it
+struct Node { v: u64 }
+struct Pkt { len: u32 }
+bump_arena scratch: Node[16];
+arena pool: Pkt[4];
+
+fn main() {
+    let p = pool.alloc(Pkt { len: 1 }).unwrap();
+    pool.free(p);
+    let mut errs: u64 = 0;
+    let mut i: u64 = 0;
+    while i < 5 {
+        let r = catch_fault {
+            let a = scratch.alloc(Node { v: i }).unwrap();
+            let b = scratch.alloc(Node { v: i }).unwrap();
+            let o = own_alloc([u8; 32]);
+            scratch[a].v + scratch[b].v + o[0] as u64 + pool[p].len as u64
+        };
+        if r.is_err() {
+            errs += 1;
+        }
+        i += 1;
+    }
+    let r = catch_fault { pool[p].len as u64 + 1 };
+    if r.is_err() {
+        errs += 1;
+    }
+    print_int(errs as i64);
+    print_int(scratch.len() as i64);
+}

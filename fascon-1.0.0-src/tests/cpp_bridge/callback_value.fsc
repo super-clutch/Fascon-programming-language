@@ -1,0 +1,43 @@
+// 正誤表 6（2026-12）: 値だけを取る extern "C" の取り込みでも、呼び出しの間に C は公開の extern "C" の関数を呼び戻せる。
+// callback.c の c_call_back は release_job を呼んで行を解放する。1.0.0 は取り込みの効果を空としていたので、そのあとの
+// jobs.get(id) と jobs[id] を「生きていると証明済み」として検査せずに通し、解放した行へ書いて 5 を表示した。いまは
+// get が None を返し、jobs[id] は世代を確かめて 0x000D で止まる
+// errata item 6 (December 2026): during a call to an extern "C" import that takes values only, C can still call back
+// exported extern "C" functions. c_call_back in callback.c calls release_job, which frees the row. 1.0.0 gave imports no
+// effects, so the following jobs.get(id) and jobs[id] passed without a check as "proven live", wrote into the freed row
+// and printed 5. Now get gives None and jobs[id] checks the generation and stops with 0x000D
+struct Job { n: u32 }
+arena jobs: Job[4];
+
+extern "C" fn c_call_back(id: Id<jobs>) -> u32;
+
+// C から呼び戻される公開の関数。局所の配列でフレームを大きくしてある / an exported function C calls back; a local array
+// makes its frame large
+extern "C" fn release_job(id: Id<jobs>) -> u32 {
+    let mut scratch: [u32; 300] = [0; 300];
+    let mut i: u64 = 0;
+    while i < 300 {
+        scratch[i] = i as u32;
+        i += 1;
+    }
+    jobs.free(id);
+    scratch[7]
+}
+
+fn main() {
+    match jobs.alloc(Job { n: 1 }) {
+        Some(id) => {
+            jobs[id].n = 2;
+            let r = c_call_back(id);
+            print_int(r as i64);
+            match jobs.get(id) {
+                Some(j) => print_int(j.n as i64),
+                None => print_int(-2),
+            }
+            // 呼び戻しで解放された行 / the row freed by the call back
+            jobs[id].n = 5;
+            print_int(jobs[id].n as i64);
+        }
+        None => print_int(-1),
+    }
+}

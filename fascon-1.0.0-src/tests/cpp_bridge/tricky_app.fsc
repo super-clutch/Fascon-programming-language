@@ -1,0 +1,32 @@
+// tricky_app.fsc — tricky_bridge（tools/cpp_bridge.py が tricky.bridge.json から作る）を使う / uses tricky_bridge (made by
+// tools/cpp_bridge.py from tricky.bridge.json)
+import tricky_bridge;
+fn main() {
+    match tricky_bridge::shapes_v2_Widget_new_i32_f64(3, 1.5) {
+        Ok(wd) => {
+            let mut f: i32 = 4;
+            tricky_bridge::shapes_v2_Widget_scale(wd, &mut f);
+            let px = [1u16, 2, 3, 4, 5, 6, 7, 8];
+            tricky_bridge::shapes_v2_Widget_blit(wd, &px);
+            put_int(f as i64);
+            put_str(" ");
+            print_int(tricky_bridge::shapes_v2_Widget_area(wd) as i64);
+            print_int(tricky_bridge::shapes_v2_Widget_Kind_Small as i64 + tricky_bridge::shapes_v2_Widget_Kind_Big as i64 + tricky_bridge::shapes_v2_Widget_Kind_Huge as i64);
+            match tricky_bridge::shapes_v2_Canvas_new() {
+                Ok(cv) => {
+                    tricky_bridge::shapes_v2_Canvas_paint(cv, wd);
+                    tricky_bridge::shapes_v2_Canvas_paint(cv, wd);
+                    print_int(tricky_bridge::shapes_v2_Canvas_painted(cv) as i64);
+                    tricky_bridge::shapes_v2_Canvas_delete(cv);
+                }
+                Err(e) => print_int(e.code()),
+            }
+            tricky_bridge::shapes_v2_Widget_delete(wd);
+        }
+        Err(e) => print_int(e.code()),
+    }
+    match tricky_bridge::shapes_v2_Widget_new_void() {
+        Ok(wd) => print_int(tricky_bridge::shapes_v2_Widget_area(wd) as i64),
+        Err(e) => print_int(e.code()),
+    }
+}

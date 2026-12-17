@@ -1,0 +1,128 @@
+// catch_fault の局所回復（2026-12）: 区間の中で bump_arena と own を確保した直後の異常（古い Id・算術のあふれ）を
+// Err(FaultError) で受け、プロセスは止まらず、バンプの先頭のずれもメモリの漏れもないこと
+// catch_fault local recovery (December 2026): a fault (a stale Id, an arithmetic overflow) right after allocating from a
+// bump_arena and an own inside the section becomes Err(FaultError); the process keeps running, with no shift of the bump
+// top and no leak
+struct Node { v: u64 }
+struct Pkt { len: u32 }
+struct Big { v: u64, tag: u32 }
+bump_arena scratch: Node[64];
+arena pool: Pkt[8];
+arena bigs: Big[4];
+
+// Id<scratch> を返す: この確保は呼び出し元のリージョンへ昇格する（区間の巻き戻しで一緒に戻る）
+// returns Id<scratch>: this allocation is promoted to the caller's region (rolled back with the section)
+fn make(v: u64) -> Id<scratch> {
+    scratch.alloc(Node { v: v }).unwrap()
+}
+
+fn consume(b: own [u8; 64]) -> u64 {
+    b[0] as u64
+}
+
+// 区間から呼ばれる関数: 自分の own を解放し、自分の呼び出しリージョンを戻してからラッチを渡す
+// a function called from the section: drops its own owns and rewinds its call region before handing the latch over
+fn deep(stale: Id<pool>, n: u64) -> u64 {
+    let a = scratch.alloc(Node { v: n }).unwrap();
+    let o = own_alloc([u64; 8]);
+    scratch[a].v + o[0] + pool[stale].len as u64
+}
+
+// 合計の集計: あふれはラッチ（F20_FAULT_ARITH）に流れ、コミット点で EOVERFLOW になる（ふつうの `+` のあふれはその場で止まる）
+// a sum reduction: its overflow goes to the latch (F20_FAULT_ARITH) and becomes EOVERFLOW at the commit point (an
+// overflow of a plain `+` stops on the spot)
+fn total() -> u64 {
+    let mut s: u64 = 0;
+    for id in bigs {
+        s += bigs[id].v;
+    }
+    s
+}
+
+fn main() {
+    let p = pool.alloc(Pkt { len: 1 }).unwrap();
+    pool.free(p);                                   // p は古い Id / p is now stale
+    let keep = scratch.alloc(Node { v: 7 }).unwrap();
+    let blocks0 = heap_live_blocks() as i64;
+    let top0 = scratch.len() as i64;
+
+    // 1. 古い Id: バンプ 2 個（1 個は昇格）・フレームの own・ヒープの own を作った直後 / a stale Id right after two bump
+    //    slots (one promoted), a frame own and a heap own
+    let r1 = catch_fault {
+        let a = scratch.alloc(Node { v: 1 }).unwrap();
+        let b = make(2);
+        let f = own_alloc([u64; 32]);
+        let h = own_alloc([u8; 64]);
+        let k = if heap_live_blocks() > 1000000 { consume(h) } else { 0 };
+        scratch[a].v + scratch[b].v + f[0] + k + pool[p].len as u64
+    };
+    match r1 {
+        Ok(v) => print_int(v as i64),
+        Err(e) => print_int(e.code()),
+    }
+    print_int(scratch.len() as i64 - top0);
+    print_int(heap_live_blocks() as i64 - blocks0);
+
+    // 2. 算術のあふれ（呼び出し先の集計）: 確保と own の直後 / an arithmetic overflow (a callee's reduction) right after
+    //    allocations and an own
+    bigs.alloc(Big { v: 9223372036854775808, tag: 1 });
+    bigs.alloc(Big { v: 9223372036854775808, tag: 1 });
+    let r2 = catch_fault {
+        let a = scratch.alloc(Node { v: 3 }).unwrap();
+        let h = own_alloc([u8; 64]);
+        let k = if heap_live_blocks() > 1000000 { consume(h) } else { 0 };
+        total() + scratch[a].v + k
+    };
+    match r2 {
+        Ok(v) => print_int(v as i64),
+        Err(e) => print_int(e.code()),
+    }
+    print_int(scratch.len() as i64 - top0);
+    print_int(heap_live_blocks() as i64 - blocks0);
+
+    // 3. 呼び出し先の異常（その関数が自分の状態を戻す） / a fault inside a callee (it puts its own state back)
+    let r3 = catch_fault {
+        let a = scratch.alloc(Node { v: 4 }).unwrap();
+        deep(p, scratch[a].v)
+    };
+    match r3 {
+        Ok(v) => print_int(v as i64),
+        Err(e) => print_int(e.code()),
+    }
+    print_int(scratch.len() as i64 - top0);
+    print_int(heap_live_blocks() as i64 - blocks0);
+
+    // 4. 1,000 回くり返しても表は 64 スロットのまま足りる（巻き戻しがなければ 65 回目の確保が None）/ 1,000 rounds fit a
+    //    64-slot table (without the rollback the 65th allocation would be None)
+    let mut stale_hits: u64 = 0;
+    let mut i: u64 = 0;
+    while i < 1000 {
+        let r = catch_fault {
+            let a = scratch.alloc(Node { v: i }).unwrap();
+            let b = make(i);
+            let h = own_alloc([u8; 64]);
+            let k = if heap_live_blocks() > 1000000 { consume(h) } else { 0 };
+            scratch[a].v + scratch[b].v + k + pool[p].len as u64
+        };
+        if r.is_err() {
+            stale_hits += 1;
+        }
+        i += 1;
+    }
+    print_int(stale_hits as i64);
+    print_int(scratch.len() as i64 - top0);
+    print_int(heap_live_blocks() as i64 - blocks0);
+
+    // 5. 異常のない区間はそのまま: 確保は残り、値は Ok / a section without a fault is left alone: its allocations stay
+    //    and the value is Ok
+    let r5 = catch_fault {
+        let a = scratch.alloc(Node { v: 40 }).unwrap();
+        scratch[a].v + 2
+    };
+    match r5 {
+        Ok(v) => print_int(v as i64),
+        Err(e) => print_int(e.code()),
+    }
+    print_int(scratch.len() as i64 - top0);
+    print_int(scratch[keep].v as i64);
+}

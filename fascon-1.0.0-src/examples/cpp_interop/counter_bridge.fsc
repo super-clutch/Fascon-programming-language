@@ -1,0 +1,183 @@
+// counter_bridge.fsc — tools/cpp_bridge.py (Fascon 1.0.0) が counter.bridge.json から作った Fascon 側のモジュール。手で直さない
+// counter_bridge.fsc — the Fascon module made by tools/cpp_bridge.py (Fascon 1.0.0) from counter.bridge.json; do not edit
+//
+// 使い方 / usage: `import counter_bridge;` を書いて counter_bridge::<名前> で呼ぶ。C++ 側は counter_bridge.cpp と一緒にリンクする
+//   write `import counter_bridge;` and call counter_bridge::<name>; link counter_bridge.cpp on the C++ side
+//   (import の道を変えたら定義ファイルの "module" も変えて作り直す。C の名前の接頭辞 counter_bridge__ が変わるため)
+//   (if the import path changes, change "module" in the definition file and regenerate: the C name prefix counter_bridge__
+//   follows it)
+//
+// C++ のオブジェクトは C++ 側のスロット表にあり、ここでは arena @cpp_<Class>: u32[N] の世代つきの Id がその番号を
+// 持つ。破棄した後の古い Id は @cpp_<Class>[id] の世代の検査で C++ へ届く前に止まる（パニック 0x000D）
+// C++ objects live in the slot tables on the C++ side; here the generation-tagged Ids of arena @cpp_<Class>: u32[N]
+// hold their numbers. A stale Id after destruction stops at the generation check of @cpp_<Class>[id] before C++ is
+// reached (panic 0x000D)
+
+// ───── POD demo::geo::Vec3 ─────
+#[stable_abi]
+struct demo_geo_Vec3 { x: f64, y: f64, z: f64 }
+
+// すべて 0 の demo_geo_Vec3 / demo_geo_Vec3 with every field zero
+fn demo_geo_Vec3_zero() -> demo_geo_Vec3 {
+    demo_geo_Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+// ───── enum class demo::Mode : u8 ─────
+const demo_Mode_Idle: u8 = 0;
+const demo_Mode_Counting: u8 = 1;
+const demo_Mode_Frozen: u8 = 2;
+
+// ════ demo::Counter（8 スロット / 8 slots） ════
+arena @cpp_demo_Counter: u32[8];
+
+extern "C" fn bridge_demo_Counter_new(start: i64) -> i64;
+extern "C" fn bridge_demo_Counter_add_i64(cpp_slot: u32, delta: i64) -> i32;
+extern "C" fn bridge_demo_Counter_add_f64(cpp_slot: u32, delta: f64) -> i32;
+extern "C" fn bridge_demo_Counter_value(cpp_slot: u32) -> i64;
+extern "C" fn bridge_demo_Counter_set_mode(cpp_slot: u32, m: u8);
+extern "C" fn bridge_demo_Counter_mode(cpp_slot: u32) -> u8;
+extern "C" fn bridge_demo_Counter_checksum(cpp_slot: u32, bytes: &[u8]) -> u64;
+extern "C" fn bridge_demo_Counter_fill(cpp_slot: u32, out: &mut [u8]);
+extern "C" fn bridge_demo_Counter_mean(cpp_slot: u32, values: &[f32; 4], cpp_out: &mut f64) -> i32;
+extern "C" fn bridge_demo_Counter_position(cpp_slot: u32, cpp_out: &mut demo_geo_Vec3);
+extern "C" fn bridge_demo_Counter_move_by(cpp_slot: u32, d: &demo_geo_Vec3);
+extern "C" fn bridge_demo_Counter_live() -> i64;
+extern "C" fn bridge_demo_Counter_delete(cpp_slot: u32);
+
+// C++: Counter(std::int64_t start)
+fn demo_Counter_new(start: i64) -> Result<Id<@cpp_demo_Counter>, FaultError> {
+    let cpp_r = bridge_demo_Counter_new(start);
+    if cpp_r < 0 {
+        return Err(fault(0 - cpp_r));
+    }
+    match @cpp_demo_Counter.alloc(cpp_r as u32) {
+        Some(id) => Ok(id),
+        None => {
+            bridge_demo_Counter_delete(cpp_r as u32);
+            Err(ENOMEM)
+        }
+    }
+}
+
+// C++: void add(std::int64_t delta)
+fn demo_Counter_add_i64(obj: Id<@cpp_demo_Counter>, delta: i64) -> Result<(), FaultError> {
+    let cpp_rc = bridge_demo_Counter_add_i64(@cpp_demo_Counter[obj], delta);
+    if cpp_rc != 0 {
+        return Err(fault(cpp_rc as i64));
+    }
+    Ok(())
+}
+
+// C++: void add(double delta)
+fn demo_Counter_add_f64(obj: Id<@cpp_demo_Counter>, delta: f64) -> Result<(), FaultError> {
+    let cpp_rc = bridge_demo_Counter_add_f64(@cpp_demo_Counter[obj], delta);
+    if cpp_rc != 0 {
+        return Err(fault(cpp_rc as i64));
+    }
+    Ok(())
+}
+
+// C++: std::int64_t value() const noexcept
+fn demo_Counter_value(obj: Id<@cpp_demo_Counter>) -> i64 {
+    bridge_demo_Counter_value(@cpp_demo_Counter[obj])
+}
+
+// C++: void set_mode(Mode m) noexcept
+fn demo_Counter_set_mode(obj: Id<@cpp_demo_Counter>, m: u8) {
+    bridge_demo_Counter_set_mode(@cpp_demo_Counter[obj], m);
+}
+
+// C++: Mode mode() const noexcept
+fn demo_Counter_mode(obj: Id<@cpp_demo_Counter>) -> u8 {
+    bridge_demo_Counter_mode(@cpp_demo_Counter[obj])
+}
+
+// C++: std::uint64_t checksum(std::span<const std::uint8_t> bytes) const noexcept
+fn demo_Counter_checksum(obj: Id<@cpp_demo_Counter>, bytes: &[u8]) -> u64 {
+    bridge_demo_Counter_checksum(@cpp_demo_Counter[obj], bytes)
+}
+
+// C++: void fill(std::span<std::uint8_t> out) const noexcept
+fn demo_Counter_fill(obj: Id<@cpp_demo_Counter>, out: &mut [u8]) {
+    bridge_demo_Counter_fill(@cpp_demo_Counter[obj], out);
+}
+
+// C++: double mean(const float *values, std::size_t count) const
+fn demo_Counter_mean(obj: Id<@cpp_demo_Counter>, values: &[f32; 4]) -> Result<f64, FaultError> {
+    let mut cpp_out: f64 = 0.0;
+    let cpp_rc = bridge_demo_Counter_mean(@cpp_demo_Counter[obj], values, &mut cpp_out);
+    if cpp_rc != 0 {
+        return Err(fault(cpp_rc as i64));
+    }
+    Ok(cpp_out)
+}
+
+// C++: geo::Vec3 position() const noexcept
+fn demo_Counter_position(obj: Id<@cpp_demo_Counter>) -> demo_geo_Vec3 {
+    let mut cpp_out = demo_geo_Vec3_zero();
+    bridge_demo_Counter_position(@cpp_demo_Counter[obj], &mut cpp_out);
+    cpp_out
+}
+
+// C++: void move_by(const geo::Vec3 &d) noexcept
+fn demo_Counter_move_by(obj: Id<@cpp_demo_Counter>, d: &demo_geo_Vec3) {
+    bridge_demo_Counter_move_by(@cpp_demo_Counter[obj], d);
+}
+
+// C++: static std::int64_t live() noexcept
+fn demo_Counter_live() -> i64 {
+    bridge_demo_Counter_live()
+}
+
+// demo::Counter を破棄してスロットを返す。この後の古い Id は 0x000D で止まる / destroy the demo::Counter and give the
+// slot back; the stale Id stops with 0x000D afterwards
+fn demo_Counter_delete(obj: Id<@cpp_demo_Counter>) {
+    bridge_demo_Counter_delete(@cpp_demo_Counter[obj]);
+    @cpp_demo_Counter.free(obj);
+}
+
+// ════ demo::RingF4（4 スロット / 4 slots） ════
+arena @cpp_demo_RingF4: u32[4];
+
+extern "C" fn bridge_demo_RingF4_new() -> i64;
+extern "C" fn bridge_demo_RingF4_push(cpp_slot: u32, v: f32);
+extern "C" fn bridge_demo_RingF4_sum(cpp_slot: u32) -> f32;
+extern "C" fn bridge_demo_RingF4_size(cpp_slot: u32) -> i32;
+extern "C" fn bridge_demo_RingF4_delete(cpp_slot: u32);
+
+// C++: RingF4() noexcept
+fn demo_RingF4_new() -> Result<Id<@cpp_demo_RingF4>, FaultError> {
+    let cpp_r = bridge_demo_RingF4_new();
+    if cpp_r < 0 {
+        return Err(fault(0 - cpp_r));
+    }
+    match @cpp_demo_RingF4.alloc(cpp_r as u32) {
+        Some(id) => Ok(id),
+        None => {
+            bridge_demo_RingF4_delete(cpp_r as u32);
+            Err(ENOMEM)
+        }
+    }
+}
+
+// C++: void push(float v) noexcept
+fn demo_RingF4_push(obj: Id<@cpp_demo_RingF4>, v: f32) {
+    bridge_demo_RingF4_push(@cpp_demo_RingF4[obj], v);
+}
+
+// C++: float sum() const noexcept
+fn demo_RingF4_sum(obj: Id<@cpp_demo_RingF4>) -> f32 {
+    bridge_demo_RingF4_sum(@cpp_demo_RingF4[obj])
+}
+
+// C++: int size() const noexcept
+fn demo_RingF4_size(obj: Id<@cpp_demo_RingF4>) -> i32 {
+    bridge_demo_RingF4_size(@cpp_demo_RingF4[obj])
+}
+
+// demo::RingF4 を破棄してスロットを返す。この後の古い Id は 0x000D で止まる / destroy the demo::RingF4 and give the
+// slot back; the stale Id stops with 0x000D afterwards
+fn demo_RingF4_delete(obj: Id<@cpp_demo_RingF4>) {
+    bridge_demo_RingF4_delete(@cpp_demo_RingF4[obj]);
+    @cpp_demo_RingF4.free(obj);
+}

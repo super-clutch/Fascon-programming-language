@@ -1,0 +1,28 @@
+// expect: F3107
+// critical の中から呼ばれうる関数の catch_fault も局所回復できない（推移的な呼び出しを含む）
+// a catch_fault in a function that may be called from inside critical cannot recover locally either (transitive calls
+// included)
+struct Cell { v: u64 }
+arena cells: Cell[4];
+bump_arena scratch: Cell[8];
+fn guarded(a: Id<cells>) -> u64 {
+    let r = catch_fault {
+        let t = scratch.alloc(Cell { v: 3 }).unwrap();
+        cells[a].v + scratch[t].v
+    };
+    match r {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+}
+fn step(a: Id<cells>) -> u64 {
+    guarded(a)
+}
+critical fn update(a: Id<cells>) -> u64 {
+    cells[a].v += 1;
+    step(a)
+}
+fn main() {
+    let a = cells.alloc(Cell { v: 1 }).unwrap();
+    print_int(update(a) as i64);
+}

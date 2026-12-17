@@ -1,0 +1,24 @@
+[C++] Counter(10) constructed
+value: 17
+checksum: 952005
+fill: 17 20
+mean x 100: 300
+position: 2 4 7
+mode: 1
+add while frozen: error 16
+ring: 4 18
+live before delete: 1
+[C++] Counter(117) destroyed
+live after delete: 0
+tour: 117
+negative start: error 22
+[C++] Counter(0) constructed
+[C++] Counter(1) constructed
+[C++] Counter(2) constructed
+[C++] Counter(3) constructed
+[C++] Counter(4) constructed
+[C++] Counter(5) constructed
+[C++] Counter(6) constructed
+[C++] Counter(7) constructed
+made: 8 then error 12
+using the deleted RingF4:

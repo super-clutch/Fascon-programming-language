@@ -1,0 +1,111 @@
+{
+ "about": {
+  "ja": "tools/cpp_bridge.py の型の対応表（2026-12）。C++ の型 → Fascon の型。有志はここ（全体）か、定義ファイルの \"types\" / \"exceptions\"（そのプロジェクトだけ）に書き足す。コンパイラは読まない",
+  "en": "the type table of tools/cpp_bridge.py (December 2026): C++ types → Fascon types. Contributors add entries here (for everyone) or in the \"types\" / \"exceptions\" of a definition file (for one project). The compiler does not read this file"
+ },
+ "scalars": {
+  "about": {
+   "ja": "値で渡る型。fascon = Fascon の型、c = グルーの extern \"C\" の関数で使う幅の決まった C の型。size があれば、グルーが static_assert(sizeof(C++ の型) == size) を出す（int・long・size_t のように幅が処理系で変わる型）",
+   "en": "types passed by value. fascon = the Fascon type, c = the fixed-width C type used by the extern \"C\" functions of the glue. With size, the glue emits static_assert(sizeof(C++ type) == size) (for types whose width depends on the platform, such as int, long and size_t)"
+  },
+  "int8_t": {"fascon": "i8", "c": "int8_t"},
+  "int16_t": {"fascon": "i16", "c": "int16_t"},
+  "int32_t": {"fascon": "i32", "c": "int32_t"},
+  "int64_t": {"fascon": "i64", "c": "int64_t"},
+  "uint8_t": {"fascon": "u8", "c": "uint8_t"},
+  "uint16_t": {"fascon": "u16", "c": "uint16_t"},
+  "uint32_t": {"fascon": "u32", "c": "uint32_t"},
+  "uint64_t": {"fascon": "u64", "c": "uint64_t"},
+  "std::int8_t": {"fascon": "i8", "c": "int8_t"},
+  "std::int16_t": {"fascon": "i16", "c": "int16_t"},
+  "std::int32_t": {"fascon": "i32", "c": "int32_t"},
+  "std::int64_t": {"fascon": "i64", "c": "int64_t"},
+  "std::uint8_t": {"fascon": "u8", "c": "uint8_t"},
+  "std::uint16_t": {"fascon": "u16", "c": "uint16_t"},
+  "std::uint32_t": {"fascon": "u32", "c": "uint32_t"},
+  "std::uint64_t": {"fascon": "u64", "c": "uint64_t"},
+  "bool": {"fascon": "bool", "c": "bool"},
+  "float": {"fascon": "f32", "c": "float"},
+  "double": {"fascon": "f64", "c": "double"},
+  "signed char": {"fascon": "i8", "c": "int8_t", "size": 1},
+  "unsigned char": {"fascon": "u8", "c": "uint8_t", "size": 1},
+  "short": {"fascon": "i16", "c": "int16_t", "size": 2},
+  "unsigned short": {"fascon": "u16", "c": "uint16_t", "size": 2},
+  "int": {"fascon": "i32", "c": "int32_t", "size": 4},
+  "unsigned int": {"fascon": "u32", "c": "uint32_t", "size": 4},
+  "unsigned": {"fascon": "u32", "c": "uint32_t", "size": 4},
+  "long long": {"fascon": "i64", "c": "int64_t", "size": 8},
+  "unsigned long long": {"fascon": "u64", "c": "uint64_t", "size": 8},
+  "long": {"fascon": "i64", "c": "int64_t", "size": 8},
+  "unsigned long": {"fascon": "u64", "c": "uint64_t", "size": 8},
+  "size_t": {"fascon": "u64", "c": "uint64_t", "size": 8},
+  "std::size_t": {"fascon": "u64", "c": "uint64_t", "size": 8},
+  "ptrdiff_t": {"fascon": "i64", "c": "int64_t", "size": 8},
+  "std::ptrdiff_t": {"fascon": "i64", "c": "int64_t", "size": 8}
+ },
+ "fascon": {
+  "about": {
+   "ja": "Fascon の型ごとの C の型・大きさ（POD 構造体の並びの計算と、ゼロの値）",
+   "en": "per Fascon type: the C type, the size (for laying out POD structs) and the zero value"
+  },
+  "i8": {"c": "int8_t", "size": 1, "zero": "0"},
+  "i16": {"c": "int16_t", "size": 2, "zero": "0"},
+  "i32": {"c": "int32_t", "size": 4, "zero": "0"},
+  "i64": {"c": "int64_t", "size": 8, "zero": "0"},
+  "u8": {"c": "uint8_t", "size": 1, "zero": "0"},
+  "u16": {"c": "uint16_t", "size": 2, "zero": "0"},
+  "u32": {"c": "uint32_t", "size": 4, "zero": "0"},
+  "u64": {"c": "uint64_t", "size": 8, "zero": "0"},
+  "bool": {"c": "bool", "size": 1, "zero": "false"},
+  "f32": {"c": "float", "size": 4, "zero": "0.0"},
+  "f64": {"c": "double", "size": 8, "zero": "0.0"}
+ },
+ "spans": {
+  "about": {
+   "ja": "連続したメモリのビュー（Tier 2）。呼び出しの間だけ有効で、グルーはポインタを持ち出さない。要素が uint8_t なら Fascon の窓 &[u8] / &mut [u8]（C では f20_slice_t *）、ほかは固定長の配列 &[T; N] / &mut [T; N]（N は std::span<T, N> の長さか、定義ファイルの \"lengths\"）",
+   "en": "views of contiguous memory (Tier 2), valid for the call only; the glue never keeps the pointer. With uint8_t elements they are Fascon windows &[u8] / &mut [u8] (f20_slice_t * in C), otherwise fixed-length arrays &[T; N] / &mut [T; N] (N from std::span<T, N> or from \"lengths\" in the definition file)"
+  },
+  "templates": ["std::span"],
+  "length_names": ["n", "len", "length", "size", "count", "num", "nbytes", "size_bytes"]
+ },
+ "faults": {
+  "about": {
+   "ja": "FaultError の名前と番号（errno と同じ値。src/sema.rs の FAULT_CONSTS と同じ）",
+   "en": "FaultError names and codes (the errno values, the same as FAULT_CONSTS in src/sema.rs)"
+  },
+  "EPERM": 1,
+  "ENOENT": 2,
+  "EIO": 5,
+  "EBADF": 9,
+  "EAGAIN": 11,
+  "ENOMEM": 12,
+  "EFAULT": 14,
+  "EBUSY": 16,
+  "EEXIST": 17,
+  "EINVAL": 22,
+  "ENOSPC": 28,
+  "ENOSYS": 38,
+  "EOVERFLOW": 75,
+  "ETIMEDOUT": 110,
+  "ESTALE": 116
+ },
+ "exceptions": {
+  "about": {
+   "ja": "C++ の例外 → FaultError。上から順に catch する（派生クラスを先に）。定義ファイルの \"exceptions\" はこの表より先に試す。どれにも当たらない例外は catch (...) で EIO",
+   "en": "C++ exceptions → FaultError, caught from top to bottom (derived classes first). The \"exceptions\" of a definition file are tried before this table; an exception that matches none is EIO through catch (...)"
+  },
+  "list": [
+   {"cpp": "std::bad_alloc", "fault": "ENOMEM", "header": "<new>"},
+   {"cpp": "std::invalid_argument", "fault": "EINVAL", "header": "<stdexcept>"},
+   {"cpp": "std::domain_error", "fault": "EINVAL", "header": "<stdexcept>"},
+   {"cpp": "std::length_error", "fault": "EINVAL", "header": "<stdexcept>"},
+   {"cpp": "std::out_of_range", "fault": "EINVAL", "header": "<stdexcept>"},
+   {"cpp": "std::logic_error", "fault": "EINVAL", "header": "<stdexcept>"},
+   {"cpp": "std::overflow_error", "fault": "EOVERFLOW", "header": "<stdexcept>"},
+   {"cpp": "std::underflow_error", "fault": "EOVERFLOW", "header": "<stdexcept>"},
+   {"cpp": "std::range_error", "fault": "EOVERFLOW", "header": "<stdexcept>"},
+   {"cpp": "std::runtime_error", "fault": "EIO", "header": "<stdexcept>"},
+   {"cpp": "std::exception", "fault": "EIO", "header": "<exception>"}
+  ]
+ }
+}

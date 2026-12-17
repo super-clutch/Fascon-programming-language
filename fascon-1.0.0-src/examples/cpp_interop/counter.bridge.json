@@ -1,0 +1,19 @@
+{
+ "about": "tools/cpp_bridge.py の定義ファイル / a definition file of tools/cpp_bridge.py — python3 tools/cpp_bridge.py examples/cpp_interop/counter.bridge.json",
+ "name": "counter",
+ "module": "counter_bridge",
+ "headers": ["counter.hpp"],
+ "capacity": 8,
+ "classes": {
+  "demo::Counter": {"capacity": 8},
+  "demo::RingF4": {"capacity": 4}
+ },
+ "structs": ["demo::geo::Vec3"],
+ "enums": ["demo::Mode"],
+ "lengths": {
+  "demo::Counter::mean.values": 4
+ },
+ "exceptions": [
+  {"cpp": "demo::Frozen", "fault": "EBUSY"}
+ ]
+}

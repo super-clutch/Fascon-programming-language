@@ -1,0 +1,7 @@
+// expect: F3601
+// 呼び出しの間だけのビュー（&[u8] など）は取り込み（本体のない宣言）の引数だけ。公開（本体あり）には渡せない
+// views for the call only (&[u8] and the like) are for parameters of imports (no body); exports (with a body) take none
+extern "C" fn c_callback(data: &[u8]) -> u32 {
+    data.len() as u32
+}
+fn main() {}

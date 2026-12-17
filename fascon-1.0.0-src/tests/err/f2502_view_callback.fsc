@@ -1,0 +1,22 @@
+// expect: F2502
+// extern "C" の取り込みへ表の行のビューを渡すと、呼び出しの間に C は公開の extern "C" の関数を呼び戻せる。ここでは
+// release_job が jobs の行を解放しうるので、jobs の行へのビューは渡せない（2026-12。値だけを取る取り込みは前のまま）
+// a view into a table row passed to an extern "C" import: during the call C can call back exported extern "C"
+// functions. Here release_job may free rows of jobs, so a view into jobs cannot be passed (December 2026; imports that
+// take values only stay as they were)
+struct Job { n: u32 }
+arena jobs: Job[4];
+
+extern "C" fn c_touch(v: &mut u32) -> u32;
+
+extern "C" fn release_job(id: Id<jobs>) -> u32 {
+    jobs.free(id);
+    1
+}
+
+fn main() {
+    match jobs.alloc(Job { n: 1 }) {
+        Some(id) => print_int(c_touch(&mut jobs[id].n) as i64),
+        None => print_int(-1),
+    }
+}

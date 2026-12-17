@@ -1,0 +1,27 @@
+// expect: F2502
+// 正誤表 6（2026-12）: 値だけを取る extern "C" の取り込みでも、呼び出しの間に C は公開の extern "C" の関数を呼び戻せる。
+// release_job が jobs の行を解放しうるので、jobs の行のルックアップの束縛 j を持ったまま c_notify は呼べない
+// errata item 6 (December 2026): during a call to an extern "C" import that takes values only, C can still call back
+// exported extern "C" functions. release_job may free rows of jobs, so c_notify cannot be called while the lookup binding
+// j into jobs is live
+struct Job { n: u32 }
+arena jobs: Job[4];
+
+extern "C" fn c_notify(k: u32) -> u32;
+
+extern "C" fn release_job(id: Id<jobs>) -> u32 {
+    jobs.free(id);
+    1
+}
+
+fn main() {
+    match jobs.alloc(Job { n: 1 }) {
+        Some(id) => {
+            if let Some(j) = jobs.get_mut(id) {
+                let r = c_notify(3);
+                j.n = r;
+            }
+        }
+        None => print_int(-1),
+    }
+}
