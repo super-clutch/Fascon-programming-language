@@ -1,0 +1,51 @@
+// fascon-emit: cpp
+// raii.fsc — --emit-cpp の C++ の形を 1 つの C++ のファイル（raii_host.cpp）から #include し、生成された arena_*_alloc /
+// get / free と seq の関数を C++ の RAII の包みからインラインで呼ぶ例（docs/CPP-INTEROP.ja.md の 1.4）
+// raii.fsc — the C++ form of --emit-cpp is #included by one C++ file (raii_host.cpp), whose RAII wrappers call the
+// generated arena_*_alloc / get / free and the seq function inline (docs/CPP-INTEROP.md, 1.4)
+//
+//   fascon build raii.fsc --out-dir build        (先頭の行のおかげで build/raii.fascon.cpp / thanks to the first line)
+//   c++ -std=c++20 -O2 -DFASCON2_HOSTED_MMIO -Ibuild -c raii_host.cpp
+//   cc -std=c11 -O2 -DFASCON2_HOSTED_MMIO -Ibuild -c ../../bsp/host/fascon2_plat_host.c
+//   c++ raii_host.o fascon2_plat_host.o -o raii && ./raii
+
+struct Job { id: u32, done_steps: u32 }
+arena @jobs: Job[4];
+
+// 2 つのステップを行き来して、count が 3 になったら完了 / two steps alternate; done when count reaches 3
+seq blink(st: &mut u16, count: &mut u32) -> bool {
+    0 => {
+        *count += 1;
+        next(1);
+    }
+    1 => {
+        if *count >= 3 {
+            done();
+        }
+        next(0);
+    }
+}
+
+// C++ の側（raii_host.cpp）で定義する / defined on the C++ side (raii_host.cpp)
+extern "C" fn cpp_raii_demo() -> i64;
+
+fn main() {
+    // Fascon の側からも同じ表と seq を使う / the same table and seq are used from Fascon too
+    match @jobs.alloc(Job { id: 7, done_steps: 0 }) {
+        Some(j) => {
+            let mut st: u16 = 0;
+            let mut count: u32 = 0;
+            while !blink(&mut st, &mut count) {
+                @jobs[j].done_steps += 1;
+            }
+            put_str("fascon: job 7 finished after ");
+            put_int(@jobs[j].done_steps as i64);
+            print_str(" steps");
+            @jobs.free(j);
+        }
+        None => print_str("fascon: no slot"),
+    }
+    let t = cpp_raii_demo();
+    put_str("fascon: the C++ side returned ");
+    print_int(t);
+}

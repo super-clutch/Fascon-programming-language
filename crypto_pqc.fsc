@@ -1,0 +1,106 @@
+// 例: ポスト量子の鍵交換と署名で、TLS 1.3 の流れを小さくまねる（crypto::hybrid_kem・crypto::ml_dsa・crypto::aead）
+// example: a small imitation of the TLS 1.3 flow with post-quantum key exchange and signatures (crypto::hybrid_kem,
+// crypto::ml_dsa, crypto::aead)
+//
+//   1. サーバーは ML-DSA-65 の署名の鍵を持つ（証明書の代わり） / the server holds an ML-DSA-65 signing key (instead of a
+//      certificate)
+//   2. ClientHello: X25519MLKEM768 の key_share（1216 バイト） / ClientHello: the X25519MLKEM768 key_share (1216 bytes)
+//   3. ServerHello: カプセル化した key_share（1120 バイト）と共有の秘密（64 バイト） / ServerHello: the encapsulated
+//      key_share (1120 bytes) and the shared secret (64 bytes)
+//   4. CertificateVerify の代わりに、サーバーがやりとりのハッシュに署名し、クライアントが検証する / instead of
+//      CertificateVerify, the server signs the hash of the exchange and the client verifies it
+//   5. 両側が共有の秘密から同じ鍵を導き、ChaCha20-Poly1305 で 1 通をやりとりする / both sides derive the same key from
+//      the shared secret and exchange one message with ChaCha20-Poly1305
+//
+// 鍵・共有の秘密は #[secret] か、そこから計算した値なので、関数を出るとき自動で 0 に消え、秘密どうしの == は定数時間の
+// 比較になる。乱数は random_bytes（プラットフォームの暗号論的乱数）から
+// keys and shared secrets are #[secret] or computed from one, so they are zeroed automatically when the functions return,
+// and == between secrets is a constant-time comparison. Random bytes come from random_bytes (the platform CSPRNG)
+
+import crypto::hybrid_kem;
+import crypto::ml_dsa;
+import crypto::aead;
+import crypto::sha3;
+
+// 共有の秘密とやりとりのハッシュから 32 バイトの鍵を導く（SHAKE256。TLS 1.3 の HKDF の代わりの簡単な形）
+// derive a 32-byte key from the shared secret and the hash of the exchange (SHAKE256; a simple stand-in for the HKDF of
+// TLS 1.3)
+fn derive_key(shared: &[u8; 64], transcript: &[u8; 32], key: &mut aead::ChaChaKey) {
+    let mut st = sha3::shake256_init();
+    sha3::absorb(&mut st, shared);
+    sha3::absorb(&mut st, transcript);
+    sha3::squeeze(&mut st, &mut key.k);
+}
+
+// やりとり（ClientHello || ServerHello）の SHA3-256 / the SHA3-256 of the exchange (ClientHello || ServerHello)
+fn transcript_hash(ch: &[u8; 1216], sh: &[u8; 1120], out: &mut [u8; 32]) {
+    let mut st = sha3::sha3_256_init();
+    sha3::absorb(&mut st, ch);
+    sha3::absorb(&mut st, sh);
+    sha3::squeeze(&mut st, out);
+}
+
+fn handshake() -> Result<bool, FaultError> {
+    // 1. サーバーの署名の鍵 / the server signing key
+    let mut server_pk = ml_dsa::MlDsa65Public { pk: [0; 1952] };
+    let mut server_sk = ml_dsa::MlDsa65Secret { sk: [0; 4032] };
+    ml_dsa::keygen65(&mut server_pk, &mut server_sk)?;
+
+    // 2. ClientHello
+    let mut client_sk = hybrid_kem::HybridSecret { dk: [0; 2400], x: [0; 32] };
+    let mut client_hello: [u8; 1216] = [0; 1216];
+    hybrid_kem::client_keygen(&mut client_hello, &mut client_sk)?;
+
+    // 3. ServerHello
+    let mut server_hello: [u8; 1120] = [0; 1120];
+    let mut server_shared: [u8; 64] = [0; 64];
+    hybrid_kem::server_encaps(&client_hello, &mut server_hello, &mut server_shared)?;
+
+    // 4. サーバーの署名とクライアントの検証 / the server signature and the client verification
+    let mut th: [u8; 32] = [0; 32];
+    transcript_hash(&client_hello, &server_hello, &mut th);
+    let ctx: [u8; 12] = [0x66, 0x61, 0x73, 0x63, 0x6f, 0x6e, 0x20, 0x64, 0x65, 0x6d, 0x6f, 0x31];
+    let mut sig: [u8; 3309] = [0; 3309];
+    ml_dsa::sign65(&server_sk, &th, &ctx, &mut sig)?;
+    let verified = ml_dsa::verify65(&server_pk, &th, &ctx, &sig);
+
+    let mut client_shared: [u8; 64] = [0; 64];
+    hybrid_kem::client_decaps(&client_sk, &server_hello, &mut client_shared)?;
+    let agree = declassify(client_shared == server_shared);
+
+    // 5. 鍵を導き、クライアントが封をしてサーバーが開ける / derive the keys; the client seals and the server opens
+    let mut client_key = aead::ChaChaKey { k: [0; 32] };
+    let mut server_key = aead::ChaChaKey { k: [0; 32] };
+    derive_key(&client_shared, &th, &mut client_key);
+    derive_key(&server_shared, &th, &mut server_key);
+    let msg: [u8; 25] = [0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x2c, 0x20, 0x70, 0x6f, 0x73, 0x74, 0x2d, 0x71, 0x75, 0x61, 0x6e, 0x74, 0x75, 0x6d, 0x20, 0x77, 0x6f, 0x72, 0x6c, 0x64];
+    let mut nonce: [u8; 12] = [0; 12];
+    random_bytes(&mut nonce)?;
+    let mut ct: [u8; 25] = [0; 25];
+    let mut tag: [u8; 16] = [0; 16];
+    aead::chacha20_poly1305_seal(&client_key, &nonce, &th, &msg, &mut ct, &mut tag)?;
+    let mut back: [u8; 25] = [0; 25];
+    aead::chacha20_poly1305_open(&server_key, &nonce, &th, &ct, &tag, &mut back)?;
+
+    print_str("ClientHello key_share: 1216 bytes, ServerHello key_share: 1120 bytes (X25519MLKEM768)");
+    print_str(if agree { "shared secrets agree (64 bytes)" } else { "shared secrets DIFFER" });
+    print_str(if verified { "ML-DSA-65 signature over the exchange verified (3309 bytes)" } else { "signature REJECTED" });
+    put("server received: ");
+    let mut text: [u8; 25] = [0; 25];
+    for i in 0..25 {
+        text[i] = declassify(back[i]);
+    }
+    put_bytes(&text);
+    put("\n");
+    Ok(agree && verified)
+}
+
+fn main() {
+    match handshake() {
+        Ok(ok) => print_str(if ok { "FASCON-CRYPTO-OK" } else { "FASCON-CRYPTO-MISMATCH" }),
+        Err(e) => {
+            put("handshake failed: error ");
+            print_int(e.code());
+        }
+    }
+}

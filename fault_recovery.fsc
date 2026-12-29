@@ -1,0 +1,93 @@
+// fault_recovery.fsc — catch_fault の局所回復（2026-12、docs/SPEC-1.0-RECOVERY.ja.md）
+//   fascon run examples/fault_recovery.fsc          # 隣の fault_recovery.fault.c（監視フック）も一緒にビルドされる
+//   fascon regions examples/fault_recovery.fsc      # 区間ごとに巻き戻すもの
+// パケットを 1 つずつ区間の中で処理する: 解析の木の葉をバンプのアリーナに作り、作業用のバッファを own で持ち、セッションの
+// 表へ書く。閉じたセッション（古い Id）を指すパケットは Err(FaultError)（ESTALE）になり、その区間の確保は O(1) で元へ戻る。
+// プロセスは止まらない。成功したパケットの葉だけが残り、ヒープは最初と同じ
+// fault_recovery.fsc — catch_fault local recovery (December 2026, docs/SPEC-1.0-RECOVERY.md)
+//   fascon run examples/fault_recovery.fsc          # fault_recovery.fault.c next to it (the monitoring hook) is built along
+//   fascon regions examples/fault_recovery.fsc      # what each section rolls back
+// Packets are handled one by one inside a section: the leaves of a parse tree go into a bump arena, a work buffer is an
+// own, and the session table is written. A packet that points at a closed session (a stale Id) becomes Err(FaultError)
+// (ESTALE), and the allocations of that section are put back in O(1). The process keeps running; only the leaves of the
+// packets that succeeded stay, and the heap ends as it began
+
+struct Session { bytes: u64, open: u32 }
+struct Node { tag: u32, val: u64 }
+struct Packet { session: Id<sessions>, len: u32, seed: u64 }
+
+arena sessions: Session[8];
+arena packets: Packet[32];
+bump_arena parse: Node[256];
+
+// 解析の木の葉を作る（呼び出し元の区間へ昇格し、区間の巻き戻しで一緒に戻る） / make a leaf of the parse tree (promoted to the
+// calling section and put back together with it)
+fn leaf(tag: u32, val: u64) -> Id<parse> {
+    parse.alloc(Node { tag: tag, val: val }).unwrap()
+}
+
+fn main() {
+    let blocks0 = heap_live_blocks() as i64;
+    // セッションを 4 つ開き、2 つ目を閉じる（その Id は古くなる） / open 4 sessions and close the second (its Id goes stale)
+    let s0 = sessions.alloc(Session { bytes: 0, open: 1 }).unwrap();
+    let s1 = sessions.alloc(Session { bytes: 0, open: 1 }).unwrap();
+    let s2 = sessions.alloc(Session { bytes: 0, open: 1 }).unwrap();
+    let s3 = sessions.alloc(Session { bytes: 0, open: 1 }).unwrap();
+    sessions.free(s1);
+    let mut i: u64 = 0;
+    while i < 24 {
+        let s = if i % 4 == 0 { s0 } else if i % 4 == 1 { s1 } else if i % 4 == 2 { s2 } else { s3 };
+        packets.alloc(Packet { session: s, len: (64 + i * 8) as u32, seed: i + 1 });
+        i += 1;
+    }
+    let mut ok: u64 = 0;
+    let mut stale: u64 = 0;
+    let mut sum: u64 = 0;
+    for p in packets {
+        // 葉 4 つ・own のバッファ 1 つ・セッションへの書き込み。古いセッションなら最後の書き込みでラッチが立つ
+        // four leaves, one own buffer, a write to the session; for a stale session the latch is set by the last write
+        let r = catch_fault {
+            let a = leaf(1, packets[p].seed);
+            let b = leaf(2, packets[p].seed * 3);
+            let c = leaf(3, packets[p].len as u64);
+            let d = leaf(4, 7);
+            let mut work = own_alloc([u64; 16]);
+            work[0] = parse[a].val + parse[b].val;
+            work[1] = parse[c].val * parse[d].val;
+            sessions[packets[p].session].bytes += packets[p].len as u64;
+            work[0] + work[1]
+        };
+        match r {
+            Ok(v) => {
+                ok += 1;
+                sum += v;
+            }
+            Err(e) => {
+                if e.code() == 116 {
+                    stale += 1;
+                }
+            }
+        }
+    }
+    put("handled ");
+    put(ok as i64);
+    put(", recovered (ESTALE) ");
+    print_int(stale as i64);
+    put("checksum ");
+    print_int(sum as i64);
+    put("bytes per open session ");
+    put(sessions[s0].bytes as i64);
+    put(" ");
+    put(sessions[s2].bytes as i64);
+    put(" ");
+    print_int(sessions[s3].bytes as i64);
+    // 葉は成功したパケットの 4 つずつだけ（回復した区間は何も残さない） / leaves only from the packets that succeeded, four each
+    // (the recovered sections left none)
+    put("parse top ");
+    put(parse.len() as i64);
+    put(", heap blocks left ");
+    print_int(heap_live_blocks() as i64 - blocks0);
+    if ok == 18 && stale == 6 && parse.len() == 4 * ok as usize && heap_live_blocks() as i64 == blocks0 {
+        print_str("FASCON-RECOVERY-OK");
+    }
+}

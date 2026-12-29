@@ -1,0 +1,153 @@
+// spe_cluster.fsc — 同じソースを 1 台でもクラスタでも（2026-12、docs/SPEC-1.0-CLUSTER.ja.md）
+//   fascon run examples/spe_cluster.fsc                        # ローカル: この機械の仮想 SPE
+//   fascon run examples/spe_cluster.fsc --target cluster       # この PC の 4 つのノードのプロセス（FASCON_CLUSTER_NODES）
+//   FASCON_SPE_LIB=./libspe_cluster.so fascon run examples/spe_cluster.fsc --target cluster   # TCP のプラグイン
+//   fascon regions examples/spe_cluster.fsc --target cluster   # タイルの分け方と転送の形
+// 4096 点 × 8 枚のタイルの 1 次元の拡散（1-2-1 のならし）。タイルは spe_arena のチャンク 1 つで、#[wire(le)] なので
+// バイト順の決まったバイト列としてノードへ送られる（CPU の違うノードでもよい）。カーネルはノードで走り、PPE は段ごとに隣の
+// タイルの端の値を渡す。チェックサムはどのターゲットでも同じ
+// spe_cluster.fsc — the same source on one machine or on a cluster (December 2026, docs/SPEC-1.0-CLUSTER.md)
+//   fascon run examples/spe_cluster.fsc                        # local: virtual SPEs on this machine
+//   fascon run examples/spe_cluster.fsc --target cluster       # 4 node processes on this PC (FASCON_CLUSTER_NODES)
+//   FASCON_SPE_LIB=./libspe_cluster.so fascon run examples/spe_cluster.fsc --target cluster   # the TCP plugin
+//   fascon regions examples/spe_cluster.fsc --target cluster   # the tile split and the transfer mode
+// One-dimensional diffusion (1-2-1 smoothing) over 8 tiles of 4096 samples. A tile is one chunk of the spe_arena; with
+// #[wire(le)] it travels to a node as bytes of a fixed byte order (nodes may have another CPU). The kernel runs on the
+// nodes, and between steps the PPE hands each tile the edge values of its neighbours. The checksum is the same on every
+// target
+
+#[wire(le)]
+struct Tile {
+    v: [f64; 4096],
+    left: f64,
+    right: f64,
+}
+
+#[local_store(65536)]
+spe_arena @spe: Tile[8];
+
+struct Held {
+    bufs: [Option<SpeBuf<@spe>>; 8],
+    fl: [Option<SpeFence<@spe>>; 8],
+}
+arena @held: Held[1];
+
+// 1 段のならし（自分のタイルと、PPE が入れた左右の端の値だけを触る） / one smoothing step (touches only its own tile and the
+// edge values the PPE put in)
+#[spe_kernel]
+fn smooth(t: &mut Tile, steps: u64) {
+    let mut s = 0u64;
+    while s < steps {
+        let mut prev = t.left;
+        for i in 0..4096 {
+            let cur = t.v[i];
+            let next = if i + 1usize < 4096usize { t.v[i + 1usize] } else { t.right };
+            t.v[i] = (prev + 2.0 * cur + next) * 0.25;
+            prev = cur;
+        }
+        s += 1u64;
+    }
+}
+
+// 端の値を渡す（両端の外は自分の値 = 反射。熱の和は保たれる） / hand over the edge values (outside both ends a tile sees its own
+// value: reflection, so the total heat is kept)
+fn exchange(s: Id<@held>) {
+    let mut c = 0usize;
+    while c < 8usize {
+        let h = @held[s].bufs[c].take().unwrap();
+        let mut left = @spe[h].v[0];
+        let mut right = @spe[h].v[4095];
+        if c > 0usize {
+            let l = @held[s].bufs[c - 1usize].take().unwrap();
+            left = @spe[l].v[4095];
+            @held[s].bufs[c - 1usize] = Some(l);
+        }
+        if c < 7usize {
+            let r = @held[s].bufs[c + 1usize].take().unwrap();
+            right = @spe[r].v[0];
+            @held[s].bufs[c + 1usize] = Some(r);
+        }
+        @spe[h].left = left;
+        @spe[h].right = right;
+        @held[s].bufs[c] = Some(h);
+        c += 1usize;
+    }
+}
+
+// 8 枚を全部出してから全部を待つ（ノードの数だけ並ぶ） / send all 8 tiles, then wait for all of them (as parallel as the nodes)
+fn step(s: Id<@held>) {
+    exchange(s);
+    let mut c = 0usize;
+    while c < 8usize {
+        let h = @held[s].bufs[c].take().unwrap();
+        @held[s].fl[c] = Some(@spe.dispatch(smooth, 1u64, h));
+        c += 1usize;
+    }
+    c = 0usize;
+    while c < 8usize {
+        let f = @held[s].fl[c].take().unwrap();
+        @held[s].bufs[c] = Some(@spe.reclaim_wait(f).unwrap());
+        c += 1usize;
+    }
+}
+
+fn total(s: Id<@held>) -> f64 {
+    let mut sum = 0.0;
+    let mut c = 0usize;
+    while c < 8usize {
+        let h = @held[s].bufs[c].take().unwrap();
+        let mut i = 0usize;
+        while i < 4096usize {
+            sum = sum + @spe[h].v[i];
+            i += 1usize;
+        }
+        @held[s].bufs[c] = Some(h);
+        c += 1usize;
+    }
+    sum
+}
+
+// 境目をまたいだ点の値（10^6 倍の整数） / the value at a sample across a tile border (an integer scaled by 10^6)
+fn sample(s: Id<@held>, c: usize, i: usize) -> i64 {
+    let h = @held[s].bufs[c].take().unwrap();
+    let v = @spe[h].v[i];
+    @held[s].bufs[c] = Some(h);
+    (v * 1000000.0 + 0.5) as i64
+}
+
+fn main() {
+    let s = @held.alloc(Held { bufs: [None; 8], fl: [None; 8] }).unwrap();
+    let mut c = 0usize;
+    while c < 8usize {
+        let h: SpeBuf<@spe> = @spe.alloc(Tile { v: [0.0; 4096], left: 0.0, right: 0.0 }).unwrap();
+        // タイル 3 の終わりに熱を 1000 置く（タイル 4 との境目のすぐ手前） / 1000 units of heat at the end of tile 3 (right
+        // before the border with tile 4)
+        if c == 3usize {
+            @spe[h].v[4095] = 1000.0;
+        }
+        @held[s].bufs[c] = Some(h);
+        c += 1usize;
+    }
+    let mut k = 0u32;
+    while k < 64u32 {
+        step(s);
+        k += 1u32;
+    }
+    let sum = total(s);
+    put("heat ");
+    print_int((sum * 1000000.0 + 0.5) as i64);
+    put("tile 3 end, tile 4 start ");
+    put(sample(s, 3usize, 4095usize));
+    put(" ");
+    print_int(sample(s, 4usize, 0usize));
+    // 熱の和は保たれ、境目の両側は熱を分け合う / the total heat is kept, and both sides of the border share it
+    if sum > 999.999999 && sum < 1000.000001 && sample(s, 4usize, 0usize) > 0i64 {
+        print_str("FASCON-CLUSTER-OK");
+    }
+    c = 0usize;
+    while c < 8usize {
+        let h = @held[s].bufs[c].take().unwrap();
+        @spe.free(h);
+        c += 1usize;
+    }
+}

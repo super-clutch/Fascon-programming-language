@@ -1,0 +1,135 @@
+// cpp_interop/main.fsc — C++ のクラス demo::Counter を Fascon から使う（tools/cpp_bridge.py が作った counter_bridge.fsc
+// を import する）。docs/CPP-INTEROP.ja.md
+// cpp_interop/main.fsc — uses the C++ class demo::Counter from Fascon (imports counter_bridge.fsc made by
+// tools/cpp_bridge.py); docs/CPP-INTEROP.md
+//
+//   python3 ../../tools/cpp_bridge.py counter.bridge.json            (counter_bridge.cpp / counter_bridge.fsc)
+//   fascon build main.fsc --out-dir build                             (build/main.fascon.c と fascon2_rt.h)
+//   c++ -std=c++20 -O2 -Ibuild -c counter_bridge.cpp counter.cpp       (C++ の側 / the C++ side)
+//   cc -std=c11 -O2 -DFASCON2_HOSTED_MMIO -Ibuild -c build/main.fascon.c ../../bsp/host/fascon2_plat_host.c
+//   c++ *.o -o cpp_interop && ./cpp_interop
+//
+// 最後に、破棄した Counter の古い Id を使う。Fascon の世代の検査が C++ へ届く前に止める（パニック 0x000D、終了コード 70）
+// at the end the stale Id of a destroyed Counter is used: the Fascon generation check stops it before C++ is reached
+// (panic 0x000D, exit code 70)
+import counter_bridge;
+
+// 包みの Result は ? でそのまま伝わる / the Results of the wrappers propagate with ?
+fn tour() -> Result<i64, FaultError> {
+    let c = counter_bridge::demo_Counter_new(10)?;
+    counter_bridge::demo_Counter_add_i64(c, 5)?;
+    counter_bridge::demo_Counter_add_f64(c, 2.4)?;
+    put_str("value: ");
+    print_int(counter_bridge::demo_Counter_value(c));
+
+    // ゼロコピーのビュー: &[u8]・&mut [u8]・&[f32; 4] / zero-copy views
+    let bytes = [1u8, 2, 3, 250];
+    put_str("checksum: ");
+    print_int((counter_bridge::demo_Counter_checksum(c, &bytes) % 1000000) as i64);
+    let mut buf = [0u8; 4];
+    counter_bridge::demo_Counter_fill(c, &mut buf);
+    put_str("fill: ");
+    put_int(buf[0] as i64);
+    put_str(" ");
+    print_int(buf[3] as i64);
+    let xs = [1.0f32, 2.0, 3.0, 6.0];
+    let m = counter_bridge::demo_Counter_mean(c, &xs)?;
+    put_str("mean x 100: ");
+    print_int((m * 100.0) as i64);
+
+    // POD 構造体（#[stable_abi]）を渡して受け取る / pass and receive a POD struct (#[stable_abi])
+    let d = counter_bridge::demo_geo_Vec3 { x: 1.0, y: 2.0, z: 3.5 };
+    counter_bridge::demo_Counter_move_by(c, &d);
+    counter_bridge::demo_Counter_move_by(c, &d);
+    let p = counter_bridge::demo_Counter_position(c);
+    put_str("position: ");
+    put_int(p.x as i64);
+    put_str(" ");
+    put_int(p.y as i64);
+    put_str(" ");
+    print_int(p.z as i64);
+
+    // enum class の定数 / the enum class constants
+    put_str("mode: ");
+    print_int(counter_bridge::demo_Counter_mode(c) as i64);
+    counter_bridge::demo_Counter_set_mode(c, counter_bridge::demo_Mode_Frozen);
+    // C++ の例外（demo::Frozen）→ Err(EBUSY) / a C++ exception (demo::Frozen) → Err(EBUSY)
+    match counter_bridge::demo_Counter_add_i64(c, 1) {
+        Ok(_) => print_str("add while frozen: ok (unexpected)"),
+        Err(e) => {
+            put_str("add while frozen: error ");
+            print_int(e.code());
+        }
+    }
+    counter_bridge::demo_Counter_set_mode(c, counter_bridge::demo_Mode_Counting);
+    if counter_bridge::demo_Counter_mode(c) != counter_bridge::demo_Mode_Idle {
+        counter_bridge::demo_Counter_add_i64(c, 100)?;
+    }
+
+    // using RingF4 = Ring<float, 4>; のテンプレートの実体 / the template instance of using RingF4 = Ring<float, 4>;
+    let r = counter_bridge::demo_RingF4_new()?;
+    let mut i = 1;
+    while i <= 6 {
+        counter_bridge::demo_RingF4_push(r, i as f32);
+        i += 1;
+    }
+    put_str("ring: ");
+    put_int(counter_bridge::demo_RingF4_size(r) as i64);
+    put_str(" ");
+    print_int(counter_bridge::demo_RingF4_sum(r) as i64);
+    counter_bridge::demo_RingF4_delete(r);
+
+    let v = counter_bridge::demo_Counter_value(c);
+    put_str("live before delete: ");
+    print_int(counter_bridge::demo_Counter_live());
+    counter_bridge::demo_Counter_delete(c);
+    put_str("live after delete: ");
+    print_int(counter_bridge::demo_Counter_live());
+    Ok(v)
+}
+
+fn main() {
+    match tour() {
+        Ok(v) => {
+            put_str("tour: ");
+            print_int(v);
+        }
+        Err(e) => {
+            put_str("tour failed: ");
+            print_int(e.code());
+        }
+    }
+    // コンストラクタの例外（std::invalid_argument）→ Err(EINVAL) / a constructor exception → Err(EINVAL)
+    match counter_bridge::demo_Counter_new(0 - 1) {
+        Ok(_) => print_str("negative start: ok (unexpected)"),
+        Err(e) => {
+            put_str("negative start: error ");
+            print_int(e.code());
+        }
+    }
+    // スロットが満杯 → Err(ENOMEM) / the slots are full → Err(ENOMEM)
+    let mut made = 0;
+    let mut full = 0;
+    let mut k = 0;
+    while k < 9 {
+        match counter_bridge::demo_Counter_new(k) {
+            Ok(_) => made += 1,
+            Err(e) => full = e.code(),
+        }
+        k += 1;
+    }
+    put_str("made: ");
+    put_int(made);
+    put_str(" then error ");
+    print_int(full);
+    // 破棄の後の古い Id: C++ へ届く前に 0x000D で止まる / a stale Id after destruction stops with 0x000D before C++
+    let r = counter_bridge::demo_RingF4_new();
+    match r {
+        Ok(ring) => {
+            counter_bridge::demo_RingF4_delete(ring);
+            print_str("using the deleted RingF4:");
+            print_int(counter_bridge::demo_RingF4_size(ring) as i64);
+        }
+        Err(_) => print_str("no ring"),
+    }
+}

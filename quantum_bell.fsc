@@ -1,0 +1,112 @@
+// 例: 量子ビット（qpu_arena）でベル状態・GHZ 状態・量子テレポーテーションを動かす
+// example: Bell states, GHZ states and quantum teleportation with qubits (qpu_arena)
+//
+//   - 量子ビットのハンドル Qubit<@qpu> は移動専用: measure・reset で消え、消えた量子ビットを使うと F0382、
+//     自分自身との制御ゲート（@qpu.cx(&mut a, &mut a)）は F0499、.clone() は無い（複製不可能定理をコンパイル時に強制）
+//   - a qubit handle Qubit<@qpu> is move-only: measure and reset consume it, using a consumed qubit is F0382, a controlled
+//     gate on itself (@qpu.cx(&mut a, &mut a)) is F0499, and there is no .clone() (the no-cloning theorem at compile time)
+//   - fascon run では PC の状態ベクトルのシミュレータ（最大 16 量子ビット）が動く。FASCON_QPU_SEED で乱数を固定できる
+//   - fascon run uses the state-vector simulator of the PC (up to 16 qubits); FASCON_QPU_SEED fixes the randomness
+//
+// テレポーテーション: 送る側の量子ビット q0 の状態を、ベル対（q1, q2）と 2 つの古典ビットだけで q2 へ移す。q0 と q1 は
+// 測定で消えるので、状態が 2 か所にあることはない（複製ではなく移動）
+// teleportation: the state of the qubit q0 is moved to q2 with a Bell pair (q1, q2) and two classical bits only. q0 and q1
+// are consumed by measurement, so the state never exists in two places (a move, not a copy)
+
+qpu_arena @qpu: Qubit[16];
+
+static TRIALS: u32 = 100;
+
+// 2 つの量子ビットを借りてベル状態にする（所有権は呼び出し側に残る） / borrow two qubits and make a Bell state (ownership stays
+// with the caller)
+fn bell_pair(a: &mut Qubit<@qpu>, b: &mut Qubit<@qpu>) {
+    @qpu.h(a);
+    @qpu.cx(a, b);
+}
+
+// q0 の状態を q2 へテレポートする。q0 は値で受け取り、ここで消える / teleport the state of q0 to q2; q0 is taken by value and
+// ends here
+fn teleport(q0: Qubit<@qpu>, q2: &mut Qubit<@qpu>) {
+    let q1 = @qpu.alloc().unwrap();
+    bell_pair(&mut q1, q2);
+    let mut src = q0;
+    @qpu.cx(&mut src, &mut q1);
+    @qpu.h(&mut src);
+    let m0 = @qpu.measure(src);
+    let m1 = @qpu.measure(q1);
+    // 古典ビットで受け側を直す / correct the receiver with the classical bits
+    if m1 == 1u8 {
+        @qpu.x(q2);
+    }
+    if m0 == 1u8 {
+        @qpu.z(q2);
+    }
+}
+
+fn main() {
+    // ベル状態: 2 つの測定はいつも一致する / Bell states: the two measurements always agree
+    let mut agree = 0u32;
+    let mut ones = 0u32;
+    let mut i = 0u32;
+    while i < TRIALS {
+        let a = @qpu.alloc().unwrap();
+        let b = @qpu.alloc().unwrap();
+        bell_pair(&mut a, &mut b);
+        let ma = @qpu.measure(a);
+        let mb = @qpu.measure(b);
+        if ma == mb {
+            agree += 1u32;
+        }
+        ones += ma as u32;
+        i += 1u32;
+    }
+    print_str("Bell pairs: measurements agree / one outcomes");
+    print_int(agree as i64);
+    print_int(ones as i64);
+
+    // GHZ 状態（3 量子ビット）: 3 つとも一致する / GHZ states (3 qubits): all three agree
+    let mut ghz = 0u32;
+    let mut j = 0u32;
+    while j < TRIALS {
+        let a = @qpu.alloc().unwrap();
+        let b = @qpu.alloc().unwrap();
+        let c = @qpu.alloc().unwrap();
+        bell_pair(&mut a, &mut b);
+        @qpu.cx(&mut b, &mut c);
+        let ma = @qpu.measure(a);
+        let mb = @qpu.measure(b);
+        let mc = @qpu.measure(c);
+        if ma == mb && mb == mc {
+            ghz += 1u32;
+        }
+        j += 1u32;
+    }
+    print_str("GHZ states: all three agree");
+    print_int(ghz as i64);
+
+    // テレポーテーション: RY(θ)|0> を送り、受け側で RY(-θ) を掛けて測ると、いつも 0 に戻る
+    // teleportation: send RY(θ)|0>, apply RY(-θ) on the receiving side and measure: it always comes back as 0
+    let mut back = 0u32;
+    let mut k = 0u32;
+    while k < TRIALS {
+        let theta = 0.3 + (k as f64) * 0.05;
+        let psi = @qpu.alloc().unwrap();
+        @qpu.ry(&mut psi, theta);
+        let target = @qpu.alloc().unwrap();
+        teleport(psi, &mut target);
+        // ここで psi を使うと F0382（測定で消えた） / using psi here would be F0382 (consumed by measurement)
+        @qpu.ry(&mut target, 0.0 - theta);
+        if @qpu.measure(target) == 0u8 {
+            back += 1u32;
+        }
+        k += 1u32;
+    }
+    print_str("teleported states recovered");
+    print_int(back as i64);
+    print_str("qubits still held");
+    print_int(@qpu.len() as i64);
+
+    if agree == TRIALS && ghz == TRIALS && back == TRIALS && @qpu.len() == 0usize {
+        print_str("FASCON-QPU-OK");
+    }
+}
